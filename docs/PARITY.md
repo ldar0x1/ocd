@@ -303,6 +303,18 @@ reasoning deltas and the order of a step's `session.usage.updated` against its s
 same delta split and event order, and 2.6.7's system prompt, which other batches port); none of these differences is
 in the inbox, the doorbell or what drains.
 
+**2.6.7 runner and server fixes (batch S4 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official
+2.6.7 binary, the new `runner267` group is **5 of 5 identical**: a reasoning-only and a whitespace-only `stop` each
+nudged with "Your previous response had no visible output. Continue and produce a visible response." and run again,
+three empty responses in a row failing the turn with `empty-response` "Response remained empty after two
+continuations" after two nudges, and new input starting a new streak (the messages and all nine requests); three chunks
+streamed at once published as `"Hel"` then `"lo there."` (one delta for all three before this batch); a deleted,
+never-booted session folder listing its pending permissions as 200 `{"data": []}`; prompt, synthetic message and
+compaction to a deleted session answered 404 `SessionNotFoundError`; and a config PATCH deleting `shell` and
+`experimental.mcp_apps` from a global file that has neither leaving it as it was. The ID order past 4,095 IDs in a
+millisecond and the prompt that races a delete inside its admission are covered by ocd's own tests only (neither can be
+made to happen from outside).
+
 **2.6.7 copy on select, Mini and `run` (batch S15 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the
 official 2.6.7 binary, the new `run267` group is **1 of 1 identical**: the run exits within the grace with the
 child's item still queued (the build before this batch waited until the harness killed it), and `run227` stays 6 of 7
