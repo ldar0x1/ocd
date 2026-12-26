@@ -273,6 +273,17 @@ to theirs, and the records whose result a later version changed are in the skip 
 
 ## Results
 
+**2.6.7 LiteLLM (batch S12 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official 2.6.7 binary, the
+new `litellm267` group is **5 of 5 identical** on the first run: models filled in from the bundled models.dev catalog
+by upstream model, `base_model` or exposed name (LiteLLM's metadata and prices ahead, embedding models left out unless
+configured); the declared reasoning efforts and defaults across deployments, against models.dev's and under a
+configured `reasoningEffort`; a browser sign-in whose proxy the config moves after a restart (the connection's
+`needs_auth`, the models gone, a prompt failing with the sign-in message, nothing sent to the other proxy); and two
+providers with `canonical: "litellm"` without `litellm_gateways` and with it named in `OPENCODE_FLAGS` (each
+gateway's integration, sign-in, catalog and prompt; removing the sign-in through the global location revokes nothing
+in either, as that location has no such gateway). Rerun against the 2.6.7 binary, `litellm251` (4) and `gateway264`
+(3) stay identical.
+
 **2.6.7 Code Mode and tool fixes (batch S7 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official
 2.6.7 binary, the new `tools267` group is **5 of 5 identical**: `read`'s `limit` with `exclusiveMinimum: 0` in the
 definition and the Code Mode signature, `limit: 0` refused by validation, the reworded `fetch` line of both `execute`
