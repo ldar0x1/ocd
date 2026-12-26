@@ -825,3 +825,49 @@ Batch entries are added here as they merge.
   - Left: nothing in S11's rows. The `code` field on the schema-enforcement error isn't representable in ocd's AIError
     (body only). The branch is cut from a5630ac (S2/S4/S6/S12 stack) and needs a rebase onto main once that stack
     lands; expected conflicts only in docs/PARITY.md (count, group list, results) and scripts/parity/scenarios.py.
+- **S14** (done): the local agent CLI provider's 2.6.7 changes (#74882 #74993 #75024 #73106 #73127; the
+  `raw.cache_creation` removal was already done by S1's idle-compaction removal, so nothing was left of it here).
+  - Web search: searches call the CLI's own WebSearch tool over MCP on one pooled `<cli> --setting-sources= mcp serve`
+    process (oc-core `claude_agent/websearch.rs`, a process-global pool keyed by executable and connection, on
+    oc-mcp's stdio client: `clientInfo {opencode, 1}`, no capabilities, `ANTHROPIC_MODEL=haiku`, the chats' connection
+    and isolation env, cwd `<cache>/opencode/claude-websearch`, created on start). It closes after 5 minutes without a
+    search; startup and each search time out after 1 minute ("Claude did not start within a minute" / "… did not
+    finish the web search within a minute", the stuck call cancelled at the server); a failed start, a failed or
+    timed-out search or the process exiting lets the next search start a fresh process (dropped once, so a late
+    timeout on the old process never drops its replacement; searches still running on it finish); an `isError` answer
+    is a tool error, with the log-in command for the folder when the CLI says "Please run /login". The one-off
+    stream-json relay, its system prompt and the `web_search` process option are gone. oc-mcp's `StdioOptions` gains
+    `isolated` (inherit only the MCP SDK's default variables under the given environment, as the SDK's stdio transport
+    does), false everywhere else.
+  - Bare tool names: `initialize` carries `toolAliases` (each offered tool's short name → `mcp__opencode__<name>`,
+    only when tools are offered), and a top-level assistant message's aliased `tool_use` names are resolved before
+    anything reads it, so a call the model wrote without the prefix reaches OpenCode once.
+  - Caller system prompts: the bridge uses the CLI's own prompt only for a primary request or one with a source
+    session (`primary || sourceID`), so a `generate` without a session (Code Mode's stateless `llm()`) or a title
+    sends only the caller's system text, `[""]` when there is none (the "You are a text generation helper…" fallback
+    is gone), even when it offers the output tool. The routing is now a testable `bridge::routing`. S5's
+    `generate::text_request` (now on main) already sends only `x-opencode-session` (no `x-opencode-session-id`) with
+    the `generate` kind header, so it plugs in as is: nothing more to wire; its doc comment now says how the provider
+    reads it.
+  - Tests: unit tests for routing (upstream's "standalone generation uses only the caller's prompt"), the pool's
+    limits and the search process's command line and env, results decoding; integration tests on the stand-in
+    (`fake-claude.py` gains an MCP `mcp serve` mode with scripted starts and searches, and bare-name tool calls): one
+    process for two concurrent searches (argv, cwd, env, handshake, call arguments), a new process after one exits, a
+    stuck search replaced once, closing after idle, the log-in hint and a plain tool error, a failed and a hung
+    startup tried again, a bare tool name through a full tool turn, the recorded tools stream with a bare name, and a
+    standalone generation's process (`[""]`, output tool offered, no persistence). The relay tests and the
+    `websearch.jsonl` recording (deleted upstream) are gone.
+  - Side by side (2.6.7 binary, debug build, after rebasing onto S5): new `agentcli267` group
+    (`agentcli267_bare_tool`, `agentcli267_websearch_pool`; stand-in only) **2 of 2 identical**. `claude_websearch`
+    (now on the pooled process), `claude_config_dir_default`, `claude_session_deleted`, `claude_renamed_models`,
+    `claude_connect`, `claude_text_turn` and `claude_tool_turn` identical; `claude_accounts`, `agentcli264_windows`
+    and, on some runs, the other chat scenarios of the `claude` group show only a timing race in the stand-in's log
+    (its answer to the chat's `get_context_usage` logged before the chat's user message instead of after; the same
+    scenario is identical on another run). Before S5, the only other difference was the `question` tool description,
+    which S5 fixed.
+  - Suite: full fenced `cargo test --workspace --no-fail-fast` after the rebase: 5420 passed, 0 failed, 15 ignored
+    (345 test binaries).
+  - Docs: COMPATIBILITY's local agent CLI row, PARITY's `claude241` row, the new `agentcli267` row, the group list and
+    a results paragraph.
+  - Left for later: nothing in this lane. S18's re-baseline should count `agentcli267` (2) and may see the stand-in
+    log race above in chat scenarios.
