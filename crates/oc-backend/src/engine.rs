@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use oc_core::app::App;
-use oc_core::inbox::Scope;
 use oc_schema::types::SessionInfo;
 use oc_server::ApiError;
 use parking_lot::Mutex;
@@ -363,11 +362,20 @@ impl Engine {
         Ok((session, loc))
     }
 
-    /// `execution.wake(sessionID)` when the runner is installed.
-    pub fn wake(&self, session_id: &str, scope: Scope) {
+    /// `execution.wake(sessionID)` when the runner is installed: rings the doorbell, then pokes.
+    pub fn wake(&self, session_id: &str) {
         match self.app.coordinator.get() {
-            Some(c) => c.wake(session_id, scope),
+            Some(c) => c.wake(session_id),
             None => tracing::debug!(session_id, "no session runner installed; wake skipped"),
+        }
+    }
+
+    /// `execution.poke(sessionID)` when the runner is installed: starts a drain if the doorbell an admission rang still
+    /// rings.
+    pub fn poke(&self, session_id: &str) {
+        match self.app.coordinator.get() {
+            Some(c) => c.poke(session_id),
+            None => tracing::debug!(session_id, "no session runner installed; poke skipped"),
         }
     }
 

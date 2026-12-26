@@ -619,11 +619,11 @@ impl Engine {
         metadata: Metadata,
         delivery: Option<Delivery>,
     ) -> anyhow::Result<()> {
-        let admitted = self.app.sessions.synthetic(session_id, None, text, description, Some(metadata), delivery).await?;
-        if self.app.sessions.should_wake_synthetic(session_id, &admitted)
+        self.app.sessions.synthetic(session_id, None, text, description, Some(metadata), delivery, true).await?;
+        if self.app.sessions.pokeable(session_id)
             && let Some(c) = self.app.coordinator.get()
         {
-            c.wake(session_id, crate::inbox::Scope::Input);
+            c.poke(session_id);
         }
         Ok(())
     }
@@ -891,7 +891,7 @@ impl Engine {
     async fn goal_compact(&self, session_id: &str) -> anyhow::Result<()> {
         self.app.sessions.compact(session_id, None).await?;
         if let Some(c) = self.app.coordinator.get() {
-            c.wake(session_id, crate::inbox::Scope::Input);
+            c.poke(session_id);
         }
         Ok(())
     }

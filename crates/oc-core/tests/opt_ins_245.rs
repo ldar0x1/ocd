@@ -240,7 +240,7 @@ async fn home_memory_runs_a_daily_maintenance_session_archived_in_home() {
         .prompt(&session.id, oc_core::session::PromptInput { text: "The login button is misaligned on mobile".into(), ..Default::default() })
         .await
         .unwrap();
-    app.coordinator().wake(&session.id, oc_core::inbox::Scope::Input);
+    app.coordinator().wake(&session.id);
     idle(session.id.clone()).await;
 
     const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -366,7 +366,7 @@ async fn home_memory_retries_a_failed_prompt_with_its_pending_session() {
         .prompt(&recent.id, oc_core::session::PromptInput { text: "Remember that I prefer concise replies.".into(), ..Default::default() })
         .await
         .unwrap();
-    app.coordinator().wake(&recent.id, oc_core::inbox::Scope::Input);
+    app.coordinator().wake(&recent.id);
     idle(recent.id.clone()).await;
 
     // Every prompt fails while this trigger stands.

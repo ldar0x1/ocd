@@ -433,7 +433,11 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             };
             c.execute("DELETE FROM session_message WHERE session_id = ? AND seq >= ?", params![session_id, boundary])?;
             c.execute("DELETE FROM session_inbox WHERE session_id = ? AND enqueued_seq >= ?", params![session_id, boundary])?;
-            c.execute("UPDATE session_v2 SET revert = NULL, time_updated = ? WHERE id = ?", params![created as i64, session_id])?;
+            // The discarded history takes its owed drains with it; new work rings again (2.6.7, #67630).
+            c.execute(
+                "UPDATE session_v2 SET revert = NULL, doorbell = 0, time_updated = ? WHERE id = ?",
+                params![created as i64, session_id],
+            )?;
             // The boundary took the terminal messages with it, so the summary follows the newest one left (#68100).
             terminal_summary(c, session_id, false)?;
             // `InstructionState.rewind` (2.5.1, #69000): a revert that removed updates folds only the surviving

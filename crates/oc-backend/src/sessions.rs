@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use oc_core::bus::without_location as unlocated;
-use oc_core::inbox::{self, Scope};
+use oc_core::inbox;
 use oc_core::session::{CreateInput, PromptInput, SessionError};
 use oc_schema::event::{Delivery, InboxItem, InstructionEntryValue, SessionEvent};
 use oc_schema::types::*;
@@ -465,6 +465,7 @@ impl Engine {
             skills,
             metadata: body.metadata.map(conv).transpose()?,
             delivery: delivery(body.delivery),
+            resume: body.resume,
         };
         let admitted = self.app.sessions.prompt(id, input).await.map_err(|e| match e {
             SessionError::Other(e) if is_lifecycle_conflict(&e) => {
@@ -473,8 +474,9 @@ impl Engine {
             }
             other => session_error(other),
         })?;
+        // The admission rang the doorbell; a retried prompt the inbox reconciled pokes what is still ringing.
         if body.resume != Some(false) {
-            self.wake(id, Scope::Input);
+            self.poke(id);
         }
         from_json(admitted)
     }
@@ -494,6 +496,7 @@ impl Engine {
             body.description,
             metadata,
             delivery(body.delivery),
+            body.resume != Some(false),
         ))
         .await
             .map_err(|e| match e {
@@ -501,8 +504,8 @@ impl Engine {
                 SessionError::Other(e) if is_lifecycle_conflict(&e) => conflict(body.id.as_deref().unwrap_or_default()),
                 other => session_error(other),
             })?;
-        if body.resume != Some(false) && self.app.sessions.should_wake_synthetic(id, &admitted) {
-            self.wake(id, Scope::Input);
+        if body.resume != Some(false) && self.app.sessions.pokeable(id) {
+            self.poke(id);
         }
         from_json(admitted)
     }
@@ -521,7 +524,11 @@ impl Engine {
         };
         let existing = inbox::list(&self.app.bus, id).map_err(defect)?.into_iter().find(|r| r.id == input_id);
         let row = match existing {
-            Some(r) if r.kind == "compaction" => r,
+            // A coalesced request rings the doorbell too (`admitCompaction`).
+            Some(r) if r.kind == "compaction" => {
+                self.app.db.with(|c| oc_core::doorbell::ring(c, id)).map_err(defect)?;
+                r
+            }
             Some(_) => return Err(conflict()),
             None => {
                 let d = delivery(body.delivery).unwrap_or(Delivery::Steer);
@@ -534,6 +541,7 @@ impl Engine {
                     "compaction",
                     json!({}),
                     d,
+                    true,
                 ))
                 .await
                     .map_err(|e| if is_lifecycle_conflict(&e) { conflict() } else { defect_chain(e) })?;
@@ -544,23 +552,16 @@ impl Engine {
                     .ok_or_else(|| defect("admitted compaction missing"))?
             }
         };
-        self.wake(id, Scope::Input);
+        self.poke(id);
         from_json(row.to_api())
     }
 
     pub async fn interrupt(&self, id: &str, resume: bool) -> Result<bool, ApiError> {
         // Since 2.2 these session routes look up the session only: they work after its directory is deleted.
         self.session(id)?;
-        let Some(c) = self.app.coordinator.get() else { return Ok(false) };
-        let interrupted = self.app.stop_execution(id, oc_core::coordinator::Reason::User).await;
-        if !resume {
-            return Ok(interrupted);
-        }
-        if let Some(next) = inbox::next_promotable(&self.app.bus, id, Scope::Input).map_err(defect)?
-            && (next.delivery == Delivery::Steer || next.kind == "compaction" || next.kind == "move") {
-                c.wake(id, Scope::Steer);
-            }
-        Ok(interrupted)
+        // A user stop silences the doorbell even when idle; `resume` rings it again when the control boundary has work
+        // and the successor drains with `input` scope (2.6.7, #67630).
+        Ok(self.app.interrupt_execution(id, Some(oc_core::coordinator::Reason::User), resume))
     }
 
     pub fn inbox_list(&self, id: &str) -> Result<Vec<api::SessionInboxInfo>, ApiError> {
@@ -595,8 +596,9 @@ impl Engine {
             }
             Err(e) => return Err(defect_chain(e)),
         }
+        // A steer rang the doorbell in its commit; a move to the queue rings nothing.
         if d == Delivery::Steer {
-            self.wake(id, Scope::Input);
+            self.poke(id);
         }
         Ok(())
     }
@@ -632,7 +634,7 @@ impl Engine {
         // An idle session applies the move directly; only an active execution needs the inbox handoff (#68090).
         let active = self.is_active(id);
         let lock = self.app.sessions.locks.get(id);
-        let admitted = {
+        {
             let _g = lock.lock().await;
             let latest = self.session(id)?;
             // Recheck activity: an execution can start while the source is probed.
@@ -661,23 +663,22 @@ impl Engine {
                 // `SessionMove` is a global service and the route has no location middleware: no envelope location.
                 unlocated(|| self.app.bus.commit(events)).map_err(|e| defect_chain(e))?;
                 self.app.settle_moved(id, &latest.location, &location);
-                false
             } else {
                 let payload = json!({"location": {"directory": dir_s}, "projectID": project.id, "subpath": subpath});
+                let event = SessionEvent::InboxEnqueued {
+                    session_id: id.into(),
+                    inbox_id: oc_schema::id::message(),
+                    item: InboxItem { kind: "move".into(), payload, delivery: delivery(body.delivery).unwrap_or(Delivery::Steer) },
+                };
                 self.app
                     .bus
-                    .commit_one(SessionEvent::InboxEnqueued {
-                        session_id: id.into(),
-                        inbox_id: oc_schema::id::message(),
-                        item: InboxItem { kind: "move".into(), payload, delivery: delivery(body.delivery).unwrap_or(Delivery::Steer) },
-                    })
+                    .commit_with(vec![event.into()], |c, _, _| Ok(oc_core::doorbell::ring(c, id)?))
                     .map_err(|e| defect_chain(e))?;
-                true
             }
-        };
-        if admitted {
-            self.wake(id, Scope::Input);
         }
+        // An admitted move rang the doorbell; a direct move rings nothing, so the session only drains work that already
+        // rang it (an idle move must not promote a parked notice into a new turn).
+        self.poke(id);
         // Its subagents in the same workspace move with it (2.4.3, #66215); one that can't is left where it is.
         let children: Vec<(String, Option<String>)> = self
             .app
@@ -896,7 +897,8 @@ impl Engine {
             }
             self.app.bus.commit_one(SessionEvent::RevertCleared { session_id: id.into() }).map_err(|e| defect_chain(e))?;
         }
-        self.wake(id, Scope::Input);
+        // Work that arrived while reverted rang a muted doorbell; clearing the revert unmutes it.
+        self.poke(id);
         Ok(())
     }
 
@@ -1236,11 +1238,11 @@ impl Engine {
         lines.push(String::new());
         lines.push("The backgrounded work is still unfinished. Move on to other work if you can. If there is nothing else useful to do, finish your response. Do not wait, sleep, poll, or report the backgrounded work as complete until a later completion notification is added to the conversation.".to_string());
         // The route runs outside any location since 2.2, so the admitted input's events carry none.
-        let admitted = oc_core::bus::without_location_async(self.app.sessions.synthetic(id, None, lines.join("\n"), None, None, None))
+        oc_core::bus::without_location_async(self.app.sessions.synthetic(id, None, lines.join("\n"), None, None, None, true))
             .await
             .map_err(session_error)?;
-        if self.app.sessions.should_wake_synthetic(id, &admitted) {
-            self.wake(id, Scope::Input);
+        if self.app.sessions.pokeable(id) {
+            self.poke(id);
         }
         Ok(())
     }

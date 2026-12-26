@@ -10,7 +10,6 @@ use std::time::Duration;
 use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
 use oc_core::{
     app::App,
-    inbox::Scope,
     runner::Engine,
     session::{CreateInput, PromptInput},
 };
@@ -103,7 +102,7 @@ impl Harness {
     }
 
     async fn settle(&self, session: &str) {
-        self.app.coordinator().wake(session, Scope::Input);
+        self.app.coordinator().wake(session);
         tokio::time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(Duration::from_secs(60), self.app.coordinator().await_idle(session)).await.unwrap();
     }

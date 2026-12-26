@@ -92,7 +92,7 @@ impl Harness {
 
     async fn prompt(&self, session: &str, text: &str) {
         self.app.sessions.prompt(session, PromptInput { text: text.into(), ..Default::default() }).await.unwrap();
-        self.app.coordinator().wake(session, Scope::Input);
+        self.app.coordinator().wake(session);
     }
 
     async fn idle(&self, session: &str) {
@@ -454,7 +454,7 @@ async fn subagent_reports() {
     }
     assert_eq!(h.job_rows(&p).len(), 1, "the job row is written when the job starts");
     assert_eq!(h.job_rows(&p)[0].1, "running");
-    h.app.coordinator().interrupt(&child, Some(Reason::User), true).await;
+    { let stopped = h.app.interrupt_execution(&child, Some(Reason::User), false); h.app.coordinator().await_idle(&child).await; stopped };
     let reports = h.wait_reports(&p, 1).await;
     assert_eq!(reports[0].1, format!("<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"cancelled\" description=\"slow work\">\nSubagent cancelled\n</background-result>"));
     assert_eq!(reports[0].2["state"], "cancelled");
@@ -473,7 +473,7 @@ async fn subagent_reports() {
     assert!(h.job_rows(&p).is_empty());
     // A control-only period (nothing new from the model) stays quiet.
     let before = h.reports(&p).len();
-    h.app.coordinator().wake(&child, Scope::Input);
+    h.app.coordinator().wake(&child);
     h.idle(&child).await;
     assert_eq!(h.reports(&p).len(), before);
 
@@ -875,18 +875,12 @@ async fn restart_cases(h: &Harness) {
     wake_cases(h).await;
 }
 
-fn wake_marks(h: &Harness, session: &str) -> Vec<bool> {
-    h.app
-        .db
-        .with(|c| {
-            let mut s = c.prepare("SELECT wake_on_restart FROM session_inbox WHERE session_id = ? ORDER BY enqueued_seq")?;
-            let r = s.query_map([session], |r| r.get(0))?.collect();
-            r
-        })
-        .unwrap()
+/// The session's durable doorbell (2.6.7, #67630), which replaced the inbox rows' `wake_on_restart` marks.
+fn rung(h: &Harness, session: &str) -> bool {
+    h.app.db.with(|c| oc_core::doorbell::rung(c, session)).unwrap()
 }
 
-/// Parent wakes that survive a restart (2.4.5, #63416, #68079) and a resumed turn that keeps queued prompts parked
+/// Parent doorbells that survive a restart (2.4.5, #63416, #68079; durable since 2.6.7, #67630) and a resumed turn that keeps queued prompts parked
 /// (#67880).
 async fn wake_cases(h: &Harness) {
     // subagent-idle-e2e.test.ts "recovers the parent wake after report acknowledgement": the report was admitted and
@@ -900,10 +894,10 @@ async fn wake_cases(h: &Harness) {
         .await
         .unwrap();
     assert!(h.job_rows(&p).is_empty());
-    assert_eq!(wake_marks(h, &p), [true]);
+    assert!(rung(h, &p), "the admission rang the parent's doorbell in its own transaction");
     let parked = h.session("Parked", None).await;
-    h.app.sessions.synthetic(&parked, None, "admit only".into(), None, Some(json!({"source": "subagent"}).as_object().unwrap().clone()), None).await.unwrap();
-    assert_eq!(wake_marks(h, &parked), [false]);
+    h.app.sessions.synthetic(&parked, None, "admit only".into(), None, Some(json!({"source": "subagent"}).as_object().unwrap().clone()), None, false).await.unwrap();
+    assert!(!rung(h, &parked));
     h.respond(|_| Reply::Text("parent ack".into()));
     h.engine.resume_suspended().await.unwrap();
     let reports = h.wait_reports(&p, 1).await;
@@ -912,7 +906,8 @@ async fn wake_cases(h: &Harness) {
     assert_eq!(oc_core::inbox::list(&h.app.bus, &parked).unwrap().len(), 1);
     assert!(h.reports(&parked).is_empty());
 
-    // session-execution.test.ts "a user stop retires a report wake received during the parent execution".
+    // session-execution.test.ts "a user stop retires a report wake received during the parent execution": the stop
+    // silences the doorbell the report rang.
     let p = h.session("Stopped parent", None).await;
     let child = h.session("Late child", Some(&p)).await;
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -933,10 +928,10 @@ async fn wake_cases(h: &Harness) {
     oc_core::job::deliver_subagent(&h.app, JobStatus::Completed, Some("late answer".into()), None, Some("msg_late_row".into()), &late)
         .await
         .unwrap();
-    assert_eq!(wake_marks(h, &p), [true]);
+    assert!(rung(h, &p));
     assert!(h.app.stop_execution(&p, Reason::User).await);
     h.idle(&p).await;
-    assert_eq!(wake_marks(h, &p), [false]);
+    assert!(!rung(h, &p), "the stop silenced the doorbell");
     h.respond(|_| Reply::Text("parent ack".into()));
     h.engine.resume_suspended().await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;

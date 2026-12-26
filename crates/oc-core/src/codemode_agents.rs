@@ -467,11 +467,12 @@ async fn admit(app: &Arc<App>, session_id: &str, text: &str, wake: bool) -> Resu
         return Err(fail(format!("Session is closed and read-only: {session_id}")));
     }
     app.sessions
-        .prompt(session_id, crate::session::PromptInput { text: text.into(), ..Default::default() })
+        .prompt(session_id, crate::session::PromptInput { text: text.into(), resume: Some(wake), ..Default::default() })
         .await
         .map_err(|e| fail(e.to_string()))?;
+    // Without `wake` the prompt is admitted with `resume: false`, so execution runs through `resume`.
     if wake {
-        app.coordinator().wake(session_id, crate::inbox::Scope::Input);
+        app.coordinator().poke(session_id);
     }
     Ok(())
 }

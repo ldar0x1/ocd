@@ -484,7 +484,8 @@ fn save(output: &Output, uri: &str, mime: &str) -> String {
     }
 }
 
-/// Admits the notice (from the call's own context, so at the session's location) and, with `wake`, wakes the session.
+/// Admits the notice (from the call's own context, so at the session's location); with `wake`, the admission rings the
+/// session's doorbell and the session is poked.
 async fn deliver(
     app: &Arc<App>,
     session_id: &str,
@@ -493,14 +494,14 @@ async fn deliver(
     wake: bool,
 ) {
     let admitted =
-        app.sessions.synthetic(session_id, Some(notification_id.to_string()), text, Some(description), Some(metadata), None).await;
+        app.sessions.synthetic(session_id, Some(notification_id.to_string()), text, Some(description), Some(metadata), None, wake).await;
     match admitted {
-        Ok(admitted) => {
+        Ok(_) => {
             if wake
-                && app.sessions.should_wake_synthetic(session_id, &admitted)
+                && app.sessions.pokeable(session_id)
                 && let Some(c) = app.coordinator.get()
             {
-                c.wake(session_id, crate::inbox::Scope::Input);
+                c.poke(session_id);
             }
         }
         Err(crate::session::SessionError::NotFound(_)) => {}

@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use axum::{body::Body, response::Response, routing::post, Router};
 use oc_core::coordinator::Reason;
 use oc_core::step::{self, Progress, StepError, ToolCall, ToolRun, ToolRunner};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ShellStatus, ToolState};
 use oc_schema::types::{LocationRef, SessionError};
 use oc_schema::{Message, ToolContent};
@@ -597,7 +597,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
         async move {
             let s = session(&dir, command).await;
             app.sessions.prompt(&s.id, PromptInput { text: "run it".into(), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&s.id, Scope::Input);
+            app.coordinator().wake(&s.id);
             s.id
         }
     };
@@ -613,7 +613,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
     let sid = run(project.clone(), first_second).await;
     until(&format!("the command's output (in {shell})"), || running(&shells, true).is_some()).await;
     let info = running(&shells, true).unwrap();
-    assert!(app.coordinator().interrupt(&sid, Some(Reason::User), true).await);
+    assert!({ let stopped = app.interrupt_execution(&sid, Some(Reason::User), false); app.coordinator().await_idle(&sid).await; stopped });
     let msgs = messages(&app, &sid);
     let (error, metadata) = failure(&msgs);
     // On a slow machine the command may not have ended when the call settles, and the notice says it's still being
@@ -635,7 +635,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
     let sid = run(project.clone(), idle).await;
     until("the command", || running(&shells, false).is_some()).await;
     let info = running(&shells, false).unwrap();
-    assert!(app.coordinator().interrupt(&sid, Some(Reason::User), true).await);
+    assert!({ let stopped = app.interrupt_execution(&sid, Some(Reason::User), false); app.coordinator().await_idle(&sid).await; stopped });
     let (error, _) = failure(&messages(&app, &sid));
     let stopped = format!("[no output; output file: {}]\n\nCommand interrupted by the user (shell ID: {})", info.file, info.id);
     assert!(
@@ -652,7 +652,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
         until("the command's output", || running(&shells, true).is_some()).await;
         let info = running(&shells, true).unwrap();
         let started = tokio::time::Instant::now();
-        assert!(app.coordinator().interrupt(&sid, Some(Reason::User), true).await);
+        assert!({ let stopped = app.interrupt_execution(&sid, Some(Reason::User), false); app.coordinator().await_idle(&sid).await; stopped });
         assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
         let (error, _) = failure(&messages(&app, &sid));
         assert_eq!(
@@ -667,7 +667,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
     let sid = run(project.clone(), ready).await;
     until("the command's output", || running(&shells, true).is_some()).await;
     let info = running(&shells, true).unwrap();
-    assert!(app.coordinator().interrupt(&sid, Some(Reason::Shutdown), true).await);
+    assert!({ let stopped = app.interrupt_execution(&sid, Some(Reason::Shutdown), false); app.coordinator().await_idle(&sid).await; stopped });
     let (error, metadata) = failure(&messages(&app, &sid));
     assert_eq!((error.kind.as_str(), error.message.as_str()), ("aborted", "Tool execution interrupted"));
     assert!(metadata.get("interrupted").is_none());
@@ -677,7 +677,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
     // Stopped while the call waits for permission: it ends without starting the command.
     let sid = run(asking.clone(), "printf started > started").await;
     until("the permission ask", || !app.permissions.list().is_empty()).await;
-    assert!(app.coordinator().interrupt(&sid, Some(Reason::User), true).await);
+    assert!({ let stopped = app.interrupt_execution(&sid, Some(Reason::User), false); app.coordinator().await_idle(&sid).await; stopped });
     let (error, _) = failure(&messages(&app, &sid));
     assert_eq!(error.message, "Command interrupted by the user before it started.");
     assert!(app.permissions.list().is_empty());
@@ -716,8 +716,7 @@ async fn the_coordinator_tells_why_an_execution_is_being_stopped() {
     }
     #[async_trait]
     impl oc_core::coordinator::Driver for Driver {
-        async fn started(&self, _key: &str) {}
-        async fn drain(&self, key: &str, _force: bool, _scope: Scope, _continued: bool, cancel: CancellationToken) -> Result<(), oc_core::coordinator::DrainError> {
+        async fn drain(&self, key: &str, _force: bool, _continued: bool, cancel: CancellationToken) -> Result<(), oc_core::coordinator::DrainError> {
             let c = self.coordinator.get().unwrap();
             self.seen.lock().push(c.interruption(key));
             self.started.notify_one();
@@ -735,7 +734,7 @@ async fn the_coordinator_tells_why_an_execution_is_being_stopped() {
         async move { c.run("session").await }
     });
     driver.started.notified().await;
-    assert!(coordinator.interrupt("session", Some(Reason::User), false).await);
+    assert!(coordinator.interrupt("session", Some(Reason::User)));
     run.await.unwrap();
     assert_eq!(*driver.seen.lock(), vec![None, Some(Reason::User)]);
     assert_eq!(coordinator.interruption("session"), None);

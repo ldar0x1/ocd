@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Body, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::event::SessionEvent;
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::{LocationRef, Revert};
@@ -176,7 +176,7 @@ async fn repl_in_a_session() {
         async move {
             mock.turns.lock().extend(turns);
             app.sessions.prompt(&id, PromptInput { text: "go".into(), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&id, Scope::Input);
+            app.coordinator().wake(&id);
             idle(&app, &id).await;
         }
     };

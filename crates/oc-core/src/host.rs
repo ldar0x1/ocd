@@ -355,12 +355,12 @@ impl ToolHost for CoreHost {
         }
         self.app
             .sessions
-            .prompt(session_id, crate::session::PromptInput { text: text.into(), ..Default::default() })
+            .prompt(session_id, crate::session::PromptInput { text: text.into(), resume, ..Default::default() })
             .await
             .map_err(|e| e.to_string())?;
         if resume != Some(false) {
             if let Some(c) = self.app.coordinator.get() {
-                c.wake(session_id, crate::inbox::Scope::Input);
+                c.poke(session_id);
             }
         }
         Ok(())
@@ -381,13 +381,13 @@ impl ToolHost for CoreHost {
     }
 
     async fn session_synthetic(&self, m: SyntheticMessage) -> Result<(), String> {
-        let admit = self.app.sessions.synthetic(&m.session_id, m.id, m.text, Some(m.description), Some(m.metadata), None);
+        let admit = self.app.sessions.synthetic(&m.session_id, m.id, m.text, Some(m.description), Some(m.metadata), None, true);
         let admitted = if m.unlocated { crate::bus::without_location_async(admit).await } else { admit.await };
-        let admitted = admitted.map_err(|e| e.to_string())?;
-        if self.app.sessions.should_wake_synthetic(&m.session_id, &admitted)
+        admitted.map_err(|e| e.to_string())?;
+        if self.app.sessions.pokeable(&m.session_id)
             && let Some(c) = self.app.coordinator.get()
         {
-            c.wake(&m.session_id, crate::inbox::Scope::Input);
+            c.poke(&m.session_id);
         }
         Ok(())
     }

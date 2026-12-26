@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{body::Body, http::HeaderMap, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -221,7 +221,7 @@ async fn agent_waits_for_its_childs_own_background_script() {
         .await
         .unwrap();
     app.sessions.prompt(&session.id, PromptInput { text: "run it".into(), ..Default::default() }).await.unwrap();
-    app.coordinator().wake(&session.id, Scope::Input);
+    app.coordinator().wake(&session.id);
 
     // The child's own script has started and waits on the hold; its turn then ends with the interim text.
     wait_until("the child's script", || waits.load(Ordering::SeqCst) == 1).await;

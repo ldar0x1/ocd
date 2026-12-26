@@ -166,21 +166,70 @@ pub fn next_promotable(bus: &Bus, session: &str, scope: Scope) -> anyhow::Result
     oldest_queued(bus, session)
 }
 
-/// `SessionInbox.retireWakes` (2.4.5, #63416): clears the restart wake of the session's rows, all of them or those
-/// admitted up to `through_seq`. Runs on the caller's connection, inside its transaction when it has one.
-pub fn retire_wakes(c: &rusqlite::Connection, session: &str, through_seq: Option<i64>) -> rusqlite::Result<()> {
-    c.execute(
-        "UPDATE session_inbox SET wake_on_restart = 0 WHERE session_id = ?1 AND wake_on_restart = 1 AND (?2 IS NULL OR enqueued_seq <= ?2)",
-        params![session, through_seq],
-    )?;
-    Ok(())
+/// How far a boundary reaches into the inbox (`SessionInbox.Reach`): a step boundary mid-turn takes steers only; a
+/// continued turn's entry also takes a queued control at the queue head; entry and idle boundaries also take a queued
+/// prompt there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Steer,
+    Control,
+    Input,
 }
 
-/// The sessions with a row marked to wake them after a restart (`resumeSuspendedSessions`).
-pub fn marked_wakes(c: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
-    let mut s = c.prepare("SELECT DISTINCT session_id FROM session_inbox WHERE wake_on_restart = 1")?;
-    let rows = s.query_map([], |r| r.get(0))?.collect();
-    rows
+/// What a drain handles next (`SessionInbox.Boundary`), by inbox ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Boundary {
+    Empty,
+    Parked,
+    Control(String),
+    Promote(Vec<String>),
+}
+
+impl Boundary {
+    /// `drainable`: whether a drain has work at this boundary.
+    pub fn drainable(&self) -> bool {
+        matches!(self, Boundary::Control(_) | Boundary::Promote(_))
+    }
+
+    /// `head`: the item this boundary handles first, if any.
+    pub fn head(&self) -> Option<&str> {
+        match self {
+            Boundary::Control(id) => Some(id),
+            Boundary::Promote(ids) => ids.first().map(String::as_str),
+            _ => None,
+        }
+    }
+}
+
+/// `SessionInbox.plan` over `(id, type, delivery)` rows in admission order.
+pub fn plan(pending: &[(String, String, Delivery)], reach: Reach) -> Boundary {
+    let control = |kind: &str| kind == "compaction" || kind == "move";
+    let steers: Vec<&(String, String, Delivery)> = pending.iter().filter(|p| p.2 == Delivery::Steer).collect();
+    let prompts: Vec<String> = steers.iter().take_while(|p| !control(&p.1)).map(|p| p.0.clone()).collect();
+    // A move changes the context's location: never pull compaction across it. Within that boundary, compact before
+    // promoting even earlier steers so their text stays verbatim after the checkpoint, not inside its summary.
+    if let Some(first) = steers.iter().find(|p| control(&p.1))
+        && (prompts.is_empty() || first.1 == "compaction")
+    {
+        return Boundary::Control(first.0.clone());
+    }
+    if !prompts.is_empty() {
+        return Boundary::Promote(prompts);
+    }
+    let Some(queued) = pending.iter().find(|p| p.2 == Delivery::Queue) else { return Boundary::Empty };
+    if !control(&queued.1) {
+        return if reach == Reach::Input { Boundary::Promote(vec![queued.0.clone()]) } else { Boundary::Parked };
+    }
+    if reach == Reach::Steer { Boundary::Parked } else { Boundary::Control(queued.0.clone()) }
+}
+
+/// `SessionInbox.boundary` on the caller's connection (inside its transaction when it has one).
+pub fn boundary(c: &rusqlite::Connection, session: &str, reach: Reach) -> rusqlite::Result<Boundary> {
+    let mut s = c.prepare("SELECT id, type, delivery FROM session_inbox WHERE session_id = ? ORDER BY enqueued_seq ASC")?;
+    let pending = s
+        .query_map([session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, delivery(&r.get::<_, String>(2)?))))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(plan(&pending, reach))
 }
 
 pub fn has(bus: &Bus, session: &str, scope: Option<Delivery>) -> anyhow::Result<bool> {
@@ -229,7 +278,10 @@ pub async fn promote(bus: &Bus, locks: &Locks, session: &str, scope: Scope) -> a
     Ok(Some(promoted + deliver(bus, session, &arrived)?))
 }
 
-/// Admit an item (`session.inbox.enqueued`).
+/// Admit an item (`session.inbox.enqueued`). `wake` rings the session's doorbell atomically with the admission (2.6.7,
+/// #67630); callers reconcile a duplicate before this, and a reconciled duplicate never rings again, so replaying an
+/// outbox cannot revive a stopped session.
+#[allow(clippy::too_many_arguments)]
 pub async fn admit(
     bus: &Bus,
     locks: &Locks,
@@ -238,13 +290,20 @@ pub async fn admit(
     kind: &str,
     payload: Value,
     delivery: Delivery,
+    wake: bool,
 ) -> anyhow::Result<()> {
     let lock = locks.get(session);
     let _g = lock.lock().await;
-    bus.commit_one(SessionEvent::InboxEnqueued {
+    let event = SessionEvent::InboxEnqueued {
         session_id: session.into(),
         inbox_id: id.into(),
         item: InboxItem { kind: kind.into(), payload, delivery },
+    };
+    bus.commit_with(vec![event.into()], |c, _, _| {
+        if wake {
+            crate::doorbell::ring(c, session)?;
+        }
+        Ok(())
     })?;
     Ok(())
 }
@@ -256,9 +315,17 @@ pub async fn cancel(bus: &Bus, locks: &Locks, session: &str, id: &str) -> anyhow
     Ok(())
 }
 
+/// `SessionInbox.steer`/`queue`: a row moved to steer rings the doorbell in the same commit; one moved to the queue
+/// rings nothing.
 pub async fn set_delivery(bus: &Bus, locks: &Locks, session: &str, id: &str, delivery: Delivery) -> anyhow::Result<()> {
     let lock = locks.get(session);
     let _g = lock.lock().await;
-    bus.commit_one(SessionEvent::InboxDeliveryChanged { session_id: session.into(), inbox_id: id.into(), delivery })?;
+    let event = SessionEvent::InboxDeliveryChanged { session_id: session.into(), inbox_id: id.into(), delivery };
+    bus.commit_with(vec![event.into()], |c, _, _| {
+        if delivery == Delivery::Steer {
+            crate::doorbell::ring(c, session)?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }

@@ -139,7 +139,13 @@ impl Engine {
             self.app.bus.commit_with(
                 vec![SessionEvent::ExecutionFailed { session_id: session.clone(), error: SessionError::new("aborted", RESUME_EXHAUSTED) }
                     .into()],
-                |c, _, seq| Ok(crate::session::Sessions::release_through(c, &session, Some(seq))?),
+                // The release clears the claim, resets the counter and silences the doorbell atomically with the
+                // terminal event.
+                |c, _, _| {
+                    crate::session::Sessions::release(c, &session)?;
+                    crate::doorbell::silence(c, &session)?;
+                    Ok(())
+                },
             )?;
             return Ok(false);
         }
@@ -247,10 +253,10 @@ impl Engine {
             let admitted = engine
                 .app
                 .sessions
-                .synthetic(&session, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None)
+                .synthetic(&session, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, true)
                 .await;
             match admitted {
-                Ok(_) => engine.wake_owner(&session),
+                Ok(_) => engine.poke_owner(&session),
                 Err(Admission::NotFound(_)) => {}
                 Err(error) => {
                     tracing::warn!(sessionID = %session, error = %error, "failed to report a recovered shell command");
@@ -351,7 +357,7 @@ impl Engine {
         let _ = self
             .app
             .sessions
-            .synthetic(session_id, Some(bg.notification_id.clone()), notice.text, Some(command.clone()), Some(notice.metadata), None)
+            .synthetic(session_id, Some(bg.notification_id.clone()), notice.text, Some(command.clone()), Some(notice.metadata), None, false)
             .await;
         self.app.jobs.complete_background(&bg.notification_id);
     }
@@ -371,7 +377,7 @@ impl Engine {
         let _ = self
             .app
             .sessions
-            .synthetic(session_id, Some(bg.notification_id.clone()), text, Some("Image generation".into()), metadata.as_object().cloned(), None)
+            .synthetic(session_id, Some(bg.notification_id.clone()), text, Some("Image generation".into()), metadata.as_object().cloned(), None, false)
             .await;
         self.app.jobs.complete_background(&bg.notification_id);
     }
@@ -414,7 +420,7 @@ impl Engine {
         let _ = self
             .app
             .sessions
-            .synthetic(session_id, Some(bg.notification_id.clone()), text, Some("Video generation".into()), metadata.as_object().cloned(), None)
+            .synthetic(session_id, Some(bg.notification_id.clone()), text, Some("Video generation".into()), metadata.as_object().cloned(), None, false)
             .await;
         self.app.jobs.complete_background(&bg.notification_id);
     }
@@ -714,7 +720,7 @@ impl Engine {
         let join = outstanding.as_ref().is_some_and(|o| !o.is_empty()) && self.subagent_join_of(child_session_id).await;
         let Some(notice) = subagent_notice_with(status, output, error, Some(bg_nid.to_string()), recovery, join) else { return };
         match notices.synthetic(&self.app, notice, true).await {
-            Ok(()) => self.app.jobs.complete_background_waking(bg_nid, Some(parent_session_id)),
+            Ok(()) => self.app.jobs.complete_background(bg_nid),
             Err(Admission::NotFound(_)) => self.app.jobs.complete_background(bg_nid),
             Err(Admission::PromptConflict(_)) => tracing::warn!(
                 notificationID = bg_nid,
@@ -785,6 +791,9 @@ impl Engine {
 
     /// `resumeSuspendedSessions` (called at managed server boot). Returns how many sessions it resumed.
     pub async fn resume_suspended(self: &Arc<Self>) -> anyhow::Result<usize> {
+        // Older binaries sharing the database still mark restarts with `wake_on_restart`: move their marks into
+        // doorbells before recovering anything (2.6.7).
+        crate::doorbell::transfer_wake_on_restart(&self.app.db)?;
         let coordinator = self.app.coordinator();
         let active: HashSet<String> = coordinator.active().into_iter().collect();
         let all_pending: Vec<Background> = self.app.jobs.pending_background().iter().filter_map(background).collect();
@@ -815,8 +824,9 @@ impl Engine {
                 JobRecovery::Shell { shell_id, .. } if bg.status == JobStatus::Running => {
                     let _ = self.shell.stop(shell_id, oc_schema::message::ShellStatus::Killed);
                 }
+                // Nobody drains a dead tree's child again: its claim and doorbell are abandoned (2.6.7).
                 JobRecovery::Subagent { child_session_id, .. } if !active.contains(child_session_id) => {
-                    self.app.db.with(|c| crate::session::Sessions::release(c, child_session_id))?;
+                    self.app.db.with(|c| crate::doorbell::abandon(c, child_session_id))?;
                 }
                 // A dead worker's script is discarded and its running call failed, with no notice to wake it (2.4.6,
                 // #68401).
@@ -853,21 +863,25 @@ impl Engine {
         }
         self.release_orphaned_child_claims()?;
         // A cancel persisted before its child could release the claim (a crash in between) leaves the claim behind.
+        // The cancelled child stops for good: its claim and doorbell are abandoned (2.6.7).
         for bg in &pending {
             if let (JobStatus::Cancelled, JobRecovery::Subagent { child_session_id, .. }, None) = (bg.status, &bg.recovery, &bg.error) {
                 if !active.contains(child_session_id) && !children.contains(child_session_id) {
-                    self.app.db.with(|c| crate::session::Sessions::release(c, child_session_id))?;
+                    self.app.db.with(|c| crate::doorbell::abandon(c, child_session_id))?;
                 }
             }
         }
         // Early notices wait for recovery's accounting, including sessions that exhaust their budget.
         let suspended: HashSet<String> =
             suspended_claims.iter().cloned().chain(children.iter().cloned()).filter(|s| !active.contains(s)).collect();
-        // Parents whose delivered reports were acknowledged before a restart let them run (#63416).
+        // Sessions whose doorbell rings without a claim (work admitted before the crash that no drain took, including
+        // reports acknowledged before it) get their drain once recovery is done (2.6.7).
+        // TODO(S3): upstream's Phase 4 (`listRinging` after Phases 1-3 complete normally, minus unaccounted sessions)
+        // and `abandonSubtrees` replace this list.
         let marked: Vec<String> = self
             .app
             .db
-            .with(crate::inbox::marked_wakes)?
+            .with(|c| crate::doorbell::list_ringing(c, false))?
             .into_iter()
             .filter(|id| !suspended.contains(id))
             .collect();
@@ -876,11 +890,11 @@ impl Engine {
             wakes: Arc::new(Mutex::new(Some(marked))),
         };
         let result = self.sweep(&pending, &children, &dead_sessions, &notices, &suspended_claims).await;
-        // Deferred wakes go out even when the sweep failed part way; later ones (a held child rechecked once it is
+        // Deferred pokes go out even when the sweep failed part way; later ones (a held child rechecked once it is
         // idle) go out at once.
         let wakes = notices.wakes.lock().take().unwrap_or_default();
         for id in wakes {
-            self.wake_owner(&id);
+            self.poke_owner(&id);
         }
         result
     }
@@ -997,7 +1011,7 @@ impl Engine {
             };
             if dead.contains(&id) || marked() {
                 notices.suspended.lock().remove(&id);
-                self.app.db.with(|c| crate::session::Sessions::release(c, &id))?;
+                self.app.db.with(|c| crate::doorbell::abandon(c, &id))?;
                 continue;
             }
             if self.prepare_resume(&id).await? {
@@ -1044,10 +1058,10 @@ impl Engine {
                 return;
             }
             let Some(app) = app.upgrade() else { return };
-            if app.sessions.get(id).is_ok_and(|s| s.revert.is_none())
+            if app.sessions.pokeable(id)
                 && let Some(c) = app.coordinator.get()
             {
-                c.wake(id, crate::inbox::Scope::Input);
+                c.poke(id);
             }
         });
         for bg in &held {
@@ -1058,12 +1072,18 @@ impl Engine {
         Ok(count)
     }
 
-    /// `wake`: wake a session that still exists and has no staged revert.
-    fn wake_owner(&self, id: &str) {
-        if let Ok(s) = self.app.sessions.get(id) {
-            if s.revert.is_none() {
-                self.app.coordinator().wake(id, crate::inbox::Scope::Input);
-            }
+    /// Pokes a session that still exists and has no staged revert, after clearing a stale doorbell whose work is
+    /// already gone (`silenceIdle`, then `poke`).
+    fn poke_owner(&self, id: &str) {
+        if !self.app.sessions.pokeable(id) {
+            return;
+        }
+        let silenced = crate::doorbell::silence_idle(&self.app.db, id).unwrap_or_else(|error| {
+            tracing::warn!(sessionID = id, %error, "failed to silence an idle doorbell");
+            false
+        });
+        if !silenced {
+            self.app.coordinator().poke(id);
         }
     }
 
@@ -1131,11 +1151,12 @@ fn recovery_session(recovery: &JobRecovery) -> Option<String> {
     serde_json::to_value(recovery).ok()?.get("sessionID")?.as_str().map(String::from)
 }
 
-/// Restart notices admitted without waking; a wake is held until every suspended session counted its restart
-/// attempt (`notices.synthetic` in `resumeSuspendedSessions`), and never sent to a session the sweep resumes.
+/// Restart notices: one with `resume` rings its session's doorbell as it is admitted; the poke is held until every
+/// suspended session counted its restart attempt (`notices.synthetic` in `resumeSuspendedSessions`), and never sent
+/// to a session the sweep resumes.
 struct Notices {
     suspended: Arc<Mutex<HashSet<String>>>,
-    /// Deferred wakes, `None` once recovery is done.
+    /// Deferred pokes, `None` once recovery is done.
     wakes: Arc<Mutex<Option<Vec<String>>>>,
 }
 
@@ -1147,11 +1168,12 @@ enum Recovered {
 }
 
 impl Notices {
-    /// Admits a notice; with `resume`, the session is woken once recovery is done. A notice that asks for no wake
-    /// stays in the inbox: a torn-down or worker session is not revived.
+    /// Admits a notice; with `resume`, its admission rings the session's doorbell and the session is poked once
+    /// recovery is done. A notice that asks for no wake stays in the inbox: a torn-down or worker session is not
+    /// revived.
     async fn synthetic(&self, app: &crate::app::App, notice: SubagentNotice, resume: bool) -> Result<(), Admission> {
         let session = notice.session_id.clone();
-        app.sessions.synthetic(&session, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None).await?;
+        app.sessions.synthetic(&session, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, resume).await?;
         if resume && !self.suspended.lock().contains(&session) {
             let mut wakes = self.wakes.lock();
             if let Some(wakes) = wakes.as_mut()

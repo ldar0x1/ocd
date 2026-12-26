@@ -80,7 +80,7 @@ impl Engine {
                 meta.insert("state".into(), "error".into());
                 self.app
                     .sessions
-                    .synthetic(session_id, None, format!("User shell command failed to start:\n{command}\n\n{e}"), Some(command.into()), Some(meta), None)
+                    .synthetic(session_id, None, format!("User shell command failed to start:\n{command}\n\n{e}"), Some(command.into()), Some(meta), None, false)
                     .await?;
                 return Err(ShellStartError { session_id: session_id.into(), message: e.to_string() }.into());
             }
@@ -104,7 +104,7 @@ impl Engine {
         self.app.bus.commit_one(SessionEvent::ShellEnded { session_id: session_id.into(), shell: terminal.info.clone(), output: preview })?;
         let note = result::user_notification(&terminal);
         // `resume: false`: delivered at the next drain, without waking.
-        let _ = self.app.sessions.synthetic(session_id, None, note.text, None, Some(note.metadata), None).await;
+        let _ = self.app.sessions.synthetic(session_id, None, note.text, None, Some(note.metadata), None, false).await;
         Ok(())
     }
 }

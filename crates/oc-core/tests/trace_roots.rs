@@ -7,7 +7,6 @@ use std::time::Duration;
 use axum::{Router, body::Body, http::HeaderMap, response::Response, routing::post};
 use oc_core::{
     app::App,
-    inbox::Scope,
     runner::Engine,
     session::{CreateInput, PromptInput},
 };
@@ -57,7 +56,7 @@ impl oc_tools::websearch::WebSearchStore for NoStore {
 }
 
 async fn settle(app: &Arc<App>, session: &str) {
-    app.coordinator().wake(session, Scope::Input);
+    app.coordinator().wake(session);
     tokio::time::sleep(Duration::from_millis(50)).await;
     tokio::time::timeout(Duration::from_secs(20), app.coordinator().await_idle(session)).await.unwrap();
 }

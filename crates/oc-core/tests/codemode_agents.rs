@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Body, http::HeaderMap, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput, SessionError}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput, SessionError}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -294,7 +294,7 @@ async fn codemode_agents_end_to_end() {
         let (app, word) = (app.clone(), word.to_string());
         async move {
             app.sessions.prompt(&session, PromptInput { text: format!("RUN {word}"), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&session, Scope::Input);
+            app.coordinator().wake(&session);
             idle(&app, &session).await;
             completed(&app, &session, &format!("call_{word}"))
         }

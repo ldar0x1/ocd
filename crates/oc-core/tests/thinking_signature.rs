@@ -10,7 +10,6 @@ use std::time::Duration;
 use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
 use oc_core::{
     app::App,
-    inbox::Scope,
     runner::Engine,
     session::{CreateInput, PromptInput},
 };
@@ -144,7 +143,7 @@ async fn requires_thinking_signatures_on_a_route_that_rejected_an_empty_one() {
         let (app, session) = (app.clone(), session.clone());
         async move {
             app.sessions.prompt(&session, PromptInput { text: text.into(), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&session, Scope::Input);
+            app.coordinator().wake(&session);
             tokio::time::sleep(Duration::from_millis(50)).await;
             tokio::time::timeout(Duration::from_secs(60), app.coordinator().await_idle(&session)).await.unwrap();
         }

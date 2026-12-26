@@ -305,18 +305,42 @@ impl App {
         self.coordinator.get().expect("coordinator installed")
     }
 
-    /// `SessionExecution.stop` (2.4.5, #63416, #68079): stops a running execution as `reason`, retiring the session's
-    /// restart wakes with it; notices admitted afterwards get fresh ones. False when nothing runs or the execution is
-    /// already being stopped.
+    /// `SessionExecution.stop` (2.6.7, #67630): stops the session's execution as `reason` and silences its doorbell in
+    /// one transaction, even when nothing runs, so pending work never revives on its own; work admitted afterwards
+    /// rings again. False when nothing runs or the execution is already being stopped.
     pub async fn stop_execution(&self, session_id: &str, reason: crate::coordinator::Reason) -> bool {
+        self.interrupt_execution(session_id, Some(reason), false)
+    }
+
+    /// `SessionExecution.interrupt(sessionID, {resume})` (2.6.7): a user stop that silences the doorbell even when
+    /// idle. With `resume`, when the control boundary has work (steered input, or a compaction or move) the doorbell
+    /// rings again in the same transaction and the session is poked once the stop is accepted: queued prompts then
+    /// drain in normal order after that work, with `input` scope. Returns whether an active execution was interrupted.
+    pub fn interrupt_execution(&self, session_id: &str, reason: Option<crate::coordinator::Reason>, resume: bool) -> bool {
         let Some(c) = self.coordinator.get() else { return false };
-        if !c.is_active(session_id) || c.interruption(session_id).is_some() {
-            return false;
+        let reason = reason.or(Some(crate::coordinator::Reason::User));
+        let stopped = self.db.transaction(|conn| {
+            let resumable = resume && crate::inbox::boundary(conn, session_id, crate::inbox::Reach::Control)?.drainable();
+            crate::doorbell::silence(conn, session_id)?;
+            if resumable {
+                crate::doorbell::ring(conn, session_id)?;
+            }
+            Ok((c.interrupt(session_id, reason), resumable))
+        });
+        match stopped {
+            // An interrupted execution starts the successor when it settles. Otherwise the session was idle, settling
+            // or already stopping: poke it so the ring is heard.
+            Ok((interrupted, resumable)) => {
+                if resumable {
+                    c.poke(session_id);
+                }
+                interrupted
+            }
+            Err(error) => {
+                tracing::error!(sessionID = session_id, %error, "failed to silence the session doorbell");
+                c.interrupt(session_id, reason)
+            }
         }
-        if let Err(error) = self.db.with(|conn| crate::inbox::retire_wakes(conn, session_id, None)) {
-            tracing::error!(sessionID = session_id, %error, "failed to retire session wakes");
-        }
-        c.interrupt(session_id, Some(reason), false).await
     }
 
     /// `InteractionSettlement.settle` (2.4.5, #68080): cancels the session's pending forms and rejects its pending

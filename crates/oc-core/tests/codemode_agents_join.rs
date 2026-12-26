@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::{body::Body, response::Response, routing::post, Router};
 use oc_core::job::StartInput;
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -297,7 +297,7 @@ impl Harness {
                 .unwrap()
                 .id;
             app.sessions.prompt(&session, PromptInput { text: format!("RUN {word}"), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&session, Scope::Input);
+            app.coordinator().wake(&session);
             let call = format!("call_{word}");
             loop {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -334,11 +334,12 @@ impl Harness {
                 Some(job.command.clone()),
                 Some(metadata),
                 None,
+                resume,
             )
             .await
             .unwrap();
         if resume {
-            self.app.coordinator().wake(&job.session_id, Scope::Input);
+            self.app.coordinator().poke(&job.session_id);
         }
         self.app.jobs.complete_background(&job.notification_id);
     }
@@ -846,7 +847,7 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
                 let descendant = descendant.clone();
                 Box::pin(async move {
                     let id = seed_descendant(&app, &ctx.session_id, "descendant", "idle descendant").await;
-                    app.sessions.synthetic(&id, None, "Pending descendant notice".into(), Some("Pending descendant notice".into()), None, None).await.unwrap();
+                    app.sessions.synthetic(&id, None, "Pending descendant notice".into(), Some("Pending descendant notice".into()), None, None, false).await.unwrap();
                     *descendant.lock() = Some(id);
                     "seeded".to_string()
                 })
@@ -896,7 +897,7 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
                 Box::pin(async move {
                     let id = seed_descendant(&app, &ctx.session_id, "descendant", "unresumable descendant").await;
                     app.db.with(|c| c.execute("UPDATE session_v2 SET directory = ?1 WHERE id = ?2", [&gone, &id])).unwrap();
-                    app.sessions.synthetic(&id, None, "Pending descendant notice".into(), Some("Pending descendant notice".into()), None, None).await.unwrap();
+                    app.sessions.synthetic(&id, None, "Pending descendant notice".into(), Some("Pending descendant notice".into()), None, None, false).await.unwrap();
                     *unresumable.lock() = Some(id);
                     "seeded".to_string()
                 })
@@ -929,11 +930,11 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
                     *active.lock() = Some(active_id.clone());
                     oc_core::codemode_agents::mark_stopping(&stopping_id);
                     app.sessions
-                        .synthetic(&stopping_id, None, "Pending stopping notice".into(), Some("Pending stopping notice".into()), None, None)
+                        .synthetic(&stopping_id, None, "Pending stopping notice".into(), Some("Pending stopping notice".into()), None, None, false)
                         .await
                         .unwrap();
                     app.sessions.prompt(&active_id, PromptInput { text: "Work".into(), ..Default::default() }).await.unwrap();
-                    app.coordinator().wake(&active_id, Scope::Input);
+                    app.coordinator().wake(&active_id);
                     active_started.notified().await;
                     "seeded".to_string()
                 })

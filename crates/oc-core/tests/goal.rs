@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::{body::Body, response::Response, routing::post, Router};
 use oc_core::goal::{self, Admit};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
 use oc_tools::host::JobRecovery;
@@ -147,7 +147,7 @@ impl Harness {
     /// Compacts the session and waits for it.
     async fn compact(&self, session: &str) {
         self.app.sessions.compact(session, None).await.unwrap();
-        self.app.coordinator().wake(session, Scope::Input);
+        self.app.coordinator().wake(session);
         self.wait(session).await;
     }
 
@@ -171,7 +171,7 @@ impl Harness {
 
     async fn prompt(&self, session: &str, text: &str) {
         self.app.sessions.prompt(session, PromptInput { text: text.into(), ..Default::default() }).await.unwrap();
-        self.app.coordinator().wake(session, Scope::Input);
+        self.app.coordinator().wake(session);
     }
 
     fn goal_of(&self, session: &str) -> Option<Value> {
@@ -624,7 +624,7 @@ async fn goal_plugin() {
     let s = h.session(Some("Goal session"), None).await;
     h.goal(&s, "Refactor the store").await.unwrap();
     eventually(|| !h.script.lock().work.is_empty()).await;
-    h.app.coordinator().interrupt(&s, Some(oc_core::coordinator::Reason::User), true).await;
+    { let stopped = h.app.interrupt_execution(&s, Some(oc_core::coordinator::Reason::User), false); h.app.coordinator().await_idle(&s).await; stopped };
     eventually(|| h.goal_of(&s).is_some_and(|g| g["status"] == "paused")).await;
     subset(&h.goal_of(&s), json!({"reason": "Stopped by the user"}));
     gate.notify_waiters();

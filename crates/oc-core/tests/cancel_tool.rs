@@ -260,6 +260,7 @@ async fn the_cancel_tool_cancels_the_callers_own_background_work() {
         "synthetic",
         json!({ "text": "<background-result kind=\"subagent\">", "metadata": { "childID": reported } }),
         Delivery::Queue,
+        false,
     )
     .await
     .unwrap();

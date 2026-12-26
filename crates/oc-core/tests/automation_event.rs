@@ -48,7 +48,7 @@ impl Prompter for TestPrompter {
         let wakes = self.wakes.clone();
         Box::pin(async move {
             app.sessions
-                .synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None)
+                .synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, true)
                 .await
                 .map_err(|e| match e {
                     oc_core::session::SessionError::NotFound(id) => AutomationError::SessionNotFound(id),
@@ -66,7 +66,7 @@ impl Prompter for TestPrompter {
         })
     }
 
-    fn wake(&self, session_id: &str) {
+    fn poke(&self, session_id: &str) {
         self.wakes.lock().push(session_id.to_string());
     }
 }
@@ -574,6 +574,8 @@ async fn plain_prompt_events_stay_distinct_and_quote_untrusted_fields_and_an_ove
     let inbox = h.inbox(&h.session);
     assert_eq!(inbox.len(), 2);
     assert_eq!(inbox[1].id, format!("msg_{}_2", id(&a)));
+    // The admissions rang the session's doorbell (2.6.7, #67630).
+    assert!(h.app.db.with(|c| oc_core::doorbell::rung(c, &h.session)).unwrap());
     let text = [
         "Review build status.",
         "",
@@ -678,7 +680,7 @@ async fn records_a_failed_event_prompt_moves_past_its_event_and_stays_active() {
         .unwrap()
         .id;
     let item = format!("msg_{}_1", id(&watch));
-    h.app.sessions.synthetic(&other, Some(item.clone()), "other".into(), None, None, None).await.unwrap();
+    h.app.sessions.synthetic(&other, Some(item.clone()), "other".into(), None, None, None, false).await.unwrap();
     h.start();
     let stream = h.server.next_stream().await;
     event(&stream, "one", "pending");

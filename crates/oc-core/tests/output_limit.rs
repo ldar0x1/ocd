@@ -10,7 +10,6 @@ use axum::{Router, body::Body, response::Response, routing::post};
 use oc_core::runner::CONTINUE_AFTER_OUTPUT_LIMIT;
 use oc_core::{
     app::App,
-    inbox::Scope,
     runner::Engine,
     session::{CreateInput, PromptInput},
 };
@@ -184,7 +183,7 @@ impl Harness {
             )
             .await
             .unwrap();
-        self.app.coordinator().wake(&self.session, Scope::Input);
+        self.app.coordinator().wake(&self.session);
         tokio::time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -432,7 +431,7 @@ async fn continues_after_output_limits() {
             )
             .await
             .unwrap();
-        h.app.coordinator().wake(&s.id, Scope::Input);
+        h.app.coordinator().wake(&s.id);
         tokio::time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(
             Duration::from_secs(30),

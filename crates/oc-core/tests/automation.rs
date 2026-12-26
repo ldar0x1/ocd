@@ -67,7 +67,7 @@ impl Prompter for TestPrompter {
             }
             // A rejected admission (a conflicting id) fails before any wake.
             app.sessions
-                .synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None)
+                .synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, true)
                 .await
                 .map_err(|e| AutomationError::Other(e.to_string()))?;
             if app.sessions.get(&notice.session_id).is_ok_and(|s| s.revert.is_some()) {
@@ -84,7 +84,7 @@ impl Prompter for TestPrompter {
         })
     }
 
-    fn wake(&self, session_id: &str) {
+    fn poke(&self, session_id: &str) {
         self.wakes.lock().push(session_id.to_string());
     }
 }
@@ -682,7 +682,7 @@ async fn adopts_the_child_a_crashed_run_already_started() {
         })
         .await
         .unwrap();
-    h.app.sessions.synthetic(&child, Some(msg(&automation, 1)), "once".into(), None, None, None).await.unwrap();
+    h.app.sessions.synthetic(&child, Some(msg(&automation, 1)), "once".into(), None, None, None, false).await.unwrap();
     h.tick().await;
     assert_eq!(h.pending(), vec![(msg(&automation, 1), child.clone())]);
     assert_eq!(h.children(&s), vec![child]);
@@ -851,7 +851,7 @@ async fn does_not_duplicate_a_prompt_admitted_before_a_crash() {
     let automation = h.create(json!({"sessionID": s, "name": "once", "trigger": at("in 1 minute"), "action": prompt("once")})).await.unwrap();
     h.adjust(MINUTE);
     // The previous process admitted run 1 and died before advancing the row.
-    h.app.sessions.synthetic(&s, Some(msg(&automation, 1)), "once".into(), None, None, None).await.unwrap();
+    h.app.sessions.synthetic(&s, Some(msg(&automation, 1)), "once".into(), None, None, None, false).await.unwrap();
     h.tick().await;
     assert_eq!(h.pending_ids(), vec![msg(&automation, 1)]);
     assert_eq!(h.wakes(), vec![s.clone()]);
@@ -1590,7 +1590,7 @@ async fn code_retries_failed_admission_without_committing_state_or_done_then_set
     let automation = h.create(json!({"sessionID": s, "name": "retry", "trigger": every("1 minute"), "action": action})).await.unwrap();
     let item = msg(&automation, 1);
     // A cross-session conflict rejects the admission, before any wake. Remove the conflicting item to retry.
-    h.app.sessions.synthetic(&other, Some(item.clone()), "other".into(), None, None, None).await.unwrap();
+    h.app.sessions.synthetic(&other, Some(item.clone()), "other".into(), None, None, None, false).await.unwrap();
     h.minute().await;
     assert_eq!(h.pending(), vec![(item.clone(), other.clone())]);
     assert!(h.wakes().is_empty());
@@ -1647,6 +1647,32 @@ async fn code_keeps_distinct_child_handoffs_pending_and_rewakes_the_recorded_chi
     assert_eq!(h.pending_ids(), vec![msg(&automation, 1), msg(&automation, 2)]);
 }
 
+/// `automation.test.ts` "rewakes a recorded child on restart without ringing over a user stop" (2.6.7, #67630): the
+/// admission rang the durable doorbell, a user stop silenced it since, and the restart only pokes, so the child stays
+/// stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewakes_a_recorded_child_on_restart_without_ringing_over_a_user_stop() {
+    let h = harness();
+    let s = h.session().await;
+    let action = code("return { done: true, send: { prompt: \"Check\", to: { subagent: \"helper\" } } }");
+    let automation = h.create(json!({"sessionID": s, "name": "checks", "trigger": every("1 minute"), "action": action})).await.unwrap();
+    h.minute().await;
+    let child = format!("ses_{}_1", id(&automation));
+    assert_eq!(h.wakes(), vec![child.clone()]);
+    let rung = || h.app.db.with(|c| oc_core::doorbell::rung(c, &child)).unwrap();
+    assert!(rung(), "the admission rang the child's doorbell");
+    h.app.db.with(|c| oc_core::doorbell::silence(c, &child)).unwrap();
+    h.clear_wakes();
+    let runner = tokio::spawn(h.automations.clone().run());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !h.wakes().contains(&child) {
+        assert!(std::time::Instant::now() < deadline, "no rewake");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    runner.abort();
+    assert!(!rung(), "the restart poked without ringing over the stop");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_does_not_use_an_inbox_id_to_override_changed_authority_when_retrying_an_admitted_child_prompt() {
     let h = harness();
@@ -1685,7 +1711,7 @@ async fn code_reconciles_a_child_handoff_already_delivered_before_settlement() {
         .create(SessionInput { id: Some(child.clone()), parent_id: Some(s.clone()), agent: Some("helper".into()), ..Default::default() })
         .await
         .unwrap();
-    h.app.sessions.synthetic(&child, Some(msg(&automation, 1)), "Triage the failure".into(), None, None, None).await.unwrap();
+    h.app.sessions.synthetic(&child, Some(msg(&automation, 1)), "Triage the failure".into(), None, None, None, false).await.unwrap();
     h.deliver(&child).await;
     h.minute().await;
     assert!(h.pending().is_empty());

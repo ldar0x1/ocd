@@ -23,7 +23,7 @@ pub fn message_id(session_id: &str) -> String {
 /// The plugin's `fork` hook: admits the notice into the fork (`resume: false`).
 pub async fn admit(sessions: &Sessions, session_id: &str) -> Result<(), SessionError> {
     sessions
-        .synthetic(session_id, Some(message_id(session_id)), NOTICE.to_string(), Some("Fork notice".to_string()), None, None)
+        .synthetic(session_id, Some(message_id(session_id)), NOTICE.to_string(), Some("Fork notice".to_string()), None, None, false)
         .await
         .map(|_| ())
 }

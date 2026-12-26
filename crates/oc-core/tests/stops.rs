@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use axum::{body::Body, response::Response, routing::post, Router};
 use oc_core::coordinator::Reason;
 use oc_core::step::{self, Outcome, Progress, ToolCall, ToolRun, ToolRunner};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::{LocationRef, Outcome as Idle};
 use oc_schema::Message;
@@ -231,14 +231,14 @@ async fn runs_do_not_stop_early() {
     let s = session("retry").await;
     cases.lock().insert(s.id.clone(), "case-retry");
     app.sessions.prompt(&s.id, PromptInput { text: "case-retry".into(), ..Default::default() }).await.unwrap();
-    app.coordinator().wake(&s.id, Scope::Input);
+    app.coordinator().wake(&s.id);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while counts.lock().get("case-retry").is_none() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let started = tokio::time::Instant::now();
-    assert!(app.coordinator().interrupt(&s.id, Some(Reason::User), true).await);
+    assert!({ let stopped = app.interrupt_execution(&s.id, Some(Reason::User), false); app.coordinator().await_idle(&s.id).await; stopped });
     assert!(started.elapsed() < Duration::from_secs(5), "interrupt waited out the retry delay: {:?}", started.elapsed());
     assert_eq!(app.sessions.get(&s.id).unwrap().outcome, Some(Idle::Interrupted));
     assert_eq!(counts.lock().get("case-retry"), Some(&1));
@@ -249,7 +249,7 @@ async fn runs_do_not_stop_early() {
     let s = session("close").await;
     cases.lock().insert(s.id.clone(), "case-close");
     app.sessions.prompt(&s.id, PromptInput { text: "case-close".into(), ..Default::default() }).await.unwrap();
-    app.coordinator().wake(&s.id, Scope::Input);
+    app.coordinator().wake(&s.id);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while app.permissions.list().is_empty() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;

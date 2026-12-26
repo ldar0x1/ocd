@@ -204,7 +204,8 @@ impl Engine {
     pub fn install(self: &Arc<Self>) {
         self.app.subagent_report.bind_engine(self);
         let driver: Arc<dyn Driver> = Arc::new(ExecutionDriver { engine: self.clone(), report: self.app.subagent_report.clone() });
-        if self.app.coordinator.set(crate::coordinator::Coordinator::new(driver)).is_ok() {
+        let doorbell = Arc::new(crate::doorbell::Durable(self.app.db.clone()));
+        if self.app.coordinator.set(crate::coordinator::Coordinator::with_doorbell(driver, doorbell)).is_ok() {
             self.goal_spawn();
             // The OpenAI plugin keeps Persistent mode's instruction in step with the selected model.
             self.persistent_spawn();
@@ -3097,16 +3098,46 @@ struct ExecutionDriver {
     report: Arc<crate::subagent_report::SubagentReport>,
 }
 
+/// `Silenced`: rolls back `session.execution.started` when a stop silenced the doorbell before the start could take it.
+#[derive(Debug, thiserror::Error)]
+#[error("the session's doorbell was silenced before its execution started")]
+struct Silenced;
+
 #[async_trait]
 impl Driver for ExecutionDriver {
-    async fn started(&self, key: &str) {
+    /// Write-ahead claim: starting records the durable intent that a turn is in flight, in the same transaction as the
+    /// started event, and moves the doorbell into it. Terminals release it, except shutdown interruption, which keeps
+    /// the claim so the next server start resumes the turn. An unforced start with nothing to take was silenced by a
+    /// stop: it rolls back and publishes nothing. A start that a stop overtook (`live` is false) takes nothing: the
+    /// doorbell belongs to the stop, and settlement reads it for any successor.
+    async fn started(&self, key: &str, force: bool, live: crate::coordinator::Live, continued: bool) -> crate::coordinator::Started {
+        use crate::coordinator::Started;
         let jobs = &self.engine.app.jobs;
         // Bind before the started commit so a cancel arriving in that window still matches this generation.
         let before = jobs.current_generation(key);
-        let r = self.engine.app.bus.commit_with(
-            vec![SessionEvent::ExecutionStarted { session_id: key.into() }.into()],
-            |c, _, _| Ok(crate::session::Sessions::claim(c, key)?),
-        );
+        let r = self.engine.app.bus.commit_with(vec![SessionEvent::ExecutionStarted { session_id: key.into() }.into()], |c, _, _| {
+            // Continuing an interrupted turn keeps any doorbell admitted after the crash, so a failed continuation
+            // does not strand queued work behind a parked prompt.
+            if continued {
+                crate::session::Sessions::claim(c, key)?;
+                return Ok(());
+            }
+            if !live() {
+                if !force {
+                    return Err(Silenced.into());
+                }
+                crate::session::Sessions::claim(c, key)?;
+                return Ok(());
+            }
+            let taken = crate::doorbell::claim_and_take(c, key, oc_schema::id::now_ms() as i64)?;
+            if !force && !taken {
+                return Err(Silenced.into());
+            }
+            if !taken {
+                crate::session::Sessions::claim(c, key)?;
+            }
+            Ok(())
+        });
         match r {
             Ok(events) => {
                 let seq = events.first().and_then(|e| e.durable.as_ref()).map(|d| d.seq).unwrap_or(0);
@@ -3119,23 +3150,58 @@ impl Driver for ExecutionDriver {
                         subagent_join: None,
                     },
                 );
+                Started::Took
             }
-            Err(e) => tracing::error!(sessionID = key, error = %e, "Failed to publish Session execution lifecycle"),
+            Err(e) if e.downcast_ref::<Silenced>().is_some() => Started::Silenced,
+            Err(e) => {
+                tracing::error!(sessionID = key, error = %e, "Failed to publish Session execution lifecycle");
+                Started::Took
+            }
         }
     }
 
-    async fn drain(&self, key: &str, force: bool, scope: Scope, continued: bool, cancel: CancellationToken) -> Result<(), DrainError> {
+    /// Drains with `input` scope: a resume after an interrupt only rings when control work is left, and the boolean
+    /// doorbell then drains queued prompts in order after it (2.6.7, #67630).
+    async fn drain(&self, key: &str, force: bool, continued: bool, cancel: CancellationToken) -> Result<(), DrainError> {
         // `setJoin`: the settlement reads `subagent_join` as the drain saw it at the session's location.
         if let Some(session) = self.engine.app.db.session_get(key).ok().flatten()
             && let Some(join) = self.engine.subagent_join_at(&session).await
         {
             self.report.set_join(key, join);
         }
-        let r = self.engine.drain(key, force, scope, continued, cancel).await;
+        let db = &self.engine.app.db;
+        let reach = if continued { inbox::Reach::Control } else { inbox::Reach::Input };
+        let before = db.with(|c| inbox::boundary(c, key, reach)).ok();
+        let r = self.engine.drain(key, force, Scope::Input, continued, cancel).await;
         if let Err(DrainError::Failed(e)) = &r {
             tracing::error!(sessionID = key, error = %e, "Failed to drain Session");
+            // A failed drain that consumed work can leave a control item or a queued prompt behind with no ring of its
+            // own, so settlement would end the busy period and strand it. Ring for it; an untouched head would only
+            // repeat what just failed. Serialized with a stop in one transaction, so a user interrupt that raced the
+            // failure cannot be rung again.
+            let coordinator = self.engine.app.coordinator.get();
+            let rearmed = db.transaction(|c| {
+                if coordinator.and_then(|co| co.interruption(key)).is_some() {
+                    return Ok(());
+                }
+                let after = inbox::boundary(c, key, reach)?;
+                if before.as_ref().and_then(|b| b.head()) != after.head() && after.drainable() {
+                    crate::doorbell::ring(c, key)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = rearmed {
+                tracing::error!(sessionID = key, %error, "failed to re-ring the doorbell after a failed drain");
+            }
         }
         r
+    }
+
+    fn silence_idle(&self, key: &str) -> bool {
+        crate::doorbell::silence_idle(&self.engine.app.db, key).unwrap_or_else(|error| {
+            tracing::error!(sessionID = key, %error, "failed to silence an idle doorbell");
+            false
+        })
     }
 
     /// One terminal observation per busy period: the terminal event, the claim release and the subagent report

@@ -341,6 +341,7 @@ CREATE TABLE `session_v2` (
           `time_archived` integer,
           `time_suspended` integer,
           `resume_attempts` integer DEFAULT 0 NOT NULL,
+          `doorbell` integer DEFAULT false NOT NULL,
           CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
         );
 CREATE TABLE `space` (
@@ -400,6 +401,7 @@ CREATE INDEX `session_v2_project_idx` ON `session_v2` (`project_id`);
 CREATE INDEX `session_v2_workspace_idx` ON `session_v2` (`workspace_id`);
 CREATE INDEX `session_v2_parent_time_updated_idx` ON `session_v2` (`parent_id`,`time_updated`);
 CREATE INDEX `session_v2_time_suspended_idx` ON `session_v2` (`time_suspended`) WHERE "session_v2"."time_suspended" is not null;
+CREATE INDEX `session_v2_doorbell_idx` ON `session_v2` (`id`) WHERE "session_v2"."doorbell" = 1;
 CREATE INDEX `space_revision_idx` ON `space` (`space`,`revision`);
 CREATE INDEX `space_live_idx` ON `space` (`space`,`revision`) WHERE "space"."value" is not null;
 CREATE INDEX `space_tombstone_idx` ON `space` (`space`,`revision`,`value`) WHERE "space"."value" is null;

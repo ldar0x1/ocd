@@ -855,12 +855,21 @@ impl Engine {
             metadata.insert("path".into(), json!(path));
             let admitted = app
                 .sessions
-                .synthetic(&session_id, info.notification_id.clone(), notice(&video_id, state, &body), Some("Video generation".into()), Some(metadata), None)
+                .synthetic(
+                    &session_id,
+                    info.notification_id.clone(),
+                    notice(&video_id, state, &body),
+                    Some("Video generation".into()),
+                    Some(metadata),
+                    None,
+                    true,
+                )
                 .await;
-            if admitted.is_ok_and(|admitted| app.sessions.should_wake_synthetic(&session_id, &admitted))
+            if admitted.is_ok()
+                && app.sessions.pokeable(&session_id)
                 && let Some(c) = app.coordinator.get()
             {
-                c.wake(&session_id, crate::inbox::Scope::Input);
+                c.poke(&session_id);
             }
             if let Some(n) = &info.notification_id {
                 app.jobs.complete_background(n);

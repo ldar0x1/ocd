@@ -37,7 +37,8 @@
    "time_idle": null,
    "time_viewed": null,
    "idle_outcome": null,
-   "time_busy": null
+   "time_busy": null,
+   "doorbell": 0
   },
   {
    "id": "ses_fff000000002AAAAAAAAAAAAAA",
@@ -76,7 +77,8 @@
    "time_idle": null,
    "time_viewed": null,
    "idle_outcome": null,
-   "time_busy": null
+   "time_busy": null,
+   "doorbell": 0
   },
   {
    "id": "ses_fff000000003AAAAAAAAAAAAAA",
@@ -115,7 +117,8 @@
    "time_idle": null,
    "time_viewed": null,
    "idle_outcome": null,
-   "time_busy": null
+   "time_busy": null,
+   "doorbell": 0
   },
   {
    "id": "ses_fff000000004AAAAAAAAAAAAAA",
@@ -154,7 +157,8 @@
    "time_idle": null,
    "time_viewed": null,
    "idle_outcome": null,
-   "time_busy": null
+   "time_busy": null,
+   "doorbell": 0
   },
   {
    "id": "ses_fff000000005AAAAAAAAAAAAAA",
@@ -193,7 +197,8 @@
    "time_idle": null,
    "time_viewed": null,
    "idle_outcome": null,
-   "time_busy": null
+   "time_busy": null,
+   "doorbell": 0
   }
  ],
  "session_message": [

@@ -888,28 +888,10 @@ impl Jobs {
     }
 
     /// `completeBackground`: delete the row once its notice is admitted. Still-running work keeps its entry, but must
-    /// not write its row again when it settles.
+    /// not write its row again when it settles. The admission already rang the owner's doorbell (2.6.7), so nothing
+    /// moves to the inbox row any more.
     pub fn complete_background(&self, notification_id: &str) {
-        self.complete_background_waking(notification_id, None);
-    }
-
-    /// `completeBackground(notificationID, wakeParent)` (2.4.5, #63416): before the outbox row goes, its wake moves
-    /// to the admitted notice in the parent's inbox (`wake_on_restart`), so a parent woken by a delivered report is
-    /// woken again after a restart that came before it ran. A parent with a staged revert is not marked; delivery and
-    /// cancellation of the notice consume the mark with the row.
-    pub fn complete_background_waking(&self, notification_id: &str, wake_parent: Option<&str>) {
-        let acknowledged = self.db.transaction(|c| {
-            if let Some(parent) = wake_parent {
-                c.execute(
-                    "UPDATE session_inbox SET wake_on_restart = 1 WHERE id = ?1 AND session_id = ?2 AND type = 'synthetic' \
-                     AND EXISTS (SELECT 1 FROM session_v2 WHERE id = ?2 AND revert IS NULL)",
-                    rusqlite::params![notification_id, parent],
-                )?;
-            }
-            c.execute("DELETE FROM job WHERE notification_id = ?", [notification_id])?;
-            Ok(())
-        });
-        if let Err(e) = acknowledged {
+        if let Err(e) = self.db.with(|c| c.execute("DELETE FROM job WHERE notification_id = ?", [notification_id])) {
             tracing::error!(error = %e, notificationID = notification_id, "failed to complete background job");
         }
         let mut jobs = self.jobs.lock();
@@ -1324,8 +1306,8 @@ pub fn subagent_notice_with(
     })
 }
 
-/// `SubagentCompletion.deliver`: admit the notice in the parent (without waking it) and acknowledge the row, moving
-/// its wake onto the admitted notice.
+/// `SubagentCompletion.deliver`: admit the notice in the parent, ringing its doorbell in the admission's commit (the
+/// caller pokes it), and acknowledge the row.
 pub async fn deliver_subagent(
     app: &crate::app::App,
     status: JobStatus,
@@ -1348,9 +1330,9 @@ pub async fn deliver_subagent_with(
     join: bool,
 ) -> Result<(), crate::session::SessionError> {
     let Some(notice) = subagent_notice_with(status, output, error, notification_id.clone(), recovery, join) else { return Ok(()) };
-    app.sessions.synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None).await?;
+    app.sessions.synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, true).await?;
     if let Some(n) = &notification_id {
-        app.jobs.complete_background_waking(n, Some(&notice.session_id));
+        app.jobs.complete_background(n);
     }
     Ok(())
 }

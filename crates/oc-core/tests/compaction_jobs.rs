@@ -9,7 +9,7 @@ use axum::{body::Body, response::Response, routing::post, Router};
 use oc_core::compaction::{build_prompt, CompactOutcome, Trigger};
 use oc_core::compaction_lists::{MAX_COMMAND_CHARS, MAX_IDLE, MAX_SUBAGENTS};
 use oc_core::job::StartInput;
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::event::SessionEvent;
 use oc_schema::message::CompactionReason;
 use oc_schema::types::LocationRef;
@@ -63,7 +63,7 @@ impl H {
 
     async fn turn(&self, session: &str) {
         self.app.sessions.prompt(session, PromptInput { text: "Question".into(), ..Default::default() }).await.unwrap();
-        self.app.coordinator().wake(session, Scope::Input);
+        self.app.coordinator().wake(session);
         tokio::time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(Duration::from_secs(60), self.app.coordinator().await_idle(session)).await.unwrap();
     }

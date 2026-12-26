@@ -8,7 +8,6 @@ use std::time::Duration;
 use axum::{Router, body::Body, response::Response, routing::post};
 use oc_core::{
     app::App,
-    inbox::Scope,
     runner::Engine,
     session::{CreateInput, PromptInput},
 };
@@ -140,7 +139,7 @@ async fn repairs_tool_input_unless_removed() {
             .await
             .unwrap();
         app.sessions.prompt(&s.id, PromptInput { text: "read it".into(), ..Default::default() }).await.unwrap();
-        app.coordinator().wake(&s.id, Scope::Input);
+        app.coordinator().wake(&s.id);
         tokio::time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(Duration::from_secs(30), app.coordinator().await_idle(&s.id)).await.unwrap();
         let messages: Vec<Message> = app.db.session_messages(&s.id).unwrap().into_iter().map(|(_, m)| m).collect();

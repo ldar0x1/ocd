@@ -36,6 +36,7 @@ pub mod shared_cache;
 pub mod provider_refresh;
 pub mod provider_reload;
 pub mod discovery;
+pub mod doorbell;
 pub mod errors;
 pub mod fork_notice;
 pub mod form;

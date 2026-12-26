@@ -192,7 +192,7 @@ impl Tool for CreateTool {
             let input = crate::session::PromptInput { text: text.clone(), metadata: Some(metadata(&from.id)), ..Default::default() };
             app.sessions.prompt(&session.id, input).await.map_err(|e| leaf(UNABLE, e))?;
             if let Some(c) = app.coordinator.get() {
-                c.wake(&session.id, crate::inbox::Scope::Input);
+                c.poke(&session.id);
             }
         }
         let directory = session.location.directory.clone();
@@ -262,7 +262,7 @@ impl Tool for PromptTool {
         };
         app.sessions.prompt(&target.id, prompt).await.map_err(|e| leaf(&unable, e))?;
         if let Some(c) = app.coordinator.get() {
-            c.wake(&target.id, crate::inbox::Scope::Input);
+            c.poke(&target.id);
         }
         Ok(text_result(format!("Prompt delivered to session {}.", target.id), json!({ "delivered": true })))
     }

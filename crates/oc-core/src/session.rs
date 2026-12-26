@@ -49,6 +49,9 @@ pub struct PromptInput {
     pub skills: Option<Vec<SkillAttachment>>,
     pub metadata: Option<Metadata>,
     pub delivery: Option<Delivery>,
+    /// `resume: false` admits the prompt without ringing the session's doorbell (the caller runs it through
+    /// `resume`); otherwise the admission rings it and the caller pokes the session.
+    pub resume: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -226,7 +229,8 @@ impl Sessions {
         Ok(())
     }
 
-    /// Admit a prepared user prompt; returns the inbox `User` record JSON.
+    /// Admit a prepared user prompt; returns the inbox `User` record JSON. Unless `resume` is false, the admission
+    /// rings the session's doorbell in its commit, and the caller pokes the session; a reconciled retry rings nothing.
     /// Attachment/skill preparation happens before this call.
     pub async fn prompt(&self, session_id: &str, input: PromptInput) -> Result<Value, SessionError> {
         let session = self.get(session_id)?;
@@ -256,10 +260,15 @@ impl Sessions {
             payload.insert("metadata".into(), Value::Object(m.clone()));
         }
         let delivery = input.delivery.unwrap_or(Delivery::Steer);
-        inbox::admit(&self.bus, &self.locks, session_id, &id, "user", Value::Object(payload), delivery).await?;
+        let wake = input.resume != Some(false);
+        inbox::admit(&self.bus, &self.locks, session_id, &id, "user", Value::Object(payload), delivery, wake).await?;
         Ok(self.inbox_item(session_id, &id)?.map(|r| r.to_api()).unwrap_or(Value::Null))
     }
 
+    /// `Session.synthetic`: admits a synthetic notice; with `wake` (`resume` not false) the admission rings the
+    /// session's doorbell in its commit, and the caller pokes the session when [`Sessions::pokeable`] says so. A
+    /// reconciled duplicate rings nothing.
+    #[allow(clippy::too_many_arguments)]
     pub async fn synthetic(
         &self,
         session_id: &str,
@@ -268,6 +277,7 @@ impl Sessions {
         description: Option<String>,
         metadata: Option<Metadata>,
         delivery: Option<Delivery>,
+        wake: bool,
     ) -> Result<Value, SessionError> {
         self.get(session_id)?;
         let id = id.unwrap_or_else(oc_schema::id::message);
@@ -282,36 +292,15 @@ impl Sessions {
         if let Some(m) = metadata {
             payload.insert("metadata".into(), Value::Object(m));
         }
-        inbox::admit(&self.bus, &self.locks, session_id, &id, "synthetic", Value::Object(payload), delivery.unwrap_or(Delivery::Steer)).await?;
+        inbox::admit(&self.bus, &self.locks, session_id, &id, "synthetic", Value::Object(payload), delivery.unwrap_or(Delivery::Steer), wake)
+            .await?;
         Ok(self.inbox_item(session_id, &id)?.map(|r| r.to_api()).unwrap_or(Value::Null))
     }
 
-    /// `Session.synthetic`'s wake (2.6.4, #69719): a notice admitted to wake its session (not reverted, `resume` not
-    /// false) is marked `wake_on_restart` before the wake, so a wake lost to a shutdown or crash is replayed by the
-    /// next boot until a turn delivers the notice. Callers wake right after.
-    pub fn mark_wake_on_restart(&self, session_id: &str, id: &str) -> anyhow::Result<()> {
-        self.bus.db().with(|c| {
-            c.execute(
-                "UPDATE session_inbox SET wake_on_restart = 1 WHERE id = ?1 AND session_id = ?2 AND type = 'synthetic'",
-                rusqlite::params![id, session_id],
-            )
-        })?;
-        Ok(())
-    }
-
-    /// After [`Sessions::synthetic`] admitted `admitted` to wake its session: unless the session is reverted, marks
-    /// the notice to wake on restart and returns true, and the caller wakes the session.
-    pub fn should_wake_synthetic(&self, session_id: &str, admitted: &Value) -> bool {
-        let Ok(session) = self.get(session_id) else { return false };
-        if session.revert.is_some() {
-            return false;
-        }
-        if let Some(id) = admitted.get("id").and_then(Value::as_str)
-            && let Err(error) = self.mark_wake_on_restart(session_id, id)
-        {
-            tracing::warn!(sessionID = session_id, %error, "failed to mark a notice to wake on restart");
-        }
-        true
+    /// Whether an admission that rang the session's doorbell should poke it: the session exists and has no staged
+    /// revert (a reverted session's doorbell stays muted until the revert clears).
+    pub fn pokeable(&self, session_id: &str) -> bool {
+        self.get(session_id).is_ok_and(|session| session.revert.is_none())
     }
 
     pub async fn compact(&self, session_id: &str, delivery: Option<Delivery>) -> Result<Value, SessionError> {
@@ -319,7 +308,8 @@ impl Sessions {
         Self::require_open(&session)?;
         self.commit_revert(&session)?;
         let id = oc_schema::id::message();
-        inbox::admit(&self.bus, &self.locks, session_id, &id, "compaction", json!({}), delivery.unwrap_or(Delivery::Steer)).await?;
+        // Every accepted compaction request rings the doorbell (`admitCompaction`).
+        inbox::admit(&self.bus, &self.locks, session_id, &id, "compaction", json!({}), delivery.unwrap_or(Delivery::Steer), true).await?;
         Ok(self.inbox_item(session_id, &id)?.map(|r| r.to_api()).unwrap_or(Value::Null))
     }
 
@@ -464,16 +454,9 @@ impl Sessions {
         Ok(())
     }
 
+    /// `store.release`: releases the claim and resets resume accounting; terminal events call this on commit. The
+    /// doorbell is left alone: work recorded during settlement still needs a successor (2.6.7).
     pub fn release(c: &rusqlite::Connection, session: &str) -> rusqlite::Result<()> {
-        Self::release_through(c, session, None)
-    }
-
-    /// `store.release(sessionID, wakeThroughSeq)` (2.4.5, #63416): a terminal also retires the restart wakes of the
-    /// rows its execution started with; a row admitted while it settled keeps its wake for a successor.
-    pub fn release_through(c: &rusqlite::Connection, session: &str, wake_through_seq: Option<i64>) -> rusqlite::Result<()> {
-        if let Some(seq) = wake_through_seq {
-            crate::inbox::retire_wakes(c, session, Some(seq))?;
-        }
         c.execute("UPDATE session_v2 SET time_suspended = NULL, resume_attempts = 0 WHERE id = ?", [session])?;
         Ok(())
     }

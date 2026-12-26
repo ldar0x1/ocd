@@ -307,8 +307,9 @@ pub async fn tick(app: &App, now: i64) -> anyhow::Result<()> {
         .prompt(&session, crate::session::PromptInput { text, delivery: Some(oc_schema::event::Delivery::Queue), ..Default::default() })
         .await?;
     app.db.kv_set(&key, &State { session: Some(session.clone()), pending: None, last: now }.to_value())?;
+    // The admission rang the doorbell.
     if let Some(coordinator) = app.coordinator.get() {
-        coordinator.wake(&session, crate::inbox::Scope::Input);
+        coordinator.poke(&session);
     }
     Ok(())
 }

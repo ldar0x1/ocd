@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Body, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::{FinishReason, LocationRef, Outcome};
 use oc_schema::Message;
@@ -111,7 +111,7 @@ async fn prompt_runs_codemode_execute() {
         .await
         .unwrap();
     app.sessions.prompt(&s.id, PromptInput { text: "what is in hello.txt?".into(), ..Default::default() }).await.unwrap();
-    app.coordinator().wake(&s.id, Scope::Input);
+    app.coordinator().wake(&s.id);
     tokio::time::sleep(Duration::from_millis(50)).await;
     tokio::time::timeout(Duration::from_secs(20), app.coordinator().await_idle(&s.id)).await.unwrap();
 

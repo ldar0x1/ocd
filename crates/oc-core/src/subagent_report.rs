@@ -61,7 +61,7 @@ struct Held {
     outcome: Outcome,
 }
 
-/// A wake to use instead of the coordinator's (restart recovery defers its wakes).
+/// A poke to use instead of the coordinator's (restart recovery defers its pokes until every resume is counted).
 pub type Wake = Arc<dyn Fn(&str) + Send + Sync>;
 
 enum PostCommit {
@@ -325,7 +325,6 @@ pub fn blocking(app: &App, session: &str) -> Vec<BlockingItem> {
 pub struct Settlement {
     session_id: String,
     outcome: Outcome,
-    period: Option<Period>,
     /// Where the report's turns start: the period's start, or a held report's saved cursor.
     cursor: Option<i64>,
     job: SubagentReportState,
@@ -454,7 +453,6 @@ impl SubagentReport {
                 return Settlement {
                     session_id: session.to_string(),
                     outcome,
-                    period,
                     cursor: started_seq,
                     job: SubagentReportState::None,
                     background: live_job,
@@ -487,7 +485,6 @@ impl SubagentReport {
         Settlement {
             session_id: session.to_string(),
             outcome,
-            period,
             cursor,
             background: matches!(job, SubagentReportState::Background { .. }),
             job,
@@ -507,7 +504,8 @@ impl SubagentReport {
     }
 
     /// `recheck`: a held report whose blocking work is gone settles now. An active session is rechecked once it is
-    /// idle. With `wake` (restart recovery), a held session with prompts of its own pending is woken instead.
+    /// idle. With `wake` (restart recovery), a held session with prompts of its own pending rings its doorbell for
+    /// them and is poked through `wake` instead (2.6.7).
     pub fn recheck(self: &Arc<Self>, session: String, wake: Option<Wake>) -> futures::future::BoxFuture<'static, ()> {
         let this = self.clone();
         Box::pin(async move {
@@ -532,6 +530,9 @@ impl SubagentReport {
             if let Some(wake) = &wake
                 && pending_inbox(&app, &session).iter().any(|item| item.session_id == session)
             {
+                if let Err(error) = app.db.with(|c| crate::doorbell::ring(c, &session)) {
+                    tracing::error!(sessionID = %session, %error, "failed to ring a held subagent's doorbell");
+                }
                 wake(&session);
                 return;
             }
@@ -670,7 +671,7 @@ impl Settlement {
     /// Runs inside the terminal event's `BEGIN IMMEDIATE` commit: SQL on that connection only.
     pub fn commit(&self, c: &Connection) -> anyhow::Result<()> {
         *self.post.lock() = PostCommit::None;
-        crate::session::Sessions::release_through(c, &self.session_id, self.period.map(|p| p.started_seq))?;
+        crate::session::Sessions::release(c, &self.session_id)?;
         if !self.reports {
             return Ok(());
         }
@@ -772,8 +773,10 @@ pub async fn publish_terminal(app: &App, session: &str, event: SessionEvent, set
     })
 }
 
-/// `deliverReport`: admits the report in its parent, acknowledges its row and wakes the parent (through `wake` when
-/// given). A running held job is released once delivery is over, whatever became of it.
+/// `deliverReport`: admits the report in its parent (the admission rings the parent's doorbell), acknowledges its row
+/// and pokes the parent (through `wake` when given). Stateless: a stop that raced the admission silenced the doorbell,
+/// so the poke cannot revive the parent, busy or idle; a reverted parent's doorbell stays muted until the revert
+/// clears. A running held job is released once delivery is over, whatever became of it.
 async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, join: bool, wake: Option<Wake>) -> anyhow::Result<()> {
     let JobRecovery::Subagent { parent_session_id, child_session_id, .. } = &report.recovery else { return Ok(()) };
     if app.sessions.get(parent_session_id).is_err()
@@ -830,7 +833,7 @@ async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, join: bool
             Some(wake) => wake(parent_session_id),
             None => {
                 if let Some(c) = app.coordinator.get() {
-                    c.wake(parent_session_id, crate::inbox::Scope::Input);
+                    c.poke(parent_session_id);
                 }
             }
         }

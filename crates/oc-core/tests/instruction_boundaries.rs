@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Body, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::event::SessionEvent;
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -226,7 +226,7 @@ async fn instruction_state_at_fork_and_revert_boundaries() {
         let mock = mock.clone();
         async move {
             app.sessions.prompt(&id, PromptInput { text: text.into(), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&id, Scope::Input);
+            app.coordinator().wake(&id);
             idle(&app, &id).await;
             mock.requests.lock().last().cloned().unwrap()
         }
@@ -237,7 +237,7 @@ async fn instruction_state_at_fork_and_revert_boundaries() {
         async move {
             mock.turns.lock().push_back(text("## Objective\n- summary"));
             app.sessions.compact(&id, None).await.unwrap();
-            app.coordinator().wake(&id, Scope::Input);
+            app.coordinator().wake(&id);
             idle(&app, &id).await;
         }
     };

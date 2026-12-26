@@ -597,12 +597,12 @@ pub struct Notice {
 
 /// What the automation service needs from the server.
 pub trait Prompter: Send + Sync {
-    /// `sessions.synthetic({ ..., delivery: "steer" })`: admits a synthetic notice into the session's inbox and wakes
-    /// the session unless it has a revert staged. A run's handoff (`id` set) is admitted in the session's location
+    /// `sessions.synthetic({ ..., delivery: "steer" })`: admits a synthetic notice into the session's inbox, ringing
+    /// its doorbell in the admission's commit, and pokes the session unless it has a revert staged. A run's handoff (`id` set) is admitted in the session's location
     /// (`instances.provide(target)`), so a missing folder fails it.
     fn admit(&self, notice: Notice) -> BoxFuture<'static, Result<(), AutomationError>>;
-    /// `execution.wake(sessionID)`
-    fn wake(&self, session_id: &str);
+    /// `execution.poke(sessionID)`: starts a drain if the session's doorbell rings; never rings it.
+    fn poke(&self, session_id: &str);
     /// Boots the location of `directory` the way the server does on first use (reading its config boots it), before
     /// the service reads that config.
     fn boot(&self, _directory: &str) -> BoxFuture<'static, ()> {
@@ -1065,13 +1065,26 @@ impl Automations {
         Some(paused)
     }
 
-    fn pending(&self, message_id: &str) -> bool {
-        self.db.with(|c| c.query_row("SELECT id FROM session_inbox WHERE id = ?", [message_id], |_| Ok(())).optional()).ok().flatten().is_some()
+    /// A coalesced timer prompt still pending: rings the target's doorbell in the same transaction as the check, in
+    /// case the first wake was lost (2.6.7). False when the prompt is gone.
+    fn ring_pending(&self, message_id: &str, target: &str) -> bool {
+        self.db
+            .transaction(|c| {
+                let pending = c.query_row("SELECT id FROM session_inbox WHERE id = ?", [message_id], |_| Ok(())).optional()?.is_some();
+                if pending {
+                    crate::doorbell::ring(c, target)?;
+                }
+                Ok(pending)
+            })
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "automation coalesced prompt check failed");
+                false
+            })
     }
 
-    fn wake(&self, session_id: &str) {
+    fn poke(&self, session_id: &str) {
         if let Some(prompter) = self.prompter.get() {
-            prompter.wake(session_id);
+            prompter.poke(session_id);
         }
     }
 
@@ -1457,10 +1470,10 @@ impl Automations {
             if event.is_none()
                 && to.get("session").is_some()
                 && let Some(last) = &record.history.last_message_id
-                && self.pending(last)
+                && self.ring_pending(last, &target.id)
             {
                 if target.revert.is_none() {
-                    self.wake(&target.id);
+                    self.poke(&target.id);
                 }
                 self.settle(record, run, Outcome { ended: self.clock.now(), updated: Some(now), note: Note::outcome("skipped"), ..Default::default() });
                 return Ok(());
@@ -1687,8 +1700,10 @@ impl Automations {
         })
     }
 
-    /// `rewake`: a crash between admission and a session claiming the work can lose the wake. Each automation
-    /// records only its last admission, not earlier pending children. A session with a revert staged is left alone.
+    /// `rewake`: a crash between admission and a session claiming the work can lose the wake. Admission rang the
+    /// durable doorbell, so a poke hears it, and a user stop that silenced it since stays silent (2.6.7). Each
+    /// automation records only its last admission, not earlier pending children. A session with a revert staged, or
+    /// one claimed (the restart resumes it), is left alone.
     fn rewake(&self) {
         let sessions: Vec<String> = self
             .db
@@ -1696,7 +1711,8 @@ impl Automations {
                 let mut stmt = c.prepare(
                     "SELECT DISTINCT session_inbox.session_id FROM automation \
                      INNER JOIN session_inbox ON session_inbox.id = automation.last_message_id \
-                     INNER JOIN session_v2 ON session_v2.id = session_inbox.session_id WHERE session_v2.revert IS NULL",
+                     INNER JOIN session_v2 ON session_v2.id = session_inbox.session_id \
+                     WHERE session_v2.revert IS NULL AND session_v2.time_suspended IS NULL",
                 )?;
                 stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()
             })
@@ -1705,7 +1721,7 @@ impl Automations {
                 Vec::new()
             });
         for session in sessions {
-            self.wake(&session);
+            self.poke(&session);
         }
     }
 

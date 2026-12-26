@@ -164,7 +164,7 @@ fn a_database_migrated_from_2_1_4_matches_a_fresh_database() {
         })
         .unwrap()
     };
-    assert_eq!(ids(&migrated).len(), 79);
+    assert_eq!(ids(&migrated).len(), 80);
     assert_eq!(ids(&migrated), ids(&fresh));
     assert_eq!(ids(&fresh).last().unwrap(), "20261220221803_clear_env_secret");
 
@@ -202,8 +202,8 @@ fn py_opt(s: &Option<String>) -> String {
     s.as_deref().map(py_str).unwrap_or_else(|| "None".into())
 }
 
-/// The schema dump `tests/fixtures/schema-2.6.4.txt` holds, taken from a 2.1.4 database that the real
-/// opencode 2.6.4 binary migrated (a fresh 2.5.1 database dumps the same): migration ids, every table's columns and foreign keys, every index.
+/// The schema dump `tests/fixtures/schema-2.6.7.txt` holds, taken from a 2.1.4 database that the real
+/// opencode 2.6.7 binary migrated (the same dump of the 2.6.4 binary's matched the fixture it replaces): migration ids, every table's columns and foreign keys, every index.
 fn schema_dump(db: &Database) -> String {
     db.with(|c| {
         let mut out = Vec::new();
@@ -243,14 +243,12 @@ fn schema_dump(db: &Database) -> String {
     .unwrap()
 }
 
-/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.6.4 binary gives a
-/// migrated 2.1.4 database (and a fresh one), plus 2.6.7's `20261220221803_clear_env_secret`, which changes no table.
-/// (2.6.7's other migration, `20261218030000_session_doorbell`, comes with the doorbell.)
+/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.6.7 binary gives a
+/// migrated 2.1.4 database: 80 migrations, with `20261218030000_session_doorbell`'s `session_v2.doorbell` column and
+/// partial index.
 #[test]
-fn schema_matches_the_one_the_2_6_4_binary_migrates_to() {
-    let expected = include_str!("fixtures/schema-2.6.4.txt")
-        .replacen("migrations 78: last=20261211112203_session_asset", "migrations 79: last=20261220221803_clear_env_secret", 1)
-        .replacen("  mig 20261211112203_session_asset\n", "  mig 20261211112203_session_asset\n  mig 20261220221803_clear_env_secret\n", 1);
+fn schema_matches_the_one_the_2_6_7_binary_migrates_to() {
+    let expected = include_str!("fixtures/schema-2.6.7.txt");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("opencode.db");
     {
@@ -1136,7 +1134,7 @@ fn a_fresh_database_imports_legacy_credentials() {
         .unwrap();
     assert_eq!(rows, [("openai".to_string(), "OAuth".to_string())]);
     let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 79);
+    assert_eq!(n, 80);
 }
 
 /// `database-migration.test.ts` "leaves legacy credentials out of in-memory databases" (2.3.1): only a database file
@@ -1276,7 +1274,7 @@ fn the_automation_table_has_no_session_foreign_key() {
 
 /// 2.4.1's machine migrations (`20261119211416_machine`, `20261120004954_machine-key`) run whatever the `machines`
 /// flag says: a database as opencode 2.3.2 left it gets the `machine` table with a unique `key` (and 2.4.3's `space`
-/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 76 of 79.)
+/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 77 of 80.)
 #[test]
 fn a_2_3_2_database_gets_the_machine_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -1301,7 +1299,7 @@ fn a_2_3_2_database_gets_the_machine_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 76);
+        assert_eq!(n, 77);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1342,7 +1340,7 @@ fn a_2_4_1_database_gets_the_space_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 78);
+        assert_eq!(n, 79);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1383,7 +1381,7 @@ fn a_2_4_6_database_gets_the_env_secret_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 78);
+        assert_eq!(n, 79);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1448,6 +1446,51 @@ fn clear_env_secret_empties_the_retained_table() {
     assert_eq!(done, 1);
 }
 
+/// `database-migration.test.ts` (2.6.7, #67630) "backfills wake_on_restart marks into doorbells, clears the marks,
+/// and retains the column": `20261218030000_session_doorbell` rings the doorbell of every session with a marked inbox
+/// row (queued and reverted ones too), zeroes the marks and keeps `session_inbox.wake_on_restart` for a downgrade.
+#[test]
+fn session_doorbell_backfills_wake_on_restart_marks() {
+    let db = Database::memory_through("20261211112203_session_asset").unwrap();
+    db.with(|c| {
+        c.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated, revert) VALUES
+               ('ses_marked', 'global', 's', '/', 'v', 1, 7, NULL),
+               ('ses_queued', 'global', 's', '/', 'v', 1, 7, NULL),
+               ('ses_reverted', 'global', 's', '/', 'v', 1, 7, '{}'),
+               ('ses_quiet', 'global', 's', '/', 'v', 1, 7, NULL);
+             INSERT INTO session_inbox (id, session_id, type, payload, delivery, wake_on_restart, enqueued_seq, time_created) VALUES
+               ('msg_marked', 'ses_marked', 'synthetic', '{}', 'steer', 1, 1, 1),
+               ('msg_queued', 'ses_queued', 'user', '{}', 'queue', 1, 1, 1),
+               ('msg_reverted', 'ses_reverted', 'synthetic', '{}', 'steer', 1, 1, 1),
+               ('msg_quiet', 'ses_quiet', 'user', '{}', 'steer', 0, 1, 1);
+             PRAGMA foreign_keys = ON;",
+        )
+    })
+    .unwrap();
+    oc_storage::migrate::apply(&db, None).unwrap();
+    let rows = |sql: &str| -> Vec<(String, i64)> {
+        db.with(|c| {
+            let mut s = c.prepare(sql)?;
+            let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+            r
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        rows("SELECT id, doorbell FROM session_v2 ORDER BY id"),
+        [("ses_marked".into(), 1), ("ses_queued".into(), 1), ("ses_quiet".into(), 0), ("ses_reverted".into(), 1)]
+    );
+    assert_eq!(
+        rows("SELECT id, wake_on_restart FROM session_inbox ORDER BY id"),
+        [("msg_marked".into(), 0), ("msg_queued".into(), 0), ("msg_quiet".into(), 0), ("msg_reverted".into(), 0)]
+    );
+    assert!(columns(&db, "session_inbox").iter().any(|c| c.0 == "wake_on_restart"));
+    // Operational bookkeeping never reorders the session list.
+    assert_eq!(rows("SELECT id, time_updated FROM session_v2 WHERE time_updated <> 7"), []);
+}
+
 /// The three migrations 2.6.4 adds.
 const MIGRATIONS_2_6_4: [&str; 3] =
     ["20261209191917_session_media_blobs", "20261210063519_automation_timeout", "20261211112203_session_asset"];
@@ -1489,7 +1532,7 @@ fn a_2_5_1_database_gets_the_2_6_4_migrations() {
     let path = dir.path().join("opencode.db");
     a_2_5_1_database(&path, &MIGRATIONS_2_6_4, |c| {
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 76);
+        assert_eq!(n, 77);
     });
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));

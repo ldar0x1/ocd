@@ -555,12 +555,10 @@ fn hold_executions(h: &Harness) {
     struct Hold;
     #[async_trait::async_trait]
     impl Driver for Hold {
-        async fn started(&self, _: &str) {}
         async fn drain(
             &self,
             _: &str,
             _: bool,
-            _: oc_core::inbox::Scope,
             _: bool,
             cancel: tokio_util::sync::CancellationToken,
         ) -> Result<(), DrainError> {

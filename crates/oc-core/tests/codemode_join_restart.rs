@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{body::Body, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -200,7 +200,7 @@ async fn a_resumed_join_script_starts_after_held_subagents_are_rehydrated() {
 
     // The script waits in the idempotent probe at the handoff: its run is saved and parked.
     app.sessions.prompt(&session, PromptInput { text: "Run the script".into(), ..Default::default() }).await.unwrap();
-    app.coordinator().wake(&session, Scope::Input);
+    app.coordinator().wake(&session);
     wait_until("the probe", || seen.lock().len() == 1).await;
     let run = run_of(tool_state(&app, &session, "call_script"));
     assert!(oc_core::codemode_runs::suspend_all().await);

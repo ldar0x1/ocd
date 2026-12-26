@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Body, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::types::LocationRef;
 use serde_json::{json, Value};
 
@@ -116,7 +116,7 @@ async fn plan_mode_is_sent_as_agent_instructions() {
         async move {
             let before = bodies.lock().len();
             app.sessions.prompt(&session, PromptInput { text: text.into(), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&session, Scope::Input);
+            app.coordinator().wake(&session);
             tokio::time::timeout(Duration::from_secs(20), async {
                 while bodies.lock().len() == before {
                     tokio::time::sleep(Duration::from_millis(10)).await;

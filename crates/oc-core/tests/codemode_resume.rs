@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{body::Body, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -242,7 +242,7 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
         let app = app.clone();
         async move {
             app.sessions.prompt(&id, PromptInput { text: "Run the script".into(), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&id, Scope::Input);
+            app.coordinator().wake(&id);
         }
     };
 

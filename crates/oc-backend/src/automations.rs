@@ -63,22 +63,23 @@ impl oc_core::automation::Prompter for EnginePrompter {
                 Some(notice.description),
                 Some(notice.metadata),
                 Some(oc_schema::event::Delivery::Steer),
+                true,
             );
             let admitted = if located { admission.await } else { oc_core::bus::without_location_async(admission).await };
             admitted.map_err(|e| match e {
                 oc_core::session::SessionError::NotFound(id) => AutomationError::SessionNotFound(id),
                 other => AutomationError::Other(other.to_string()),
             })?;
-            if engine.app.sessions.get(&notice.session_id).is_ok_and(|s| s.revert.is_none()) {
-                engine.wake(&notice.session_id, oc_core::inbox::Scope::Input);
+            if engine.app.sessions.pokeable(&notice.session_id) {
+                engine.poke(&notice.session_id);
             }
             Ok(())
         })
     }
 
-    fn wake(&self, session_id: &str) {
+    fn poke(&self, session_id: &str) {
         if let Some(engine) = self.0.upgrade() {
-            engine.wake(session_id, oc_core::inbox::Scope::Input);
+            engine.poke(session_id);
         }
     }
 

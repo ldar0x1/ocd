@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::{body::Body, response::Response, routing::post, Router};
 use oc_core::job::{StartInput, StartOptions};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::event::Delivery;
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -96,7 +96,7 @@ impl Harness {
 
     async fn prompt(&self, session: &str, text: &str) {
         self.app.sessions.prompt(session, PromptInput { text: text.into(), ..Default::default() }).await.unwrap();
-        self.app.coordinator().wake(session, Scope::Input);
+        self.app.coordinator().wake(session);
     }
 
     async fn idle(&self, session: &str) {
@@ -560,7 +560,7 @@ async fn subagent_join() {
     let child = child_with_task(&h, &p, "Nested inbox").await;
     let grandchild = h.session("Grandchild", Some(&child)).await;
     let pending = oc_schema::id::message();
-    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &grandchild, &pending, "user", json!({"text": "nested pending prompt"}), Delivery::Queue)
+    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &grandchild, &pending, "user", json!({"text": "nested pending prompt"}), Delivery::Queue, false)
         .await
         .unwrap();
     turns(&h, &["Nested child done"]);
@@ -622,7 +622,7 @@ async fn subagent_join() {
     let child = h.session("Idle child", Some(&p)).await;
     let grandchild = h.session("Grandchild", Some(&child)).await;
     let pending = oc_schema::id::message();
-    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &grandchild, &pending, "user", json!({"text": "pending notice"}), Delivery::Queue)
+    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &grandchild, &pending, "user", json!({"text": "pending notice"}), Delivery::Queue, false)
         .await
         .unwrap();
     let output = cancel.execute(json!({"ids": [child]}), tool_context(&h, &p)).await.unwrap();
@@ -632,7 +632,7 @@ async fn subagent_join() {
     let p = h.session("Parent", None).await;
     let child = h.session("Idle child", Some(&p)).await;
     let grandchild = h.session("Grandchild", Some(&child)).await;
-    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &grandchild, &oc_schema::id::message(), "user", json!({"text": "pending"}), Delivery::Queue)
+    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &grandchild, &oc_schema::id::message(), "user", json!({"text": "pending"}), Delivery::Queue, false)
         .await
         .unwrap();
     let mut off = tool_context(&h, &p);

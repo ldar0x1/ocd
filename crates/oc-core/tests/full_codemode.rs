@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{body::Body, response::Response, routing::post, Router};
-use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use oc_core::{app::App, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::LocationRef;
 use oc_schema::Message;
@@ -377,7 +377,7 @@ async fn full_codemode_end_to_end() {
     ]);
     let s = session(&on).await;
     app.sessions.prompt(&s.id, PromptInput { text: "run".into(), ..Default::default() }).await.unwrap();
-    app.coordinator().wake(&s.id, Scope::Input);
+    app.coordinator().wake(&s.id);
     idle(&app, &s.id).await;
     let results: Value = serde_json::from_str(&completed_text(tool_part(&app, &s.id, "call_shells"))).unwrap();
     for (result, expected) in results.as_array().unwrap().iter().zip(["one", "two"]) {
@@ -410,7 +410,7 @@ async fn full_codemode_end_to_end() {
         let before = mock.requests.lock().len();
         let s = session(dir).await;
         app.sessions.prompt(&s.id, PromptInput { text: "path".into(), ..Default::default() }).await.unwrap();
-        app.coordinator().wake(&s.id, Scope::Input);
+        app.coordinator().wake(&s.id);
         idle(&app, &s.id).await;
         assert_eq!(completed_text(tool_part(&app, &s.id, "call_path")), expected);
         // "keeps the original line when full_codemode is off", where `execute` is still offered.
@@ -430,7 +430,7 @@ async fn full_codemode_end_to_end() {
                 .await
                 .unwrap();
             app.sessions.prompt(&s.id, PromptInput { text: "Run the script".into(), ..Default::default() }).await.unwrap();
-            app.coordinator().wake(&s.id, Scope::Input);
+            app.coordinator().wake(&s.id);
             s.id
         }
     };
