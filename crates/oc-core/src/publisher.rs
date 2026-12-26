@@ -33,6 +33,8 @@ pub struct Settlement {
 #[derive(Debug, Clone)]
 pub struct StepRecord {
     pub output_started: bool,
+    /// The model produced non-whitespace text or at least one tool call in this step (2.6.7, #73539).
+    pub has_visible_output: bool,
     pub provider_failed: bool,
     pub failure: Option<SessionError>,
     pub finish: Option<Settlement>,
@@ -127,6 +129,8 @@ struct Inner {
     first_token: bool,
     provider_failed: bool,
     output_started: bool,
+    /// A text delta or end carried non-whitespace text.
+    has_text: bool,
     failure: Option<SessionError>,
     settlement: Option<Settlement>,
     text: Frags,
@@ -371,6 +375,8 @@ impl Publisher {
             spawn
         };
         if spawn {
+            // Publish the leading chunk now, then batch the chunks that follow (2.6.7, #72486).
+            self.publish_delta(k, id)?;
             let this = self.clone();
             let id = id.to_string();
             tokio::spawn(async move {
@@ -719,6 +725,7 @@ impl Publisher {
         let g = self.inner.lock();
         StepRecord {
             output_started: g.output_started,
+            has_visible_output: g.has_text || !g.tools.is_empty(),
             provider_failed: g.provider_failed,
             failure: g.failure.clone(),
             finish: g.settlement.clone(),
@@ -765,9 +772,15 @@ impl Publisher {
                 crate::live_text::set(&aid, "");
             }
             LLMEvent::TextDelta { id, text, provider_metadata } => {
+                if !oc_tools::util::js::trim(text).is_empty() {
+                    self.inner.lock().has_text = true;
+                }
                 self.frag_append(Kind::Text, id, text, self.native(provider_metadata))?
             }
             LLMEvent::TextEnd { id, text, provider_metadata } => {
+                if text.as_deref().is_some_and(|t| !oc_tools::util::js::trim(t).is_empty()) {
+                    self.inner.lock().has_text = true;
+                }
                 self.frag_end(Kind::Text, id, self.native(provider_metadata), text.clone())?
             }
             LLMEvent::ReasoningStart { id, provider_metadata } => {

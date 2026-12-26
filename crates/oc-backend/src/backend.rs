@@ -1641,6 +1641,12 @@ impl Backend for Engine {
     }
 
     async fn session_permission_list(&self, _ctx: &RequestContext, req: SessionPermissionListRequest) -> Result<Vec<PermissionRequest>, ApiError> {
+        // Pending permissions live in memory, so a session whose location is not live has none. Listing must not boot
+        // its location: clients poll whole subagent trees, including deleted worktrees (2.6.7, #72908).
+        let session = self.session(&req.session_id)?;
+        if !self.locations.is_live(&session.location.directory) {
+            return Ok(vec![]);
+        }
         self.session_scope(&req.session_id).await?;
         self.app.permissions.for_session(&req.session_id).into_iter().map(conv).collect()
     }

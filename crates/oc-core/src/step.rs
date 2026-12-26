@@ -74,6 +74,8 @@ pub enum Outcome {
     RequireSignature,
     /// The step finished with `length`.
     OutputLimit { needs_continuation: bool },
+    /// The step finished with `stop` without non-whitespace text or a tool call (2.6.7, #73539).
+    EmptyResponse,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -715,6 +717,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     let needs_continuation = !ends_turn && !input.last_step && record.needs_continuation;
     if record.finish.as_ref().is_some_and(|f| f.finish == oc_schema::types::FinishReason::Length) {
         return Ok(Outcome::OutputLimit { needs_continuation });
+    }
+    if record.finish.as_ref().is_some_and(|f| f.finish == oc_schema::types::FinishReason::Stop) && !record.has_visible_output {
+        return Ok(Outcome::EmptyResponse);
     }
     Ok(Outcome::Completed { needs_continuation })
 }

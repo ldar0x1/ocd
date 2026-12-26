@@ -84,6 +84,13 @@ pub fn defect<E: std::fmt::Display + 'static>(e: E) -> ApiError {
 
 /// [`defect`] of an `anyhow` error, logging its whole chain.
 pub fn defect_chain(e: anyhow::Error) -> ApiError {
+    // An admission whose session was removed concurrently is `Session.NotFoundError` (2.6.7, #73163).
+    if let Some(id) = e.chain().find_map(|c| match c.downcast_ref::<ProjectError>() {
+        Some(ProjectError::SessionNotFound(id)) => Some(id.clone()),
+        _ => None,
+    }) {
+        return ApiError::session_not_found(id);
+    }
     match oc_storage::failure::message(&e) {
         Some(reason) => ApiError::storage(reason, format!("{e:#}")),
         None => ApiError::defect(format!("{e:#}")),

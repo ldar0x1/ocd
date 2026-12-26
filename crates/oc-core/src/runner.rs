@@ -33,6 +33,7 @@ use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 /// How many times a step trims older media and retries after a media-count or payload-too-large rejection.
 const MAX_MEDIA_RECOVERIES: u32 = 4;
 
+pub const CONTINUE_AFTER_EMPTY_RESPONSE: &str = "Your previous response had no visible output. Continue and produce a visible response.";
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
 /// The Go-active Console refreshes' state (2.6.4).
@@ -2081,6 +2082,25 @@ impl Engine {
                     })?;
                     assistant = oc_schema::id::message();
                 }
+                Ok(Outcome::EmptyResponse) => {
+                    // The current response is included. User input or any step with visible output breaks the streak.
+                    if self.empty_response_exhausted(&session_id).map_err(DrainError::Failed)? {
+                        return Err(DrainError::Failed(
+                            crate::errors::StepFailed(SessionError::new(
+                                "empty-response",
+                                "Response remained empty after two continuations",
+                            ))
+                            .into(),
+                        ));
+                    }
+                    self.app.bus.commit_one(SessionEvent::Synthetic {
+                        session_id: session_id.clone(),
+                        text: CONTINUE_AFTER_EMPTY_RESPONSE.into(),
+                        description: None,
+                        metadata: None,
+                    })?;
+                    assistant = oc_schema::id::message();
+                }
                 Ok(Outcome::Compacted) => {
                     recover_overflow = false;
                     crate::media_limit::clear_session(&session_id);
@@ -2102,6 +2122,24 @@ impl Engine {
 }
 
 impl Engine {
+    /// Whether the three newest user/assistant messages since the latest compaction are all assistant responses that
+    /// finished with `stop` and showed nothing: no non-whitespace text and no tool call.
+    fn empty_response_exhausted(&self, session_id: &str) -> anyhow::Result<bool> {
+        let messages = crate::history::load(&self.app.db, session_id, crate::history::Boundary::Latest)?;
+        let recent: Vec<&Message> =
+            messages.iter().filter(|m| matches!(m, Message::User { .. } | Message::Assistant(_))).collect();
+        let recent = &recent[recent.len().saturating_sub(3)..];
+        Ok(recent.len() == 3
+            && recent.iter().all(|m| {
+                matches!(m, Message::Assistant(a) if a.finish == Some(oc_schema::types::FinishReason::Stop)
+                    && !a.content.iter().any(|part| match part {
+                        oc_schema::message::AssistantContent::Tool { .. } => true,
+                        oc_schema::message::AssistantContent::Text { text, .. } => !oc_tools::util::js::trim(text).is_empty(),
+                        _ => false,
+                    }))
+            }))
+    }
+
     /// Whether the three newest user/assistant messages are all assistant responses that finished with `length`.
     fn output_limit_exhausted(&self, session_id: &str) -> anyhow::Result<bool> {
         let rows: Vec<(String, String, String)> = self.app.db.with(|c| {

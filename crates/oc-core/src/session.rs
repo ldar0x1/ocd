@@ -25,7 +25,21 @@ pub enum SessionError {
     #[error("Session folder {0} no longer exists. Move this session to an existing folder with session.move or recreate it, then retry.")]
     FolderNotFound(String),
     #[error("{0}")]
-    Other(#[from] anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SessionError {
+    /// An admission whose session was removed concurrently fails with `Session.NotFoundError` (2.6.7, #73163).
+    fn from(e: anyhow::Error) -> Self {
+        let missing = e.chain().find_map(|c| match c.downcast_ref::<oc_storage::projector::ProjectError>() {
+            Some(oc_storage::projector::ProjectError::SessionNotFound(id)) => Some(id.clone()),
+            _ => None,
+        });
+        match missing {
+            Some(id) => SessionError::NotFound(id),
+            None => SessionError::Other(e),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

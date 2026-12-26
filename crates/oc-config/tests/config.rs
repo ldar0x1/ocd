@@ -1320,6 +1320,23 @@ fn update_sets_and_clears_the_mcp_apps_flag() {
     assert_eq!(read_json(&config)["experimental"], json!({ "subagent_depth": 2 }));
 }
 
+/// `config.test.ts` (2.6.7, #73160): "ignores null deletions for missing keys when updating an empty config".
+#[test]
+fn update_ignores_null_deletions_for_missing_keys_in_an_empty_config() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let config = global.join("opencode.jsonc");
+    update(&global, &Patch { shell: Some(None), mcp_apps: Some(Some(false)), ..Default::default() }).unwrap();
+    assert_eq!(read_json(&config), json!({ "experimental": { "mcp_apps": false } }));
+    update(&global, &Patch { mcp_apps: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(read_json(&config), json!({ "experimental": {} }));
+
+    // The deletion that used to create `experimental: {}` on the way.
+    let other = tmp.mkdir("other");
+    update(&other, &Patch { shell: Some(None), mcp_apps: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(read_json(&other.join("opencode.jsonc")), json!({}));
+}
+
 /// `config.test.ts` (2.4.5, #67747): "updates and clears the global title agent model without replacing unrelated
 /// JSONC"; an absent `shell` leaves it alone.
 #[test]

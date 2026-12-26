@@ -690,10 +690,27 @@ fn prune_empty_object_path(text: &str, root_key: &str, child_key: &str) -> Resul
     if remaining == 0 { edit_config_json(&without_child, &[root_key], None) } else { Ok(without_child) }
 }
 
-/// `editConfigJson(text, path, value)`: `None` removes the property.
+/// `editConfigJson(text, path, value)`: `None` removes the property. Removing a path the document doesn't have leaves
+/// it as is, instead of creating the parents on the way (2.6.7, #73160).
 fn edit_config_json(text: &str, path: &[&str], value: Option<&Value>) -> Result<String, String> {
+    if value.is_none() && !has_config_path(text, path) {
+        return Ok(text.to_string());
+    }
     let segments: Vec<crate::jsonc_edit::Segment> = path.iter().map(|p| crate::jsonc_edit::Segment::from(*p)).collect();
     let edits = crate::jsonc_edit::modify(text, &segments, value, &crate::jsonc_edit::ModifyOptions::formatted())
         .map_err(|e| e.to_string())?;
     crate::jsonc_edit::apply_edits(text, &edits).map_err(|e| e.to_string())
+}
+
+/// `hasConfigPath(text, path)`: every segment names an own property of an object.
+fn has_config_path(text: &str, path: &[&str]) -> bool {
+    let options = crate::jsonc_edit::ParseOptions { allow_trailing_comma: true, ..Default::default() };
+    let mut current = crate::jsonc_edit::parse(text, options).0;
+    for segment in path {
+        match current {
+            Some(Value::Object(mut map)) => current = map.remove(*segment),
+            _ => return false,
+        }
+    }
+    true
 }

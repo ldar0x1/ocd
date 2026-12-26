@@ -34,6 +34,10 @@ pub enum ProjectError {
     SessionAlreadyProjected,
     #[error("Lifecycle conflict for {0}")]
     LifecycleConflict(String),
+    /// `Session.NotFoundError` from an admission whose session was removed concurrently (2.6.7, #73163), instead of
+    /// the `session_inbox` foreign-key failure.
+    #[error("Session not found: {0}")]
+    SessionNotFound(String),
     #[error("{0}")]
     Other(String),
 }
@@ -324,6 +328,11 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             insert_message_with(c, session_id, seq, &message, &refs, e.media, e.created as i64)?;
         }
         E::InboxEnqueued { session_id, inbox_id, item } => {
+            // Abort the commit if the session was removed concurrently, instead of failing on the foreign key.
+            let session = c.query_row("SELECT id FROM session_v2 WHERE id = ?", [session_id], |_| Ok(())).optional()?;
+            if session.is_none() {
+                return Err(ProjectError::SessionNotFound(session_id.clone()).into());
+            }
             let exists = c
                 .query_row("SELECT id FROM session_message WHERE id = ?", [inbox_id], |_| Ok(()))
                 .optional()?

@@ -95,7 +95,8 @@ async fn published_text_is_live_until_its_part_ends() {
     publisher.publish(&LLMEvent::TextStart { id: "t".into(), provider_metadata: None }).await.unwrap();
     publisher.publish(&LLMEvent::TextDelta { id: "t".into(), text: "Hel".into(), provider_metadata: None }).await.unwrap();
     publisher.publish(&LLMEvent::TextDelta { id: "t".into(), text: "lo".into(), provider_metadata: None }).await.unwrap();
-    // Deltas are published in batches; what clients were sent so far is what reads see.
+    // The leading delta is published at once and later ones in batches; what clients were sent so far is what reads
+    // see.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while read() != "Hello" {
         assert!(std::time::Instant::now() < deadline, "the deltas were not published: {:?}", read());
@@ -103,4 +104,95 @@ async fn published_text_is_live_until_its_part_ends() {
     }
     publisher.publish(&LLMEvent::TextEnd { id: "t".into(), text: None, provider_metadata: None }).await.unwrap();
     assert_eq!(read(), "");
+}
+
+fn deltas(rx: &mut tokio::sync::broadcast::Receiver<oc_core::bus::Event>) -> Vec<String> {
+    let mut out = vec![];
+    while let Ok(event) = rx.try_recv() {
+        if event.kind == "session.text.delta" {
+            out.push(event.data["delta"].as_str().unwrap().to_string());
+        } else if event.kind.starts_with("session.text.ended") {
+            out.push("<ended>".into());
+        }
+    }
+    out
+}
+
+async fn settle() {
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// session-runner-tool-events.test.ts "batches text deltas and flushes pending text before the terminal event"
+/// (2.6.7, #72486): the leading chunk publishes without waiting for the interval; the rest batch behind it.
+#[tokio::test(start_paused = true)]
+async fn the_leading_delta_publishes_at_once_and_the_rest_batch() {
+    let (bus, _session, publisher, _dir) = setup().await;
+    let mut rx = bus.subscribe();
+    let delta = |text: &str| LLMEvent::TextDelta { id: "text".into(), text: text.into(), provider_metadata: None };
+    publisher.publish(&LLMEvent::TextStart { id: "text".into(), provider_metadata: None }).await.unwrap();
+    for text in ["one", " two", " three"] {
+        publisher.publish(&delta(text)).await.unwrap();
+    }
+    assert_eq!(deltas(&mut rx), ["one"]);
+    // The batch timer starts its interval once it runs.
+    settle().await;
+    tokio::time::advance(std::time::Duration::from_millis(99)).await;
+    settle().await;
+    assert!(deltas(&mut rx).is_empty());
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    settle().await;
+    assert_eq!(deltas(&mut rx), [" two three"]);
+
+    publisher.publish(&delta(" four")).await.unwrap();
+    publisher.publish(&delta(" five")).await.unwrap();
+    publisher.publish(&LLMEvent::TextEnd { id: "text".into(), text: None, provider_metadata: None }).await.unwrap();
+    assert_eq!(deltas(&mut rx), [" four five", "<ended>"]);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    settle().await;
+    assert!(deltas(&mut rx).is_empty());
+}
+
+/// After a quiet interval the batch timer ends, so the next chunk is a leading chunk again.
+#[tokio::test(start_paused = true)]
+async fn a_delta_after_a_quiet_interval_publishes_at_once() {
+    let (bus, _session, publisher, _dir) = setup().await;
+    let mut rx = bus.subscribe();
+    let delta = |text: &str| LLMEvent::TextDelta { id: "text".into(), text: text.into(), provider_metadata: None };
+    publisher.publish(&LLMEvent::TextStart { id: "text".into(), provider_metadata: None }).await.unwrap();
+    publisher.publish(&delta("Hel")).await.unwrap();
+    assert_eq!(deltas(&mut rx), ["Hel"]);
+    settle().await;
+    tokio::time::advance(std::time::Duration::from_millis(250)).await;
+    settle().await;
+    publisher.publish(&delta("lo")).await.unwrap();
+    assert_eq!(deltas(&mut rx), ["lo"]);
+}
+
+/// `StepRecord.hasVisibleOutput` (2.6.7, #73539): non-whitespace text or any tool call.
+#[tokio::test]
+async fn visible_output_is_non_whitespace_text_or_a_tool() {
+    let (_bus, _session, publisher, _dir) = setup().await;
+    assert!(!publisher.record().has_visible_output);
+    publisher.publish(&LLMEvent::ReasoningStart { id: "r".into(), provider_metadata: None }).await.unwrap();
+    publisher
+        .publish(&LLMEvent::ReasoningDelta { id: "r".into(), text: "thinking".into(), provider_metadata: None })
+        .await
+        .unwrap();
+    publisher.publish(&LLMEvent::ReasoningEnd { id: "r".into(), text: None, provider_metadata: None }).await.unwrap();
+    publisher.publish(&LLMEvent::TextStart { id: "t".into(), provider_metadata: None }).await.unwrap();
+    publisher
+        .publish(&LLMEvent::TextDelta { id: "t".into(), text: "  \n\t \u{feff}".into(), provider_metadata: None })
+        .await
+        .unwrap();
+    publisher.publish(&LLMEvent::TextEnd { id: "t".into(), text: None, provider_metadata: None }).await.unwrap();
+    assert!(!publisher.record().has_visible_output);
+    publisher.publish(&LLMEvent::TextStart { id: "u".into(), provider_metadata: None }).await.unwrap();
+    publisher.publish(&LLMEvent::TextEnd { id: "u".into(), text: Some("Done".into()), provider_metadata: None }).await.unwrap();
+    assert!(publisher.record().has_visible_output);
+
+    let (_bus, _session, publisher, _dir) = setup().await;
+    publisher.publish(&start("call_1", "read")).await.unwrap();
+    assert!(publisher.record().has_visible_output);
 }
