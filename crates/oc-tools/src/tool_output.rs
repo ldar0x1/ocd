@@ -55,7 +55,7 @@ pub fn truncate(result: ToolResult, max_lines: usize, max_bytes: usize, data: &P
     }
     let saved = write(data, &text);
     let bytes = text.as_bytes();
-    let ends = keep_ends(bytes, bytes, 0, bytes.len() as u64, max_bytes as u64, max_lines as u64);
+    let ends = keep_ends(bytes, bytes, 0, bytes.len() as u64, max_bytes as u64, Some(max_lines as u64));
     let shown = join_ends(
         String::from_utf8_lossy(ends.start).into_owned(),
         cut_note(&ends, Some(total_lines as u64), &saved.saved),
@@ -204,12 +204,13 @@ pub struct Ends<'a> {
 }
 
 /// `ToolOutput.keepEnds`: the start and end of an output too long for the limits, each up to half of both. `head`
-/// holds its first bytes and `tail` its last ones from `tail_from`.
-pub fn keep_ends<'a>(head: &'a [u8], tail: &'a [u8], tail_from: u64, size: u64, max_bytes: u64, max_lines: u64) -> Ends<'a> {
+/// holds its first bytes and `tail` its last ones from `tail_from`. Without `max_lines` (2.6.7, #74292), only
+/// `max_bytes` bounds each side.
+pub fn keep_ends<'a>(head: &'a [u8], tail: &'a [u8], tail_from: u64, size: u64, max_bytes: u64, max_lines: Option<u64>) -> Ends<'a> {
     let head_size = size.min(max_bytes.div_ceil(2));
     let tail_start = size.saturating_sub(max_bytes / 2);
-    let start = &head[..start_end(head, head_size as usize, max_lines.div_ceil(2), head_size == size, tail_start as usize)];
-    let from = end_start(tail, tail_start.saturating_sub(tail_from) as usize, max_lines / 2);
+    let start = &head[..start_end(head, head_size as usize, max_lines.map(|lines| lines.div_ceil(2)), head_size == size, tail_start as usize)];
+    let from = end_start(tail, tail_start.saturating_sub(tail_from) as usize, max_lines.map(|lines| lines / 2));
     let end = &tail[from..];
     let end_cuts_line = !end.is_empty() && tail_from + from as u64 > 0 && (from == 0 || tail[from - 1] != b'\n');
     Ends { start, end, end_cuts_line, cut: size.saturating_sub((start.len() + end.len()) as u64) }
@@ -228,66 +229,77 @@ pub fn cut_note(ends: &Ends<'_>, total: Option<u64>, saved: &str) -> String {
     format!("[{}{range} of {total} cut ({size}); {saved}]", if partly { "part of " } else { "" })
 }
 
-/// `startEnd`: where the kept start of an output ends: after its first `count` lines, within `limit` bytes of `bytes`.
-/// A longer start ends after a line break, or a whole character when that would drop more than half of it.
-/// `tail_start` is where the kept end can start, so a line break just past the limit can join the start without
+/// `startEnd`: where the kept start of an output ends: after its first `count` lines (when bounded), within `limit`
+/// bytes of `bytes`. A longer start ends after a line break, or a whole character when that would drop more than half
+/// of it. `tail_start` is where the kept end can start, so a line break just past the limit can join the start without
 /// overlapping it.
-fn start_end(bytes: &[u8], limit: usize, count: u64, whole: bool, tail_start: usize) -> usize {
+fn start_end(bytes: &[u8], limit: usize, count: Option<u64>, whole: bool, tail_start: usize) -> usize {
     let bound = limit.min(bytes.len());
     if bound == 0 {
         return 0;
     }
+    let Some(count) = count else { return snap_start(bytes, bound, whole, tail_start) };
     let mut end = 0;
     for _ in 0..count {
         let next = bytes.get(end..).and_then(|rest| rest.iter().position(|b| *b == b'\n')).map(|index| end + index);
         match next {
             Some(next) if next < bound => end = next + 1,
-            _ => {
-                if whole {
-                    return bound;
-                }
-                if bytes.get(bound) == Some(&b'\n') && bound + 1 < tail_start {
-                    return bound + 1;
-                }
-                let line_end = bytes[..bound].iter().rposition(|b| *b == b'\n').map_or(0, |index| index + 1);
-                if line_end as f64 > bound as f64 / 2.0 {
-                    return line_end;
-                }
-                if bytes[bound - 1] == b'\r' && bytes.get(bound) == Some(&b'\n') {
-                    return bound - 1;
-                }
-                return split_character(bytes, bound, false).map_or(bound, |split| split.start);
-            }
+            _ => return snap_start(bytes, bound, whole, tail_start),
         }
     }
     end
 }
 
-/// `endStart`: where the kept end of an output starts, at `from` or later in `bytes`: before its last `count` lines. A
-/// longer end starts after a line break, or a whole character when that would drop more than half of it.
-fn end_start(bytes: &[u8], from: usize, count: u64) -> usize {
+/// `snapStart`: where a start that reached its byte bound ends.
+fn snap_start(bytes: &[u8], bound: usize, whole: bool, tail_start: usize) -> usize {
+    if whole {
+        return bound;
+    }
+    if bytes.get(bound) == Some(&b'\n') && bound + 1 < tail_start {
+        return bound + 1;
+    }
+    let line_end = bytes[..bound].iter().rposition(|b| *b == b'\n').map_or(0, |index| index + 1);
+    if line_end as f64 > bound as f64 / 2.0 {
+        return line_end;
+    }
+    if bytes[bound - 1] == b'\r' && bytes.get(bound) == Some(&b'\n') {
+        return bound - 1;
+    }
+    split_character(bytes, bound, false).map_or(bound, |split| split.start)
+}
+
+/// `endStart`: where the kept end of an output starts, at `from` or later in `bytes`: before its last `count` lines
+/// (when bounded). A longer end starts after a line break, or a whole character when that would drop more than half
+/// of it.
+fn end_start(bytes: &[u8], from: usize, count: Option<u64>) -> usize {
     let min_from = from.min(bytes.len());
-    if count == 0 || min_from >= bytes.len() {
+    if count == Some(0) || min_from >= bytes.len() {
         return bytes.len();
     }
+    let Some(count) = count else { return snap_end(bytes, min_from) };
     let mut start = bytes.len() as i64 - i64::from(bytes.last() == Some(&b'\n'));
     for _ in 0..count {
         let previous = if start > 0 { bytes[..start as usize].iter().rposition(|b| *b == b'\n').map_or(-1, |i| i as i64) } else { -1 };
         if previous < min_from as i64 - 1 {
-            if min_from == 0 || bytes[min_from - 1] == b'\n' {
-                return min_from;
-            }
-            if let Some(index) = bytes[min_from..].iter().position(|b| *b == b'\n') {
-                let line_start = min_from + index + 1;
-                if line_start < bytes.len() && ((line_start - min_from) as f64) < (bytes.len() - min_from) as f64 / 2.0 {
-                    return line_start;
-                }
-            }
-            return split_character(bytes, min_from, false).and_then(|split| split.end).unwrap_or(min_from);
+            return snap_end(bytes, min_from);
         }
         start = previous;
     }
     (start + 1) as usize
+}
+
+/// `snapEnd`: where an end that reached its byte bound starts.
+fn snap_end(bytes: &[u8], min_from: usize) -> usize {
+    if min_from == 0 || bytes[min_from - 1] == b'\n' {
+        return min_from;
+    }
+    if let Some(index) = bytes[min_from..].iter().position(|b| *b == b'\n') {
+        let line_start = min_from + index + 1;
+        if line_start < bytes.len() && ((line_start - min_from) as f64) < (bytes.len() - min_from) as f64 / 2.0 {
+            return line_start;
+        }
+    }
+    split_character(bytes, min_from, false).and_then(|split| split.end).unwrap_or(min_from)
 }
 
 /// Node's text for a failed `fs` call: `<CODE>: <description>, <syscall> '<path>'`.
@@ -453,6 +465,21 @@ mod tests {
         assert!(shown.starts_with(&format!("{}\n\n[part of line 1 of 1 cut (", &text[..500])), "{shown}");
         assert!(shown.ends_with(&format!("\n\n{}", &text[text.len() - 500..])), "{shown}");
         assert!(shown.ends_with(",\"ok\":true}"));
+    }
+
+    /// tool-output.test.ts (2.6.7, #74292) "keepEnds without maxLines ignores the line limit and cuts on byte
+    /// boundaries".
+    #[test]
+    fn keep_ends_without_max_lines_ignores_the_line_limit_and_cuts_on_byte_boundaries() {
+        let full = (0..5_000).map(|i| format!("l{:04}", i + 1)).collect::<Vec<_>>().join("\n") + "\n";
+        let full = full.as_bytes();
+        // 1,100 * 6 bytes per side (2,200 > MAX_LINES).
+        let max_bytes = 13_200usize;
+        let tail_from = full.len() - max_bytes / 2 - 3;
+        let ends = keep_ends(&full[..max_bytes / 2 + 3], &full[tail_from..], tail_from as u64, full.len() as u64, max_bytes as u64, None);
+        assert_eq!(newlines_in(ends.start), 1_100);
+        assert_eq!(newlines_in(ends.end), 1_100);
+        assert!(!ends.end_cuts_line);
     }
 
     #[test]

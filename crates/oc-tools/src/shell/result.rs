@@ -304,10 +304,22 @@ fn count_newlines(read: &dyn Fn(u64, u64) -> Vec<u8>, size: u64) -> Option<u64> 
     Some(count)
 }
 
+/// The bytes one result reads (`Shell.result`'s `maxBytes`, 2.6.7 #74292): a requested size is a floor against the
+/// configured `tool_output.max_bytes`, and either alone, or the default, applies as is. Capped at
+/// [`MAX_RESULT_BYTES`].
+pub fn result_max_bytes(requested: Option<usize>, configured: Option<usize>) -> usize {
+    let bytes = match (requested, configured) {
+        (Some(requested), Some(configured)) => requested.max(configured),
+        (requested, configured) => requested.or(configured).unwrap_or(crate::tool_output::MAX_BYTES),
+    };
+    bytes.min(MAX_RESULT_BYTES)
+}
+
 /// The capture of a command's output (the `Shell.result` capture, 2.4.5 #67159): output within the limits whole, and
 /// longer output as its start and its end, each up to half of both limits, around a note on what was cut and where
-/// the full output is. A command that printed nothing captures nothing (#68162).
-pub fn capture(store: &Store<'_>, max_lines: usize, max_bytes: usize, file: &str) -> Capture {
+/// the full output is. A command that printed nothing captures nothing (#68162). Without `max_lines` (2.6.7, #74292)
+/// only the bytes bound it.
+pub fn capture(store: &Store<'_>, max_lines: Option<usize>, max_bytes: usize, file: &str) -> Capture {
     let read = store.read;
     let max_bytes = max_bytes.min(MAX_RESULT_BYTES) as u64;
     let written = store.written;
@@ -330,7 +342,9 @@ pub fn capture(store: &Store<'_>, max_lines: usize, max_bytes: usize, file: &str
         None => String::new(),
     };
     if let Some(whole) = whole
-        && newlines_in(whole) + u64::from(!(whole.last() == Some(&b'\n') || whole.is_empty())) <= max_lines as u64
+        && max_lines.is_none_or(|max_lines| {
+            newlines_in(whole) + u64::from(!(whole.last() == Some(&b'\n') || whole.is_empty())) <= max_lines as u64
+        })
     {
         let stopped_early = stopped_early();
         let text = String::from_utf8_lossy(whole);
@@ -350,7 +364,7 @@ pub fn capture(store: &Store<'_>, max_lines: usize, max_bytes: usize, file: &str
         None => (read(0, size.min(max_bytes.div_ceil(2) + 3)), read(tail_from, size - tail_from)),
     };
     let stopped_early = stopped_early();
-    let ends = keep_ends(&head, &tail, tail_from, size, max_bytes, max_lines as u64);
+    let ends = keep_ends(&head, &tail, tail_from, size, max_bytes, max_lines.map(|lines| lines as u64));
     let total = match newlines {
         Some(newlines) if !(size > 0 && tail.is_empty()) => Some(newlines + u64::from(tail.last() != Some(&b'\n'))),
         _ => None,
@@ -384,7 +398,38 @@ mod tests {
     fn capture_of(content: &[u8], max_lines: usize, max_bytes: usize) -> Capture {
         let read = |start: u64, length: u64| content[start as usize..(start + length) as usize].to_vec();
         let store = Store { written: content.len() as u64, newlines: Some(newlines_in(content)), error: None, running: false, read: &read };
-        capture(&store, max_lines, max_bytes, "/f")
+        capture(&store, Some(max_lines), max_bytes, "/f")
+    }
+
+    /// shell.ts `ResultOptions` (2.6.7, #74292): a requested size is a floor against the configured one, capped at
+    /// `MAX_RESULT_BYTES`.
+    #[test]
+    fn result_bytes_take_the_larger_of_the_request_and_the_config() {
+        let mib = 1024 * 1024;
+        assert_eq!(result_max_bytes(None, None), crate::tool_output::MAX_BYTES);
+        assert_eq!(result_max_bytes(None, Some(1_000)), 1_000);
+        assert_eq!(result_max_bytes(Some(mib), None), mib);
+        assert_eq!(result_max_bytes(Some(mib), Some(1_000)), mib);
+        assert_eq!(result_max_bytes(Some(mib), Some(2 * mib)), 2 * mib);
+        assert_eq!(result_max_bytes(Some(mib), Some(128 * mib)), MAX_RESULT_BYTES);
+    }
+
+    /// Without a line cap (`maxLines: null`), output within the bytes is whole however many lines it has, and longer
+    /// output keeps up to half the bytes at each end.
+    #[test]
+    fn no_line_cap_bounds_only_the_bytes() {
+        let content: Vec<u8> = (0..5_000).flat_map(|i| format!("l{:04}\n", i + 1).into_bytes()).collect();
+        let read = |start: u64, length: u64| content[start as usize..(start + length) as usize].to_vec();
+        let store = Store { written: content.len() as u64, newlines: Some(5_000), error: None, running: false, read: &read };
+        let whole = capture(&store, None, 51200, "/f");
+        assert_eq!((whole.truncated, whole.output.len()), (false, content.len()));
+        let cut = capture(&store, None, 13_200, "/f");
+        assert!(cut.truncated);
+        assert_eq!(cut.output, format!(
+            "{}\n\n[lines 1101-3900 of 5000 cut (16 KB); full output saved to /f]\n\n{}",
+            String::from_utf8_lossy(&content[..6_600]).trim_end(),
+            String::from_utf8_lossy(&content[content.len() - 6_600..]).trim_end()
+        ));
     }
 
     #[test]
@@ -449,17 +494,17 @@ mod tests {
         let content = "ab€".as_bytes();
         let read = |start: u64, length: u64| content[start as usize..(start + length) as usize].to_vec();
         let partial = Store { written: 4, newlines: Some(0), error: None, running: true, read: &read };
-        assert_eq!(capture(&partial, 2000, 51200, "/f").output, "ab");
+        assert_eq!(capture(&partial, Some(2000), 51200, "/f").output, "ab");
         let big = format!("{}\n{}", "y".repeat(17 * 1024 * 1024), "line\n".repeat(10));
         let read = |start: u64, length: u64| big.as_bytes()[start as usize..(start + length) as usize].to_vec();
         let store = Store { written: big.len() as u64, newlines: None, error: Some("disk full".into()), running: true, read: &read };
-        let output = capture(&store, 2000, 51200, "/f").output;
+        let output = capture(&store, Some(2000), 51200, "/f").output;
         assert!(output.contains("y\n\n[17.0 MB cut; full output saved to /f]\n\ny"));
         assert!(output.ends_with("line\n\n[output file /f stopped early: disk full]"), "{}", &output[output.len() - 80..]);
         // Nothing written but a write error: only the notice.
         let read = |_: u64, _: u64| Vec::new();
         let store = Store { written: 0, newlines: Some(0), error: Some("disk full".into()), running: false, read: &read };
-        assert_eq!(capture(&store, 2000, 51200, "/f").output, "[output file /f stopped early: disk full]");
+        assert_eq!(capture(&store, Some(2000), 51200, "/f").output, "[output file /f stopped early: disk full]");
     }
 
     /// tool-shell.test.ts "formats exit notices" (#62141).

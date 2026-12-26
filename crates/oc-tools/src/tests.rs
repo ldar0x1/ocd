@@ -1494,6 +1494,119 @@ async fn code_mode_shell_timeout_stops_the_command() {
     assert_eq!(host.shell_timeouts.lock().last(), Some(&0));
 }
 
+/// A Code Mode `tools.shell` and the direct tool over one service, with `max_lines`/`max_bytes` as
+/// `tool_output` in the config. The command `cat`s `payload` from a file (`writePayload`).
+#[cfg(unix)]
+fn code_mode_shell(dir: &Path, max_lines: Option<usize>, max_bytes: Option<usize>) -> (Arc<dyn Tool>, ToolContext, ToolContext) {
+    let host = Arc::new(MockHost::default());
+    let mut ctx = context(dir, host);
+    ctx.config = Arc::new(ToolConfig {
+        shell: Some("/bin/sh".into()),
+        tool_output_max_lines: max_lines,
+        tool_output_max_bytes: max_bytes,
+        ..ToolConfig::default()
+    });
+    let service = crate::shell::service::ShellService::new(dir.join(".data"), None);
+    let shell: Arc<dyn Tool> = Arc::new(tools::shell::ShellTool::new(service));
+    let tool = tools::code_mode::variant(&shell, Some("sh"), false).unwrap();
+    let mut code_ctx = ctx.clone();
+    code_ctx.codemode = true;
+    (tool, code_ctx, ctx)
+}
+
+#[cfg(unix)]
+fn write_payload(dir: &Path, name: &str, payload: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, payload).unwrap();
+    format!("cat '{}'", path.display())
+}
+
+/// tool-shell.test.ts (2.6.7, #74292) "keeps a CodeMode shell result's exit code and output path when the execute
+/// output is truncated" (the tool's part): output over [`tools::shell::CODEMODE_MAX_BYTES`] is still cut for the
+/// script, which keeps the exit code and the output file, small fields first.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_shell_cuts_output_over_one_mib_and_keeps_its_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, code_ctx, _) = code_mode_shell(dir.path(), None, None);
+    let cat = write_payload(dir.path(), "cm-exec-truncated.txt", &"x".repeat(tools::shell::CODEMODE_MAX_BYTES + 1024));
+    let ok = run(tool.as_ref(), json!({"command": format!("{cat} && exit 3")}), code_ctx).await.unwrap();
+    let output = ok.output.unwrap();
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "fullOutputPath", "wallTimeSeconds", "output"]);
+    assert_eq!((output["exitCode"].clone(), output["truncated"].clone()), (json!(3), json!(true)));
+    let file = output["fullOutputPath"].as_str().unwrap();
+    assert_eq!(std::fs::metadata(file).unwrap().len(), tools::shell::CODEMODE_MAX_BYTES as u64 + 1024);
+    // The model still reads the snapshot cut to the `tool_output` limits.
+    assert_eq!(ok.metadata.unwrap()["truncated"], json!(true));
+    let ToolContent::Text { text } = &ok.content[0] else { panic!() };
+    assert!(text.len() < crate::tool_output::MAX_BYTES + 200, "{}", text.len());
+}
+
+/// tool-shell.test.ts (2.6.7, #74292) "reports truncated on Code Mode shell results for short and cut outputs": short
+/// results are whole, and a script reads a cut result's ends up to 1 MiB, line cap or not.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_shell_reports_truncated_for_short_and_cut_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, code_ctx, _) = code_mode_shell(dir.path(), None, None);
+    let short = run(tool.as_ref(), json!({"command": "printf hello"}), code_ctx.clone()).await.unwrap().output.unwrap();
+    assert_eq!(short.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "wallTimeSeconds", "output"]);
+    assert_eq!((short["exitCode"].clone(), short["truncated"].clone(), short["output"].clone()), (json!(0), json!(false), json!("hello")));
+    let failed = run(tool.as_ref(), json!({"command": "printf body; exit 7"}), code_ctx.clone()).await.unwrap().output.unwrap();
+    assert_eq!((failed["exitCode"].clone(), failed["truncated"].clone(), failed["output"].clone()), (json!(7), json!(false), json!("body")));
+
+    let overflow: String = (0..22_000).map(|i| format!("line-{:05}-{}\n", i + 1, "a".repeat(44))).collect();
+    let cat = write_payload(dir.path(), "cm-cut.txt", &overflow);
+    let cut = run(tool.as_ref(), json!({"command": cat}), code_ctx).await.unwrap().output.unwrap();
+    assert_eq!((cut["exitCode"].clone(), cut["truncated"].clone()), (json!(0), json!(true)));
+    let file = cut["fullOutputPath"].as_str().unwrap().to_string();
+    let text = cut["output"].as_str().unwrap();
+    assert!(text.contains(&format!("full output saved to {file}]")), "{}", &text[..200]);
+    assert!(text.starts_with("line-00001-"));
+    assert!(text.trim_end().ends_with(&format!("line-22000-{}", "a".repeat(44))));
+    assert!(text.len() > tools::shell::CODEMODE_MAX_BYTES - 8 * 1024, "{}", text.len());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), overflow);
+}
+
+/// tool-shell.test.ts (2.6.7, #74292) "returns up to 1 MiB untruncated in Code Mode while keeping model-facing content
+/// capped": tight `tool_output` limits cut the model's content, while the script reads the whole output.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_shell_returns_up_to_one_mib_while_the_model_content_stays_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, code_ctx, ctx) = code_mode_shell(dir.path(), Some(2), Some(1_000));
+    let payload: String = (0..crate::tool_output::MAX_LINES + 500).map(|i| format!("line-{}-{}\n", i + 1, "x".repeat(20))).collect();
+    let cat = write_payload(dir.path(), "cm-medium.txt", &payload);
+    let script = run(tool.as_ref(), json!({"command": cat}), code_ctx).await.unwrap();
+    let output = script.output.unwrap();
+    assert_eq!(output["truncated"], json!(false));
+    assert!(output.get("fullOutputPath").is_none(), "{}", output["fullOutputPath"]);
+    assert_eq!(output["output"].as_str().unwrap().len(), payload.len());
+    assert_eq!(output["output"], json!(payload));
+    // The content and metadata the model reads keep the configured limits.
+    assert_eq!(script.metadata.unwrap()["truncated"], json!(true));
+    let ToolContent::Text { text } = &script.content[0] else { panic!() };
+    assert!(text.len() < 1_200, "{text}");
+
+    let direct = run(tool.as_ref(), json!({"command": cat}), ctx).await.unwrap();
+    let metadata = direct.metadata.unwrap();
+    assert_eq!((metadata["exit"].clone(), metadata["truncated"].clone()), (json!(0), json!(true)));
+    assert_eq!(direct.output.unwrap()["truncated"], json!(true));
+}
+
+/// tool-shell.test.ts (2.6.7, #74292) "lets an explicit larger tool_output.max_bytes raise the Code Mode shell cap".
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_shell_cap_rises_with_a_larger_max_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, code_ctx, _) = code_mode_shell(dir.path(), None, Some(2 * 1024 * 1024));
+    let payload = "a".repeat(tools::shell::CODEMODE_MAX_BYTES + 4096);
+    let cat = write_payload(dir.path(), "cm-large.txt", &payload);
+    let output = run(tool.as_ref(), json!({"command": cat}), code_ctx).await.unwrap().output.unwrap();
+    assert_eq!(output["truncated"], json!(false));
+    assert_eq!(output["output"].as_str().unwrap().len(), payload.len());
+}
+
 /// tool-shell.test.ts (2.4.3, #65626): "stops an automation's command at its timeout and fails the call" and "keeps
 /// an automation's command out of reach of the session's move to the background": a command started by an
 /// automation's code gets no job, and its timeout stops it and fails the call.

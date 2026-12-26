@@ -28,6 +28,10 @@ pub const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 pub const CODEMODE_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 /// The longest timeout a Code Mode command takes with `codemode_shell_timeout` (`CODEMODE_MAX_TIMEOUT_MS`).
 pub const CODEMODE_MAX_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1_000;
+/// How much of a finished command's output a Code Mode script reads back (`CODEMODE_MAX_BYTES`, 2.6.7 #74292): its
+/// structured `output` is re-read up to 1 MiB with no line cap once the model's snapshot was cut. A larger
+/// `tool_output.max_bytes` raises it.
+pub const CODEMODE_MAX_BYTES: usize = 1024 * 1024;
 /// How long a call the user interrupted waits for its stopped command to exit before settling with the output so
 /// far (`INTERRUPT_WAIT`).
 pub const INTERRUPT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -265,6 +269,12 @@ fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput, capped: bo
 
 /// `toolResult(output, timeout)`.
 fn tool_result(output: ShellOutput, timeout: Option<u64>) -> ToolResult {
+    tool_result_with(output, timeout, None)
+}
+
+/// `toolResult(output, timeout, structured)`: the content and metadata come from the model's snapshot, the structured
+/// output from `structured` when a Code Mode script re-read it (2.6.7, #74292).
+fn tool_result_with(output: ShellOutput, timeout: Option<u64>, structured_output: Option<ShellOutput>) -> ToolResult {
     let mut metadata = meta(vec![("status", json!(if output.running { "running" } else { "completed" }))]);
     for (k, v) in shell_result::metadata(&output.base) {
         metadata.insert(k, v);
@@ -277,7 +287,7 @@ fn tool_result(output: ShellOutput, timeout: Option<u64>) -> ToolResult {
     }
     ToolResult {
         content: result_messages(&output, timeout).into_iter().map(|text| ToolContent::Text { text }).collect(),
-        output: Some(structured(&output)),
+        output: Some(structured(structured_output.as_ref().unwrap_or(&output))),
         metadata: Some(metadata),
     }
 }
@@ -599,22 +609,38 @@ pub fn job(
         let mut guard = guard;
         let result = service.result(&started, max_lines, max_bytes).await;
         guard.armed = false;
-        if result.capture.is_none() {
+        let Some(output) = finished(&result) else {
             return Err("Command failed".to_string());
-        }
-        let completed = result.info.time.completed.unwrap_or_else(crate::util::now_ms);
-        let truncated = result.capture.as_ref().is_some_and(|c| c.truncated);
-        let output = ShellOutput {
-            base: shell_result::output(&result),
-            wall_time_seconds: wall_time_seconds(result.info.time.started, completed),
-            full_output_path: truncated.then(|| result.info.file.clone()),
-            ..Default::default()
         };
         let text = result_messages(&output, timeout.map(|t| t.load(Ordering::SeqCst))).join("\n\n");
         let _ = settled_tx.send(Some(output));
         Ok(text)
     };
     ShellJob { run: Box::pin(run), settled }
+}
+
+/// `finished`: what a command that ended printed, or `None` when its capture is gone.
+fn finished(result: &shell_result::ShellResult) -> Option<ShellOutput> {
+    let capture = result.capture.as_ref()?;
+    let completed = result.info.time.completed.unwrap_or_else(crate::util::now_ms);
+    Some(ShellOutput {
+        base: shell_result::output(result),
+        wall_time_seconds: wall_time_seconds(result.info.time.started, completed),
+        full_output_path: capture.truncated.then(|| result.info.file.clone()),
+        ..Default::default()
+    })
+}
+
+/// `resolveOutput` (2.6.7, #74292): the model's content and metadata keep the `tool_output` limits, but a Code Mode
+/// script whose snapshot was cut (and not stopped by its timeout) gets its structured output re-read up to
+/// [`CODEMODE_MAX_BYTES`] (or a larger configured `tool_output.max_bytes`) with no line cap. A command whose output
+/// can no longer be read keeps the snapshot.
+async fn resolve_output(service: &ShellService, ctx: &ToolContext, info: &oc_schema::message::ShellInfo, model: &ShellOutput) -> Option<ShellOutput> {
+    if !ctx.codemode || !model.base.truncated || model.base.timeout == Some(true) {
+        return None;
+    }
+    let max_bytes = shell_result::result_max_bytes(Some(CODEMODE_MAX_BYTES), ctx.config.tool_output_max_bytes);
+    finished(&service.result_with(info, None, None, max_bytes).await)
 }
 
 /// `backgroundToolResult`: the tool result of a call whose command moved to the background, narrowed to what a
@@ -933,7 +959,10 @@ impl ShellTool {
                     &output,
                     ctx.codemode && ctx.config.codemode_shell_timeout,
                 )),
-                (Ok(_), Some(output)) => Ok(tool_result(output, timeout)),
+                (Ok(_), Some(output)) => {
+                    let structured = resolve_output(&self.service, &ctx, &info, &output).await;
+                    Ok(tool_result_with(output, timeout, structured))
+                }
                 (Err(m), _) => Err(ToolError::with_cause(leaf, ErrorCause::Error(m))),
                 (Ok(_), None) => Err(ToolError::with_cause(leaf, ErrorCause::Error("Command failed".into()))),
             };
@@ -1036,7 +1065,8 @@ impl ShellTool {
         if ctx.codemode && output.base.timeout == Some(true) {
             return Err(timed_out_error(&info.command, timeout, &output, ctx.config.codemode_shell_timeout));
         }
-        Ok(tool_result(output, Some(timeout)))
+        let structured = resolve_output(&self.service, &ctx, &info, &output).await;
+        Ok(tool_result_with(output, Some(timeout), structured))
     }
 
     /// An interrupt (other than the user's stop) cancels the job, which stops the command, unless the server is

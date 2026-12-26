@@ -452,6 +452,12 @@ impl ShellService {
     /// [`ShellService::result`]; with `wait`, stops waiting for the exit after that long and returns the output so
     /// far, still running.
     pub async fn result_within(&self, started: &ShellInfo, wait: Option<Duration>, max_lines: usize, max_bytes: usize) -> ShellResult {
+        self.result_with(started, wait, Some(max_lines), max_bytes).await
+    }
+
+    /// [`ShellService::result_within`] with `Shell.ResultOptions` (2.6.7, #74292): no `max_lines` caps no lines.
+    /// `max_bytes` is taken as is (see [`super::result::result_max_bytes`] for a floor against the configured limit).
+    pub async fn result_with(&self, started: &ShellInfo, wait: Option<Duration>, max_lines: Option<usize>, max_bytes: usize) -> ShellResult {
         let ended = match wait {
             None => Some(self.wait(&started.id).await),
             Some(limit) => tokio::time::timeout(limit, self.wait(&started.id)).await.ok(),
@@ -1163,7 +1169,7 @@ fn file_size(path: &Path) -> u64 {
 
 /// The capture of a daemon command's file: the daemon's line count when it reported one, the file's size, and why it
 /// was killed when nothing of its own tells.
-fn daemon_capture(run: &Run, file: &str, max_lines: usize, max_bytes: usize) -> super::result::Capture {
+fn daemon_capture(run: &Run, file: &str, max_lines: Option<usize>, max_bytes: usize) -> super::result::Capture {
     let path = PathBuf::from(file);
     let written = file_size(&path);
     let read = move |start: u64, length: u64| read_range(&path, start, length).unwrap_or_default();
