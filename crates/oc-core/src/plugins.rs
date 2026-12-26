@@ -447,7 +447,7 @@ pub struct Plugins {
     /// The built-in LM Studio, Ollama and vLLM discovery plugins.
     pub local: Arc<crate::local_providers::LocalProviders>,
     /// The built-in LiteLLM provider plugin's discovery (2.5.1; no flag since 2.6.4).
-    pub litellm: Arc<crate::litellm::LiteLlm>,
+    pub litellm: Arc<crate::litellm::Gateways>,
     /// The built-in gateway discovery plugin (`opencode.provider.discovery`, 2.6.4).
     pub gateway: Arc<crate::gateway::GatewayDiscovery>,
     /// The built-in Kong AI Gateway provider plugin's discovery (2.6.4).

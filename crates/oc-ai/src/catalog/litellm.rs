@@ -59,12 +59,19 @@ pub struct Deployment {
     pub model_name: String,
     /// `litellm_params.model`: what the proxy calls.
     pub model: Option<String>,
+    /// `litellm_params.base_model` (2.6.7): the model a deployment with a custom name, such as an Azure one, runs.
+    pub base_model: Option<String>,
+    /// The deployment's own `model` and `base_model` (2.6.7).
+    pub top_model: Option<String>,
+    pub top_base_model: Option<String>,
     pub info: DeploymentInfo,
 }
 
 /// `model_info` of a deployment.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeploymentInfo {
+    /// 2.6.7: `model_info.base_model`.
+    pub base_model: Option<String>,
     pub mode: Option<String>,
     pub max_input_tokens: Option<f64>,
     pub max_output_tokens: Option<f64>,
@@ -72,6 +79,9 @@ pub struct DeploymentInfo {
     pub supports_vision: Option<bool>,
     pub supports_pdf_input: Option<bool>,
     pub supports_reasoning: Option<bool>,
+    /// 2.6.7 (#69752): the efforts the deployment accepts, and the one it uses when none is asked for.
+    pub reasoning_effort_levels: Option<Vec<String>>,
+    pub default_reasoning_effort: Option<String>,
     pub input_cost_per_token: Option<f64>,
     pub output_cost_per_token: Option<f64>,
     pub cache_read_input_token_cost: Option<f64>,
@@ -94,6 +104,10 @@ fn string(value: &Value) -> Option<String> {
     value.as_str().map(String::from)
 }
 
+fn strings(value: &Value) -> Option<Vec<String>> {
+    value.as_array()?.iter().map(|v| v.as_str().map(String::from)).collect()
+}
+
 fn non_empty(object: &Object, key: &str) -> Option<String> {
     object.get(key)?.as_str().filter(|s| !s.is_empty()).map(String::from)
 }
@@ -103,14 +117,19 @@ fn non_empty(object: &Object, key: &str) -> Option<String> {
 pub fn decode_deployment(raw: &Value) -> Option<Deployment> {
     let object = raw.as_object()?;
     let model_name = non_empty(object, "model_name")?;
-    let model = match object.get("litellm_params") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(params)) => optional(params, "model", string).ok()?,
+    let top_model = optional(object, "model", string).ok()?;
+    let top_base_model = optional(object, "base_model", string).ok()?;
+    let (model, base_model) = match object.get("litellm_params") {
+        None | Some(Value::Null) => (None, None),
+        Some(Value::Object(params)) => (optional(params, "model", string).ok()?, optional(params, "base_model", string).ok()?),
         Some(_) => return None,
     };
     let info = match object.get("model_info") {
         None | Some(Value::Null) => DeploymentInfo::default(),
         Some(Value::Object(info)) => DeploymentInfo {
+            base_model: optional(info, "base_model", string).ok()?,
+            reasoning_effort_levels: optional(info, "reasoning_effort_levels", strings).ok()?,
+            default_reasoning_effort: optional(info, "default_reasoning_effort", string).ok()?,
             mode: optional(info, "mode", string).ok()?,
             max_input_tokens: optional(info, "max_input_tokens", number).ok()?,
             max_output_tokens: optional(info, "max_output_tokens", number).ok()?,
@@ -125,7 +144,7 @@ pub fn decode_deployment(raw: &Value) -> Option<Deployment> {
         },
         Some(_) => return None,
     };
-    Some(Deployment { model_name, model, info })
+    Some(Deployment { model_name, model, base_model, top_model, top_base_model, info })
 }
 
 /// What a discovery found at a proxy: the cache key it was loaded under, the provider's base URL (`<root>/v1`) and the
@@ -139,46 +158,107 @@ pub struct Discovery {
 
 /// `ctx.provider.transform` of the plugin: a discovery with models makes the provider (enabled: it works without a
 /// stored key, as a proxy without a master key does) and its models. `configured` names the models config writes, and
-/// the ones they point at.
+/// the ones they point at. 2.6.7 (#71623): with `litellm_gateways` on, each provider config declares with `canonical:
+/// "litellm"` is a named gateway of its own, with its own discovery, sign-in and catalog; `id` names it.
 pub struct LiteLlmProviders {
+    pub gateways: Vec<Gateway>,
+}
+
+/// One gateway's part of the transform (`gateway.catalog`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gateway {
+    /// The provider and integration ID: `litellm`, or a named gateway's.
+    pub id: String,
     pub discovery: Option<std::sync::Arc<Discovery>>,
     pub configured: std::collections::HashSet<String>,
 }
 
-/// The provider transform.
+/// The provider's name, and its integration's: `LiteLLM` for the built-in one, the ID for a named gateway.
+pub fn name(id: &str) -> String {
+    if id == PROVIDER_ID { NAME.into() } else { id.into() }
+}
+
+/// `isLiteLLMProvider`: LiteLLM itself or a named gateway configured with `litellm` as its canonical provider.
+pub fn is_litellm_provider(id: &str, canonical: Option<&str>) -> bool {
+    id == PROVIDER_ID || canonical == Some(PROVIDER_ID)
+}
+
+/// The provider transform of one gateway.
 pub fn apply(editor: &mut ProviderEditor, discovery: &Discovery, configured: &std::collections::HashSet<String>) {
+    apply_gateway(editor, PROVIDER_ID, discovery, configured)
+}
+
+/// [`apply`] for the gateway `id`.
+pub fn apply_gateway(editor: &mut ProviderEditor, id: &str, discovery: &Discovery, configured: &std::collections::HashSet<String>) {
     if discovery.models.is_empty() {
         return;
     }
-    editor.update(PROVIDER_ID, |provider| {
-        provider.name = NAME.into();
-        provider.integration_id = Some(INTEGRATION_ID.into());
+    editor.update(id, |provider| {
+        provider.name = name(id);
+        provider.integration_id = Some(id.into());
         provider.package = PACKAGE.into();
         provider.activation = Activation::Enabled;
         let mut settings = provider.settings.clone().unwrap_or_default();
         settings.insert("baseURL".into(), Value::String(discovery.base_url.clone()));
-        settings.insert("provider".into(), Value::String(PROVIDER_ID.into()));
+        settings.insert("provider".into(), Value::String(id.into()));
         provider.settings = Some(settings);
     });
     for item in &discovery.models {
-        let vision = item.has_modality("image");
-        let pdf = item.has_modality("pdf");
-        editor.update_model(PROVIDER_ID, &item.id, |model| {
+        // 2.6.7 (#74424): an exposed model name is often an alias, so the underlying target decides the catalog entry
+        // first.
+        let known: Option<ModelInfo> = item
+            .upstream
+            .iter()
+            .chain(item.targets.iter().flatten())
+            .chain(std::iter::once(&item.id))
+            .filter(|candidate| !candidate.is_empty())
+            .find_map(|candidate| super::gateway::catalog_model(editor, candidate, id))
+            .cloned();
+        if known.as_ref().and_then(|k| k.kind.as_deref()).is_some_and(|kind| kind != "chat") && !configured.contains(&item.id) {
+            continue;
+        }
+        editor.update_model(id, &item.id, |model| {
             model.model_id = item.id.clone();
-            model.name = item.id.clone();
-            // Tools and media stay off unless LiteLLM reports them, so a text-only model never receives an image. A
-            // model written in config keeps its own when LiteLLM can't report any, as it did before LiteLLM was built
-            // in.
+            model.name = known.as_ref().map(|k| k.name.clone()).unwrap_or_else(|| item.id.clone());
+            // LiteLLM's tools and media win, and what it doesn't report comes from models.dev. Without anyone's word on
+            // the model, tools stay off so a text-only model never receives an image. A model written in config keeps
+            // its own when LiteLLM can't report any, as it did before LiteLLM was built in.
             if !item.plain || !configured.contains(&item.id) {
-                let mut input = vec!["text".to_string()];
-                if vision {
-                    input.push("image".into());
+                let reported: Vec<String> = item.modalities.iter().flatten().filter(|input| input.as_str() != "text").cloned().collect();
+                let package = model.package.clone().unwrap_or_else(|| PACKAGE.into());
+                let input: Vec<String> = if item.modalities.is_some() {
+                    std::iter::once("text".to_string()).chain(reported.iter().cloned()).collect()
+                } else if let Some(known) = &known {
+                    known
+                        .capabilities
+                        .input
+                        .iter()
+                        .filter(|input| {
+                            !package.ends_with("openai-compatible")
+                                || *input == "text"
+                                || *input == "image"
+                                || (*input == "pdf" && reported.iter().any(|r| r == "pdf"))
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    vec!["text".into()]
+                };
+                model.capabilities = Capabilities {
+                    tools: item.tools.or(known.as_ref().map(|k| k.capabilities.tools)).unwrap_or(false),
+                    freeform: None,
+                    input,
+                    output: vec!["text".into()],
+                    temperature: known.as_ref().and_then(|k| k.capabilities.temperature),
+                };
+            }
+            if let Some(known) = &known {
+                if known.family.is_some() {
+                    model.family = known.family.clone();
                 }
-                if pdf {
-                    input.push("pdf".into());
-                }
-                model.capabilities =
-                    Capabilities { tools: item.tools.unwrap_or(false), freeform: None, input, output: vec!["text".into()], temperature: None };
+                model.limit = known.limit;
+                model.time = known.time.clone();
+                model.status = known.status;
             }
             if let Some(context) = item.context.filter(|c| *c != 0) {
                 model.limit.context = context;
@@ -186,6 +266,7 @@ pub fn apply(editor: &mut ProviderEditor, discovery: &Discovery, configured: &st
             if let Some(output) = item.output.filter(|o| *o != 0) {
                 model.limit.output = output;
             }
+            // Only LiteLLM's own prices, never models.dev's.
             if let Some(cost) = &item.cost {
                 model.cost = vec![cost.clone()];
             }
@@ -197,10 +278,28 @@ pub fn apply(editor: &mut ProviderEditor, discovery: &Discovery, configured: &st
                 }
                 model.compatibility = Some(compatibility);
             }
-            if item.reasoning == Some(true) {
+            // 2.6.7 (#69752): the efforts LiteLLM declares, else the ones models.dev knows; declared efforts imply
+            // reasoning support.
+            let effort: Option<Vec<String>> = item.efforts.clone().or_else(|| {
+                known.as_ref().filter(|k| !k.variants.is_empty()).map(|k| k.variants.iter().map(|v| v.id.clone()).collect())
+            });
+            let reasoning = item.reasoning.unwrap_or(effort.is_some());
+            model.variants = if reasoning {
                 let mut resolved: ModelInfo = model.clone();
                 resolved.package = Some(PACKAGE.into());
-                model.variants = variant::resolve(&resolved, &[Support::effort()]);
+                let support = match effort {
+                    Some(values) => Support::Effort { values: Some(values.into_iter().filter(|v| v != "default").collect()) },
+                    None => Support::effort(),
+                };
+                variant::resolve(&resolved, &[support])
+            } else {
+                vec![]
+            };
+            // The default only sticks when it names a variant that is offered, the generic ladder included.
+            if let Some(default) = item.default_effort.as_ref().filter(|d| reasoning && model.variants.iter().any(|v| &v.id == *d)) {
+                let mut settings = model.settings.clone().unwrap_or_default();
+                settings.insert("reasoningEffort".into(), Value::String(default.clone()));
+                model.settings = Some(settings);
             }
         });
     }
@@ -208,8 +307,18 @@ pub fn apply(editor: &mut ProviderEditor, discovery: &Discovery, configured: &st
 
 impl CatalogPlugin for LiteLlmProviders {
     fn providers(&mut self, editor: &mut ProviderEditor) {
-        if let Some(discovery) = &self.discovery {
-            apply(editor, discovery, &self.configured);
+        for gateway in &self.gateways {
+            // A named gateway is LiteLLM under its own ID: its config can't point it at another package.
+            if gateway.id != PROVIDER_ID {
+                editor.update(&gateway.id, |provider| {
+                    provider.canonical = Some(PROVIDER_ID.into());
+                    provider.integration_id = Some(gateway.id.clone());
+                    provider.package = PACKAGE.into();
+                });
+            }
+            if let Some(discovery) = &gateway.discovery {
+                apply_gateway(editor, &gateway.id, discovery, &gateway.configured);
+            }
         }
     }
 }

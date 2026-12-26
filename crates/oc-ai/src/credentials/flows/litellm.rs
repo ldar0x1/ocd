@@ -11,7 +11,8 @@
 //! replay the code, verifier or refresh token to wherever it points.
 
 use super::{Received, await_deferred};
-use crate::catalog::litellm::{INTEGRATION_ID, base_url_field, env_base_url, resolve_root, resolve_root_str};
+use crate::catalog::litellm::{INTEGRATION_ID, base_url_field, env_base_url, is_litellm_provider, resolve_root, resolve_root_str};
+use crate::credentials::CredentialValue;
 use crate::credentials::callback::{Handler, Once, Request, Response};
 use crate::credentials::form::FormAnswer;
 use crate::credentials::http::FlowContext;
@@ -117,6 +118,26 @@ impl SignIn {
     }
 }
 
+/// `acceptsLiteLLMToken` (2.6.7, #71623): a saved LiteLLM browser sign-in belongs to its proxy even if the configured
+/// provider is renamed or repointed. Other providers' credentials and LiteLLM keys always pass; undecodable LiteLLM
+/// browser metadata fails closed. `url` is the proxy URL the provider uses now.
+pub fn accepts_token(credential: Option<&CredentialValue>, url: Option<&str>, id: &str, canonical: Option<&str>) -> bool {
+    if !is_litellm_provider(id, canonical) {
+        return true;
+    }
+    let Some(CredentialValue::Oauth { method_id, metadata, .. }) = credential else { return true };
+    if method_id != METHOD_ID {
+        return true;
+    }
+    let Some(sign) = SignIn::decode(metadata.as_ref()) else { return false };
+    resolve_root_str(url).as_deref() == Some(sign.base_url.as_str())
+}
+
+/// The message chat and discovery give a sign-in issued by another proxy than the one configured now.
+pub fn other_proxy_message(id: &str) -> String {
+    format!("Sign in to {id} for its configured LiteLLM proxy.")
+}
+
 /// The contract at `/.well-known/litellm-cli-auth`.
 struct Contract {
     issuer: String,
@@ -157,6 +178,8 @@ fn origin(endpoint: &str) -> Option<String> {
 
 /// The browser sign-in, with what config and the environment say at the time it is registered.
 pub struct LiteLlmBrowser {
+    /// The integration: `litellm`, or a named gateway's (2.6.7).
+    pub integration: String,
     pub ctx: FlowContext,
     pub env: EnvSource,
     /// The configured provider's `settings.baseURL`.
@@ -167,13 +190,23 @@ pub struct LiteLlmBrowser {
 
 impl LiteLlmBrowser {
     pub fn new(ctx: FlowContext, env: EnvSource, configured: Option<Value>) -> Self {
+        Self::for_gateway(INTEGRATION_ID, ctx, env, configured)
+    }
+
+    /// The sign-in of the gateway `id`. Only the built-in one reads LiteLLM's env variables for its URL.
+    pub fn for_gateway(id: &str, ctx: FlowContext, env: EnvSource, configured: Option<Value>) -> Self {
         let post = oc_util::http::client_builder().redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default();
-        Self { ctx, env, configured, post }
+        Self { integration: id.to_string(), ctx, env, configured, post }
+    }
+
+    /// `fallback()`: the env variables' URL, for the built-in gateway only.
+    fn fallback(&self) -> Option<String> {
+        if self.integration == INTEGRATION_ID { env_base_url(&*self.env) } else { None }
     }
 
     /// A URL from config or the environment is used instead of a form answer.
     pub fn preset(&self) -> Option<String> {
-        resolve_root(self.configured.as_ref()).or_else(|| resolve_root_str(env_base_url(&*self.env).as_deref()))
+        resolve_root(self.configured.as_ref()).or_else(|| resolve_root_str(self.fallback().as_deref()))
     }
 
     /// The sign-in's and the key method's form: the proxy URL, unless config or the environment names it.
@@ -339,7 +372,7 @@ fn options() -> CallbackPageOptions<'static> {
 #[async_trait]
 impl OAuthMethod for LiteLlmBrowser {
     fn integration_id(&self) -> String {
-        INTEGRATION_ID.into()
+        self.integration.clone()
     }
 
     fn info(&self) -> OAuthMethodInfo {
@@ -353,7 +386,7 @@ impl OAuthMethod for LiteLlmBrowser {
     async fn authorize(&self, answer: FormAnswer, scope: CancellationToken) -> FlowResult<AuthorizeResult> {
         let root = resolve_root(self.configured.as_ref())
             .or_else(|| resolve_root(answer.get("baseURL")))
-            .or_else(|| resolve_root_str(env_base_url(&*self.env).as_deref()))
+            .or_else(|| resolve_root_str(self.fallback().as_deref()))
             .ok_or_else(|| FlowError::new("Enter your LiteLLM proxy URL"))?;
         let contract = self.discover(&root).await?;
         let state = pkce::random_state();
@@ -521,6 +554,62 @@ mod tests {
         let mut wrong = metadata;
         wrong.insert("userID".into(), json!(3));
         assert!(SignIn::decode(Some(&wrong)).is_none());
+    }
+
+    fn oauth(metadata: Option<Value>) -> CredentialValue {
+        CredentialValue::Oauth {
+            method_id: METHOD_ID.into(),
+            access: "token".into(),
+            refresh: "refresh".into(),
+            expires: 0,
+            metadata: metadata.and_then(|m| m.as_object().cloned()),
+        }
+    }
+
+    fn sign() -> Value {
+        json!({"baseURL": "https://proxy.example.com", "clientID": "client", "tokenEndpoint": "https://proxy.example.com/token",
+            "revocationEndpoint": "https://proxy.example.com/revoke", "resource": "https://proxy.example.com"})
+    }
+
+    /// `acceptsLiteLLMToken` (2.6.7, provider-litellm.test.ts).
+    #[test]
+    fn only_checks_browser_credentials_belonging_to_a_litellm_provider() {
+        let credential = oauth(Some(sign()));
+        assert!(accepts_token(Some(&credential), Some("https://other.example.com"), "other", None));
+        assert!(accepts_token(Some(&credential), Some("https://other.example.com"), "staging", Some("other")));
+        assert!(accepts_token(Some(&credential), Some("https://proxy.example.com/v1"), "staging", Some("litellm")));
+        assert!(!accepts_token(Some(&credential), Some("https://other.example.com"), "staging", Some("litellm")));
+        assert!(accepts_token(None, Some("https://other.example.com"), "litellm", None));
+    }
+
+    #[test]
+    fn fails_closed_when_a_litellm_browser_sign_in_lacks_decodable_metadata() {
+        let url = Some("https://proxy.example.com");
+        assert!(!accepts_token(Some(&oauth(None)), url, "litellm", None));
+        assert!(!accepts_token(Some(&oauth(Some(json!({"baseURL": "https://proxy.example.com"})))), url, "litellm", None));
+        let mut wrong = sign();
+        wrong["clientID"] = json!(42);
+        assert!(!accepts_token(Some(&oauth(Some(wrong))), url, "litellm", None));
+        assert!(accepts_token(Some(&CredentialValue::key("sk-key")), url, "litellm", None));
+        // Another method's sign-in, such as an identity's, isn't LiteLLM's.
+        let mut other = oauth(None);
+        if let CredentialValue::Oauth { method_id, .. } = &mut other {
+            *method_id = "oidc".into();
+        }
+        assert!(accepts_token(Some(&other), url, "litellm", None));
+        assert_eq!(other_proxy_message("staging"), "Sign in to staging for its configured LiteLLM proxy.");
+    }
+
+    #[test]
+    fn reads_the_proxy_url_only_from_the_environment_for_the_built_in_gateway() {
+        let env = crate::credentials::map_env([("LITELLM_BASE_URL".to_string(), "http://127.0.0.1:4000/v1".to_string())]);
+        let builtin = LiteLlmBrowser::new(FlowContext::new("ua"), env.clone(), None);
+        assert_eq!(builtin.preset().as_deref(), Some("http://127.0.0.1:4000"));
+        assert!(builtin.form().is_none());
+        let staging = LiteLlmBrowser::for_gateway("staging", FlowContext::new("ua"), env, None);
+        assert_eq!(staging.integration_id(), "staging");
+        assert_eq!(staging.preset(), None);
+        assert_eq!(staging.form(), Some(vec![base_url_field()]));
     }
 
     #[test]

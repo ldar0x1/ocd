@@ -47,21 +47,21 @@ class Proxy:
     """A LiteLLM proxy with a master key. `requests` keeps each request's method, path and the headers that tell keys
     apart; `registrations`, `tokens` and `revoked` what the sign-in posted (random parts reduced to their shapes)."""
 
-    def __init__(self, mock_port, info=None):
+    def __init__(self, mock_port, info=None, name="litellm251", generation=0):
         proxy = self
         self.lock = threading.Lock()
         self.requests = []
         self.registrations = []
         self.tokens = []
         self.revoked = []
-        self.generation = 0
+        self.generation = generation
         self.live = ("", "")
         self.challenge = ""
         self.redirect = ""
         captured = _captured()
         self.info = captured["model_info"] if info is None else info
         self.models = captured["models"]
-        self.base = f"http://127.0.0.1:{port('litellm251')}"
+        self.base = f"http://127.0.0.1:{port(name)}"
 
         def issue():
             proxy.generation += 1
@@ -154,7 +154,7 @@ class Proxy:
                 return _send(self, 401, {"error": {"message": "No api key passed in."}})
 
         ThreadingHTTPServer.allow_reuse_address = True
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port("litellm251")), Handler)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port(name)), Handler)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 

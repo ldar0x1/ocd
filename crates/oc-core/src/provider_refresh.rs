@@ -31,7 +31,7 @@ pub trait Load: Send + Sync + 'static {
     type Inputs: Clone + Send + Sync + 'static;
     type Value: PartialEq + std::fmt::Debug + Send + Sync + 'static;
     /// The integration whose connection the load uses.
-    fn integration_id(&self) -> &'static str;
+    fn integration_id(&self) -> &str;
     /// The identity the provider names, whose sign-in or sign-out refreshes the list.
     fn identity(inputs: &Self::Inputs) -> Option<String>;
     /// `load(current, {interval, force})`.

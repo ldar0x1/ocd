@@ -295,7 +295,28 @@ pub async fn fetch_models(http: &reqwest::Client, format: Format, url: &str, bas
                 Ok(data) => {
                     let deployments: Vec<_> = data.iter().filter_map(oc_ai::catalog::litellm::decode_deployment).collect();
                     // A gateway in front of the proxy may answer every path with a plain list.
-                    if deployments.is_empty() && !data.is_empty() { listed().await } else { Ok(catalog::litellm_group(&deployments)) }
+                    if deployments.is_empty() && !data.is_empty() {
+                        return listed().await;
+                    }
+                    let grouped = catalog::litellm_group(&deployments);
+                    // 2.6.7: a chat model some of whose deployments declare efforts and others don't offers none.
+                    let partial: Vec<&str> = grouped
+                        .iter()
+                        .filter(|item| item.chat != Some(false))
+                        .map(|item| item.id.as_str())
+                        .filter(|id| {
+                            let declared: Vec<bool> = deployments
+                                .iter()
+                                .filter(|d| d.model_name == *id)
+                                .map(|d| d.info.reasoning_effort_levels.is_some())
+                                .collect();
+                            declared.contains(&true) && declared.contains(&false)
+                        })
+                        .collect();
+                    if !partial.is_empty() {
+                        tracing::debug!(models = ?partial, "LiteLLM declares reasoning efforts for only some deployments of these models");
+                    }
+                    Ok(grouped)
                 }
                 Err(error) if !error.transient => listed().await,
                 Err(error) => Err(error),

@@ -836,6 +836,21 @@ pub fn resolve_media(
 }
 
 /// `ModelResolver.resolveModel` for a selected effective model and its provider definition.
+/// The `baseURL` a request to `selected` goes to: the provider's settings under the selected variant's, with every
+/// `${VAR}` filled as [`resolve_model`] fills it (`prepareProviderSettings`). 2.6.7 compares it with the proxy a LiteLLM
+/// sign-in was issued by.
+pub fn request_base_url(
+    provider: Option<&ProviderInfo>,
+    selected: &ModelInfo,
+    variant: Option<&str>,
+    options: &ResolveOptions,
+) -> Result<Option<Value>, ResolveError> {
+    let selected_variant = with_variant(selected, variant)?;
+    let settings = merge_overlay(provider.and_then(|p| p.settings.as_ref()), model_settings(selected_variant.settings.as_ref()).as_ref());
+    let prepared = prepare_provider_settings(&selected_variant, settings.unwrap_or_default(), options)?;
+    Ok(prepared.get("baseURL").cloned())
+}
+
 pub fn resolve_model(
     provider: Option<&ProviderInfo>,
     selected: &ModelInfo,

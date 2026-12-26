@@ -323,8 +323,9 @@ struct LocationIntegrations {
     /// What `opencode.config.identity` and the configured-provider plugin registered last build, so a sign-in or a
     /// key method config no longer asks for goes away (upstream rebuilds the registry on every reload).
     identity_registrations: parking_lot::Mutex<IdentityRegistrations>,
-    /// `opencode.provider.litellm` registered its integration's methods last build (2.5.1; no flag since 2.6.4).
-    litellm: std::sync::atomic::AtomicBool,
+    /// The gateways `opencode.provider.litellm` registered integration methods for last build (2.5.1; no flag since
+    /// 2.6.4; 2.6.7 adds named gateways behind `litellm_gateways`).
+    litellm: parking_lot::Mutex<HashSet<String>>,
     /// `opencode.provider.kong` registered its integration's methods last build (2.6.4).
     kong: std::sync::atomic::AtomicBool,
     /// `opencode.provider.portkey` and `opencode.provider.bifrost` registered theirs (2.6.4, behind their flags).
@@ -346,7 +347,7 @@ impl LocationIntegrations {
         Arc::new(LocationIntegrations {
             identities: crate::identity::Identities::new(integrations.clone()),
             identity_registrations: parking_lot::Mutex::new(IdentityRegistrations::default()),
-            litellm: std::sync::atomic::AtomicBool::new(false),
+            litellm: parking_lot::Mutex::new(HashSet::new()),
             kong: std::sync::atomic::AtomicBool::new(false),
             portkey: std::sync::atomic::AtomicBool::new(false),
             bifrost: std::sync::atomic::AtomicBool::new(false),
@@ -897,16 +898,23 @@ impl Models {
             (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::litellm::PLUGIN_ID),
             _ => true,
         };
-        crate::litellm::register(
+        // 2.6.7 (#71623): with `litellm_gateways` on, each provider config declares with `canonical: "litellm"` is a
+        // gateway of its own, with its own sign-in, discovery and catalog.
+        let litellm_ids: Vec<String> = if litellm_on {
+            crate::litellm::gateway_ids(entries, oc_config::flag::enabled(entries, "litellm_gateways"))
+        } else {
+            vec![]
+        };
+        crate::litellm::register_gateways(
             integrations,
             oc_ai::credentials::http::FlowContext::new(self.user_agent.clone()),
             oc_ai::credentials::process_env(),
-            catalog::config::fold_settings(&sections, crate::litellm::PROVIDER_ID, None).and_then(|s| s.get("baseURL").cloned()),
+            &|id: &str| catalog::config::fold_settings(&sections, id, None).and_then(|s| s.get("baseURL").cloned()),
+            &litellm_ids,
             &state.litellm,
-            litellm_on,
         );
-        if litellm_on {
-            state.identity_registrations.lock().config_keys.remove(crate::litellm::INTEGRATION_ID);
+        for id in &litellm_ids {
+            state.identity_registrations.lock().config_keys.remove(id);
         }
         // opencode.provider.kong (2.6.4): its integration while the plugin is on.
         let kong_on = match (&host, key) {
@@ -1055,25 +1063,24 @@ impl Models {
             _ => (None, None),
         };
         // opencode.provider.litellm: the models the proxy allows, loading in the background from the first build.
-        let litellm = match (&host, key) {
-            (Some(plugins), Some(key)) if litellm_on => {
-                let previous = plugins.catalog(key);
-                let provider = previous.as_ref().and_then(|c| c.provider(crate::litellm::PROVIDER_ID));
-                let env = |name: &str| std::env::var(name).ok();
-                let inputs = crate::litellm::Inputs::read(entries, provider, &env);
-                crate::litellm::discovery(&plugins.litellm, key, integrations, &state.identities, inputs).await
-            }
-            (Some(plugins), Some(key)) => {
-                plugins.litellm.close(key);
-                None
-            }
-            _ => None,
-        };
-        let litellm_configured: HashSet<String> = if litellm_on {
-            crate::gateway::fold_provider(entries, crate::litellm::PROVIDER_ID).models.into_iter().flat_map(|(id, target)| [id, target]).collect()
-        } else {
-            HashSet::new()
-        };
+        let mut litellm: Vec<catalog::litellm::Gateway> = vec![];
+        if let (Some(plugins), Some(key)) = (&host, key) {
+            plugins.litellm.retain(key, &litellm_ids);
+        }
+        for id in &litellm_ids {
+            let discovery = match (&host, key) {
+                (Some(plugins), Some(key)) => {
+                    let previous = plugins.catalog(key);
+                    let provider = previous.as_ref().and_then(|c| c.provider(id));
+                    let env = |name: &str| std::env::var(name).ok();
+                    let inputs = crate::litellm::Inputs::read_for(id, entries, provider, &env);
+                    crate::litellm::discovery(&plugins.litellm.gateway(id), key, integrations, &state.identities, inputs).await
+                }
+                _ => None,
+            };
+            let configured = crate::gateway::fold_provider(entries, id).models.into_iter().flat_map(|(id, target)| [id, target]).collect();
+            litellm.push(catalog::litellm::Gateway { id: id.clone(), discovery, configured });
+        }
         // opencode.provider.kong: the models the route lists, loading in the background from the first build.
         let kong = match (&host, key) {
             (Some(plugins), Some(key)) if kong_on => crate::kong::discovery(&plugins.kong, key, integrations, &state.identities, kong_inputs.clone()).await,
@@ -1129,10 +1136,13 @@ impl Models {
             copilot_login.hash(&mut fingerprint);
             account.as_deref().hash(&mut fingerprint);
             openrouter_models.as_deref().hash(&mut fingerprint);
-            (litellm_on, format!("{litellm:?}")).hash(&mut fingerprint);
-            let mut configured_litellm: Vec<&String> = litellm_configured.iter().collect();
-            configured_litellm.sort();
-            configured_litellm.hash(&mut fingerprint);
+            litellm_on.hash(&mut fingerprint);
+            for gateway in &litellm {
+                (&gateway.id, format!("{:?}", gateway.discovery)).hash(&mut fingerprint);
+                let mut configured: Vec<&String> = gateway.configured.iter().collect();
+                configured.sort();
+                configured.hash(&mut fingerprint);
+            }
             (kong_on, format!("{kong:?}"), format!("{:?}", kong_inputs.models), &kong_preset).hash(&mut fingerprint);
             (bifrost_on, format!("{bifrost:?}"), &bifrost_inputs.models, &bifrost_preset).hash(&mut fingerprint);
             (portkey_on, format!("{portkey:?}")).hash(&mut fingerprint);
@@ -1224,7 +1234,7 @@ impl Models {
             }
             // opencode.provider.litellm (after Kong, before LLM Gateway and LM Studio).
             if litellm_on {
-                plugins.push(Box::new(catalog::litellm::LiteLlmProviders { discovery: litellm.clone(), configured: litellm_configured.clone() }));
+                plugins.push(Box::new(catalog::litellm::LiteLlmProviders { gateways: litellm.clone() }));
             }
             // opencode.provider.lmstudio and opencode.provider.ollama (before the OpenCode plugin).
             let (early, late): (Vec<_>, Vec<_>) = local.iter().cloned().partition(|d| d.kind != catalog::local::Kind::Vllm);
@@ -1364,6 +1374,20 @@ impl Models {
             None => self.connection_credential(key, catalog, provider_id).await,
         };
         let mut options = self.resolve_options(key);
+        // 2.6.7 (#71623): a LiteLLM browser sign-in belongs to the proxy that issued it. The URL is compared with its
+        // template placeholders filled, as the request would send it.
+        if let (Some(selected), Some(CredentialValue::Oauth { method_id, .. })) = (catalog.model(provider_id, model_id), &credential)
+            && method_id == oc_ai::credentials::flows::litellm::METHOD_ID
+        {
+            let provider = catalog.provider(provider_id);
+            let canonical = selected.canonical.clone().or_else(|| provider.and_then(|p| p.canonical.clone()));
+            if catalog::litellm::is_litellm_provider(provider_id, canonical.as_deref()) {
+                let url = catalog::resolve::request_base_url(provider, selected, variant, &options).map_err(|e| ModelError::Resolve(e.to_string()))?;
+                if !oc_ai::credentials::flows::litellm::accepts_token(credential.as_ref(), url.as_ref().and_then(Value::as_str), provider_id, canonical.as_deref()) {
+                    return Err(ModelError::Authorization(oc_ai::credentials::flows::litellm::other_proxy_message(provider_id)));
+                }
+            }
+        }
         // 2.6.4: identities are on in every build, so the selected headers always go through them (2.5.1: only with the
         // `identities` flag or a provider naming one).
         let selected = catalog.model(provider_id, model_id).and_then(|m| catalog::resolve::with_variant(m, variant).ok());

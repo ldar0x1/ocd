@@ -206,6 +206,12 @@ fn setup() -> Env {
     Env { _home: home, models, plugins }
 }
 
+/// 2.6.7: providers, with `litellm_gateways` on or off (off in a release).
+fn gateways(providers: Value, on: bool) -> Vec<Entry> {
+    let info = json!({"providers": providers, "experimental": {"litellm_gateways": on}});
+    vec![Entry::document(None, Info::from_value(&info).expect("config document"))]
+}
+
 /// LiteLLM is on in every build since 2.6.4 dropped the `litellm` flag (#70003).
 fn config(providers: Option<Value>) -> Vec<Entry> {
     let mut info = json!({});
@@ -243,6 +249,57 @@ impl Env {
         }
     }
 
+    /// [`Env::discovered`] for another provider (a named gateway).
+    async fn discovered_in(&self, config: &[Entry], provider: &str, id: &str) -> ModelInfo {
+        self.until_model(config, provider, id, |model| model.is_some()).await.unwrap()
+    }
+
+    /// Builds the catalog until `done` holds for the model, for up to a minute.
+    async fn until_model(&self, config: &[Entry], provider: &str, id: &str, done: impl Fn(Option<&ModelInfo>) -> bool) -> Option<ModelInfo> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let catalog = self.build(config).await;
+            let model = catalog.model(provider, id);
+            if done(model) {
+                return model.cloned();
+            }
+            assert!(Instant::now() < deadline, "{provider}/{id} never settled: {model:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The sign-in of the gateway `id`, through the browser.
+    async fn sign_in_to(&self, id: &str) -> AttemptStatus {
+        let integrations = self.integrations();
+        let connect = OAuthConnect { integration_id: id.into(), method_id: "browser".into(), answer: None, label: None };
+        let attempt = integrations.connect_oauth(connect).await.unwrap();
+        let browser = reqwest::Client::builder().no_proxy().build().unwrap();
+        browser.get(&attempt.url).header("Connection", "close").send().await.unwrap().text().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = integrations.oauth_status(id, &attempt.attempt_id).unwrap();
+            if !matches!(status, AttemptStatus::Pending { .. }) || Instant::now() > deadline {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A chat request to `provider/model` as a session sends it (the proxy refuses it, having recorded it).
+    async fn chat(&self, config: &[Entry], provider: &str, model: &str) -> Result<(), oc_core::models::ModelError> {
+        let catalog = self.build(config).await;
+        let prepared = self.models.prepare(Some(KEY), &catalog, provider, model, None).await?;
+        let resolved = self.models.resolve_prepared(&catalog, provider, model, None, &prepared).await.unwrap();
+        let request = oc_ai::LLMRequest::new(resolved.language_model.clone()).prompt("Hello");
+        let _ = oc_ai::client::Client::new().generate(request, oc_ai::CancellationToken::new()).await;
+        Ok(())
+    }
+
+    async fn status(&self, id: &str) -> Option<Value> {
+        let integration = self.integrations().get(id).await.unwrap()?;
+        integration.connections.first().map(|c| c.to_json()).and_then(|c| c.get("status").cloned())
+    }
+
     async fn save_key(&self, key: &str, metadata: Option<Value>) {
         let value = CredentialValue::Key { key: key.into(), metadata: metadata.and_then(|m| m.as_object().cloned()) };
         let input = CreateCredential { id: None, integration_id: "litellm".into(), value, label: None, activate: Some(true) };
@@ -268,8 +325,12 @@ impl Env {
 
     /// Moves the stored sign-in to within the five minutes before expiry in which OpenCode renews it.
     async fn expire_soon(&self) {
+        self.expire_soon_for("litellm").await
+    }
+
+    async fn expire_soon_for(&self, id: &str) {
         let store = self.models.integrations.store();
-        let stored = store.list("litellm").await.unwrap().pop().expect("a sign-in");
+        let stored = store.list(id).await.unwrap().pop().expect("a sign-in");
         let Some(mut oauth) = stored.value.as_oauth() else { panic!("Expected a sign-in") };
         oauth.expires = oc_ai::credentials::now_ms() + 60_000;
         store.update(&stored.id, CredentialUpdate { label: None, value: Some(oauth.into_value()) }).await.unwrap();
@@ -282,6 +343,19 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn first_request(proxy: &Proxy) -> (String, HeaderMap) {
     proxy.requests.lock().first().cloned().expect("a request")
+}
+
+impl Proxy {
+    /// The Authorization of the last chat request the proxy received.
+    fn chat_authorization(&self) -> Option<String> {
+        let requests = self.requests.lock();
+        let (_, headers) = requests.iter().rev().find(|(path, _)| path.ends_with("/chat/completions"))?;
+        header(headers, "authorization").map(String::from)
+    }
+
+    fn authorizations(&self) -> Vec<String> {
+        self.requests.lock().iter().filter_map(|(_, headers)| header(headers, "authorization").map(String::from)).collect()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -692,4 +766,449 @@ async fn drops_the_models_when_the_providers_identity_is_signed_out_until_it_sig
 
     sign_in().await;
     env.discovered(&config, "claude-sonnet").await;
+}
+
+// ------------------------------------------------------------------------------------------------ 2.6.7
+
+fn ids(catalog: &Catalog, provider: &str) -> Vec<String> {
+    let mut ids: Vec<String> = catalog.provider_models(provider).into_iter().map(|m| m.id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+fn variant_ids(model: &ModelInfo) -> Vec<&str> {
+    model.variants.iter().map(|v| v.id.as_str()).collect()
+}
+
+fn effort(model: &ModelInfo) -> Option<&str> {
+    model.settings.as_ref().and_then(|s| s.get("reasoningEffort")).and_then(Value::as_str)
+}
+
+fn keyed(origin: &str, extra: Value) -> Vec<Entry> {
+    let mut litellm = json!({"settings": {"baseURL": origin, "apiKey": "sk-key"}});
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        litellm[k] = v;
+    }
+    config(Some(json!({"litellm": litellm})))
+}
+
+/// #74424: an exposed name finds its models.dev entry by itself or by the model LiteLLM sends it to (the bundled
+/// catalog stands in for models.dev).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enriches_discovered_models_from_models_dev_by_exposed_id_and_underlying_target() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info.lock() = json!({"data": [
+        {"model_name": "openai/gpt-6-astra", "litellm_params": {"model": "openai/gpt-6-astra"}, "model_info": {"mode": "chat"}},
+        {"model_name": "team-sonnet", "litellm_params": {"model": "anthropic/claude-sonnet-4-6"}, "model_info": {"mode": "chat"}},
+        {"model_name": "azure-claude", "litellm_params": {"model": "azure/my-claude-deployment", "base_model": "claude-sonnet-4-6"}, "model_info": {"mode": "chat"}},
+    ]});
+    let config = keyed(&litellm.origin(), json!({}));
+
+    let gpt = env.discovered(&config, "openai/gpt-6-astra").await;
+    assert_eq!(gpt.model_id, "openai/gpt-6-astra");
+    assert_eq!(gpt.name, "GPT-6 Astra");
+    assert_eq!(gpt.family.as_deref(), Some("gpt-astra"));
+    // An OpenAI-compatible proxy carries text and images; PDFs only when LiteLLM says so.
+    assert_eq!(serde_json::to_value(&gpt.capabilities).unwrap(), json!({"tools": true, "input": ["text", "image"], "output": ["text"], "temperature": false}));
+    assert_eq!((gpt.limit.context, gpt.limit.input, gpt.limit.output), (1_050_000, Some(922_000), 128_000));
+    assert!(gpt.time.released > 0.0);
+    // models.dev's prices are not the proxy's.
+    assert!(gpt.cost.is_empty());
+    assert_eq!(variant_ids(&gpt), ["low", "medium", "high", "xhigh", "max"]);
+    let sonnet = env.discovered(&config, "team-sonnet").await;
+    assert_eq!(sonnet.name, "Claude Sonnet 4.6");
+    assert_eq!(serde_json::to_value(&sonnet.capabilities).unwrap(), json!({"tools": true, "input": ["text", "image"], "output": ["text"], "temperature": true}));
+    // models.dev's limits; its family makes it a Claude model, whose 1M window the Claude context caps plugin trims.
+    assert_eq!(sonnet.family.as_deref(), Some("claude-sonnet"));
+    assert_eq!((sonnet.limit.context, sonnet.limit.output), (oc_ai::catalog::openai::CLAUDE_CONTEXT, 128_000));
+    assert!(sonnet.cost.is_empty());
+    let azure = env.discovered(&config, "azure-claude").await;
+    assert_eq!(azure.name, "Claude Sonnet 4.6");
+    assert_eq!(azure.limit, sonnet.limit);
+    assert_eq!(env.model_ids(&config).await, ["azure-claude", "openai/gpt-6-astra", "team-sonnet"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefers_litellms_upstream_target_over_an_exposed_id_that_matches_another_model() {
+    let env = setup();
+    let litellm = proxy().await;
+    let exposed = "anthropic/claude-sonnet-4-6";
+    *litellm.info.lock() = json!({"data": [{"model_name": exposed, "litellm_params": {"model": "openai/gpt-6-astra"}, "model_info": {"mode": "chat"}}]});
+    let config = keyed(&litellm.origin(), json!({}));
+    let model = env.discovered(&config, exposed).await;
+    assert_eq!((model.name.as_str(), model.family.as_deref()), ("GPT-6 Astra", Some("gpt-astra")));
+    assert_eq!((model.limit.context, model.limit.output), (1_050_000, 128_000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_litellms_metadata_ahead_of_models_dev_and_never_copies_its_prices() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info.lock() = json!({"data": [{
+        "model_name": "openai/gpt-6-astra",
+        "litellm_params": {"model": "openai/gpt-6-astra"},
+        "model_info": {
+            "mode": "chat", "max_input_tokens": 200_000, "max_output_tokens": 64_000, "supports_function_calling": false,
+            "supports_vision": false, "supports_pdf_input": false, "supports_reasoning": false, "input_cost_per_token": 0.000003,
+            "output_cost_per_token": 0.000015, "cache_read_input_token_cost": 0.0000003, "cache_creation_input_token_cost": 0.00000375,
+        },
+    }]});
+    let config = keyed(&litellm.origin(), json!({}));
+    let model = env.discovered(&config, "openai/gpt-6-astra").await;
+    assert_eq!(model.name, "GPT-6 Astra");
+    assert_eq!(serde_json::to_value(&model.capabilities).unwrap(), json!({"tools": false, "input": ["text"], "output": ["text"], "temperature": false}));
+    assert_eq!((model.limit.context, model.limit.input, model.limit.output), (200_000, Some(922_000), 64_000));
+    assert_eq!(serde_json::to_value(&model.cost).unwrap(), json!([{"input": 3, "output": 15, "cache": {"read": 0.3, "write": 3.75}}]));
+    assert!(model.variants.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skips_models_devs_non_chat_models_unless_the_user_config_lists_them() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info.lock() = json!({"data": [
+        {"model_name": "text-embedding-3-small", "litellm_params": {"model": "openai/text-embedding-3-small"}, "model_info": {"mode": "chat"}},
+        {"model_name": "text-embedding-3-large", "litellm_params": {"model": "openai/text-embedding-3-large"}, "model_info": {"mode": "chat"}},
+        {"model_name": "openai/gpt-6-astra", "litellm_params": {"model": "openai/gpt-6-astra"}, "model_info": {"mode": "chat"}},
+    ]});
+    let config = keyed(&litellm.origin(), json!({"models": {"text-embedding-3-large": {"name": "Configured embedding", "limit": {"context": 4_096}}}}));
+    env.discovered(&config, "openai/gpt-6-astra").await;
+    let large = env.build(&config).await.model("litellm", "text-embedding-3-large").cloned().unwrap();
+    assert_eq!((large.name.as_str(), large.limit.context), ("Configured embedding", 4_096));
+    assert_eq!(env.model_ids(&config).await, ["openai/gpt-6-astra", "text-embedding-3-large"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_explicit_model_overrides_ahead_of_litellm_and_models_dev() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info.lock() = json!({"data": [
+        {"model_name": "openai/gpt-6-astra", "litellm_params": {"model": "openai/gpt-6-astra"}, "model_info": {
+            "mode": "chat", "max_input_tokens": 300_000, "supports_function_calling": true, "supports_vision": true, "supports_reasoning": true,
+            "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002,
+        }},
+        {"model_name": "bare-custom", "litellm_params": {"model": "openai/bare-custom"}, "model_info": {"mode": "chat"}},
+    ]});
+    let config = keyed(&litellm.origin(), json!({"models": {"openai/gpt-6-astra": {
+        "name": "Team GPT",
+        "limit": {"context": 4_096, "output": 512},
+        "capabilities": {"tools": false, "input": ["text"], "reasoning": {"supported": true, "effort": ["minimal"]}},
+    }}}));
+    // Wait for discovery before reading the configured model, which exists as soon as config loads.
+    env.discovered(&config, "bare-custom").await;
+    let model = env.build(&config).await.model("litellm", "openai/gpt-6-astra").cloned().unwrap();
+    assert_eq!(model.name, "Team GPT");
+    assert!(!model.capabilities.tools);
+    assert_eq!((model.capabilities.input.clone(), model.capabilities.output.clone()), (vec!["text".to_string()], vec!["text".to_string()]));
+    assert_eq!((model.limit.context, model.limit.output), (4_096, 512));
+    assert_eq!(variant_ids(&model), ["minimal"]);
+}
+
+fn declared(name: &str, extra: Value) -> Value {
+    let mut info = json!({"mode": "chat", "supports_reasoning": true});
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        info[k] = v;
+    }
+    json!({"model_name": name, "litellm_params": {"model": format!("openai/{name}")}, "model_info": info})
+}
+
+/// #69752.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_exactly_the_reasoning_efforts_and_default_litellm_declares_for_a_model() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info.lock() = json!({"data": [
+        declared("exact", json!({"reasoning_effort_levels": ["off", "low", "high", "xhigh"], "default_reasoning_effort": "high"})),
+        declared("ladder", json!({"reasoning_effort_levels": ["low", "high", "max"]})),
+        declared("repeated", json!({"reasoning_effort_levels": ["high", "low", "high"]})),
+        declared("empty", json!({"reasoning_effort_levels": []})),
+        declared("filtered", json!({"reasoning_effort_levels": ["default", "low"]})),
+        declared("defaultOnly", json!({"default_reasoning_effort": "high"})),
+        declared("xhighDefault", json!({"default_reasoning_effort": "xhigh"})),
+        declared("defaultDefault", json!({"default_reasoning_effort": "default"})),
+        declared("unreported", json!({"supports_reasoning": null, "reasoning_effort_levels": ["low", "high"]})),
+        declared("plain", json!({})),
+    ]});
+    let config = keyed(&litellm.origin(), json!({}));
+    let exact = env.discovered(&config, "exact").await;
+    assert_eq!(variant_ids(&exact), ["off", "low", "high", "xhigh"]);
+    let settings: Vec<Value> = exact.variants.iter().map(|v| serde_json::to_value(&v.settings).unwrap()).collect();
+    assert_eq!(
+        settings,
+        [json!({"reasoningEffort": "off"}), json!({"reasoningEffort": "low"}), json!({"reasoningEffort": "high"}), json!({"reasoningEffort": "xhigh"})]
+    );
+    assert_eq!(effort(&exact), Some("high"));
+    let catalog = env.build(&config).await;
+    let model = |id: &str| catalog.model("litellm", id).cloned().unwrap();
+    assert_eq!(variant_ids(&model("ladder")), ["low", "high", "max"]);
+    assert_eq!(effort(&model("ladder")), None);
+    assert_eq!(variant_ids(&model("repeated")), ["high", "low"]);
+    assert!(model("empty").variants.is_empty());
+    // `default` names the provider's own effort, never a selectable one.
+    assert_eq!(variant_ids(&model("filtered")), ["low"]);
+    // A default without declared efforts still applies, over the generic variants.
+    assert_eq!(variant_ids(&model("defaultOnly")), ["low", "medium", "high"]);
+    assert_eq!(effort(&model("defaultOnly")), Some("high"));
+    // ... but it must still name an offered variant; `default` names none.
+    assert_eq!(effort(&model("xhighDefault")), None);
+    assert_eq!(effort(&model("defaultDefault")), None);
+    // Declared efforts imply reasoning support; `supports_reasoning` need not say so.
+    assert_eq!(variant_ids(&model("unreported")), ["low", "high"]);
+    assert_eq!(variant_ids(&model("plain")), ["low", "medium", "high"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_only_the_efforts_and_default_every_deployment_of_a_model_declares() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info.lock() = json!({"data": [
+        declared("shared", json!({"reasoning_effort_levels": ["low", "high", "xhigh"]})),
+        declared("shared", json!({"reasoning_effort_levels": ["low", "high"]})),
+        declared("disjoint", json!({"reasoning_effort_levels": ["low"]})),
+        declared("disjoint", json!({"reasoning_effort_levels": ["xhigh"]})),
+        declared("partial", json!({"reasoning_effort_levels": ["low", "high"]})),
+        declared("partial", json!({})),
+        declared("agreed", json!({"reasoning_effort_levels": ["low", "high"], "default_reasoning_effort": "high"})),
+        declared("agreed", json!({"reasoning_effort_levels": ["high", "low"], "default_reasoning_effort": "high"})),
+        declared("conflicted", json!({"reasoning_effort_levels": ["low", "high"], "default_reasoning_effort": "high"})),
+        declared("conflicted", json!({"reasoning_effort_levels": ["low", "high"], "default_reasoning_effort": "low"})),
+        declared("offlist", json!({"reasoning_effort_levels": ["low"], "default_reasoning_effort": "xhigh"})),
+        declared("offlist", json!({"reasoning_effort_levels": ["low"], "default_reasoning_effort": "xhigh"})),
+    ]});
+    let config = keyed(&litellm.origin(), json!({}));
+    env.discovered(&config, "offlist").await;
+    let catalog = env.build(&config).await;
+    let model = |id: &str| catalog.model("litellm", id).cloned().unwrap();
+    assert_eq!(variant_ids(&model("shared")), ["low", "high"]);
+    assert!(model("disjoint").variants.is_empty());
+    assert!(model("partial").variants.is_empty());
+    assert_eq!(variant_ids(&model("agreed")), ["low", "high"]);
+    assert_eq!(effort(&model("agreed")), Some("high"));
+    assert_eq!(effort(&model("conflicted")), None);
+    assert_eq!(effort(&model("offlist")), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lets_a_configured_models_reasoning_settings_win_over_the_discovered_ones() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info.lock() =
+        json!({"data": [declared("exact", json!({"reasoning_effort_levels": ["off", "low", "high", "xhigh"], "default_reasoning_effort": "high"}))]});
+    let config = keyed(&litellm.origin(), json!({"models": {"exact": {"settings": {"reasoningEffort": "low"}}}}));
+    let settled = env.until_model(&config, "litellm", "exact", |m| m.is_some_and(|m| m.variants.len() == 4)).await.unwrap();
+    assert_eq!(effort(&settled), Some("low"));
+    assert_eq!(variant_ids(&settled), ["off", "low", "high", "xhigh"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_declared_efforts_and_partial_metadata_ahead_of_models_dev() {
+    let env = setup();
+    let litellm = proxy().await;
+    let gpt = |name: &str, info: Value| json!({"model_name": name, "litellm_params": {"model": "openai/gpt-6-astra"}, "model_info": info});
+    *litellm.info.lock() = json!({"data": [
+        gpt("declared-gpt", json!({"mode": "chat", "supports_reasoning": true, "reasoning_effort_levels": ["off", "low"], "default_reasoning_effort": "off"})),
+        gpt("partial-gpt", json!({"mode": "chat", "supports_reasoning": true})),
+        gpt("partial-gpt", json!({"mode": "chat", "supports_reasoning": true, "reasoning_effort_levels": ["low", "high"]})),
+        gpt("default-gpt", json!({"mode": "chat", "default_reasoning_effort": "high"})),
+        gpt("rejected-default-gpt", json!({"mode": "chat", "default_reasoning_effort": "minimal"})),
+    ]});
+    let config = keyed(&litellm.origin(), json!({}));
+    env.discovered(&config, "rejected-default-gpt").await;
+    let catalog = env.build(&config).await;
+    let model = |id: &str| catalog.model("litellm", id).cloned().unwrap();
+    // LiteLLM's declared levels win over the efforts models.dev knows for this model.
+    assert_eq!(variant_ids(&model("declared-gpt")), ["off", "low"]);
+    assert_eq!(effort(&model("declared-gpt")), Some("off"));
+    // Partial metadata suppresses models.dev's efforts too, leaving no variants.
+    assert!(model("partial-gpt").variants.is_empty());
+    // A default without declared levels applies only to an effort models.dev offers.
+    assert_eq!(variant_ids(&model("default-gpt")), ["low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(effort(&model("default-gpt")), Some("high"));
+    assert_eq!(effort(&model("rejected-default-gpt")), None);
+}
+
+/// The default-on part of #71623: a browser sign-in whose details don't decode is refused, by discovery and by chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fails_closed_when_a_litellm_browser_sign_in_has_no_decodable_metadata() {
+    let env = setup();
+    let litellm = proxy().await;
+    let config = config(Some(json!({"litellm": {"settings": {"baseURL": litellm.origin()}, "models": {"pinned": {}}}})));
+    let value = CredentialValue::Oauth {
+        method_id: "browser".into(),
+        access: "sk-key".into(),
+        refresh: "llm_srefresh_test".into(),
+        expires: oc_ai::credentials::now_ms() + 3_600_000,
+        metadata: json!({"baseURL": litellm.origin()}).as_object().cloned(),
+    };
+    let input = CreateCredential { id: None, integration_id: "litellm".into(), value, label: None, activate: Some(true) };
+    env.models.integrations.store().create(input).await.unwrap();
+    env.discovered(&config, "pinned").await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        env.build(&config).await;
+        if let Some(status) = env.status("litellm").await {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "no status");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status, json!({"status": "needs_auth", "message": "Sign in to litellm for its configured LiteLLM proxy."}));
+    let error = env.chat(&config, "litellm", "pinned").await.unwrap_err();
+    assert!(matches!(&error, oc_core::models::ModelError::Authorization(m) if m == "Sign in to litellm for its configured LiteLLM proxy."), "{error:?}");
+    assert!(litellm.requests.lock().is_empty());
+}
+
+/// The default-on part of #71623: an existing sign-in stops working when the configured proxy is another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asks_to_sign_in_again_when_the_configured_proxy_changes_after_a_sign_in() {
+    let env = setup();
+    let first = proxy().await;
+    let next = proxy().await;
+    let configured = |origin: String| config(Some(json!({"litellm": {"settings": {"baseURL": origin}, "models": {"pinned": {}}}})));
+    let config = configured(first.origin());
+    env.build(&config).await;
+    assert!(matches!(env.sign_in().await, AttemptStatus::Complete { .. }));
+    env.discovered(&config, "claude-sonnet").await;
+    env.chat(&config, "litellm", "pinned").await.unwrap();
+    assert_eq!(first.chat_authorization().as_deref(), Some("Bearer sk-cli-1"));
+
+    let config = configured(next.origin());
+    env.until_model(&config, "litellm", "claude-sonnet", |m| m.is_none()).await;
+    assert_eq!(env.status("litellm").await, Some(json!({"status": "needs_auth", "message": "Sign in to litellm for its configured LiteLLM proxy."})));
+    assert!(matches!(env.chat(&config, "litellm", "pinned").await, Err(oc_core::models::ModelError::Authorization(_))));
+    assert!(!next.authorizations().iter().any(|a| a == "Bearer sk-cli-1"));
+}
+
+/// `litellm_gateways` (opt-in, #71623): each named gateway signs in, discovers, renews and signs out on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keeps_named_gateways_browser_sessions_models_and_logout_independent() {
+    let env = setup();
+    let staging = proxy().await;
+    let production = proxy().await;
+    *staging.generation.lock() = 10;
+    *staging.info.lock() = json!({"data": [{"model_name": "shared"}, {"model_name": "stage-only"}]});
+    *production.info.lock() = json!({"data": [{"model_name": "shared"}]});
+    let config = gateways(
+        json!({
+            "staging": {"canonical": "litellm", "settings": {"baseURL": staging.origin()}},
+            "production": {"canonical": "litellm", "settings": {"baseURL": production.origin()}},
+        }),
+        true,
+    );
+    env.build(&config).await;
+    let integrations = env.integrations();
+    let methods = |id: &str| {
+        let integrations = integrations.clone();
+        let id = id.to_string();
+        async move { serde_json::to_value(&integrations.get(&id).await.unwrap().unwrap().methods).unwrap() }
+    };
+    // Its own sign-in and key, named after the gateway, and no env variables: those are the built-in one's.
+    assert_eq!(
+        methods("staging").await,
+        json!([{"id": "browser", "type": "oauth", "label": "Sign in with LiteLLM"}, {"type": "key", "label": "LiteLLM API key"}])
+    );
+    assert_eq!(integrations.get("staging").await.unwrap().unwrap().name, "staging");
+
+    assert!(matches!(env.sign_in_to("staging").await, AttemptStatus::Complete { .. }));
+    let shared = env.discovered_in(&config, "staging", "shared").await;
+    assert_eq!(shared.provider_id, "staging");
+    let catalog = env.build(&config).await;
+    let provider = catalog.provider("staging").unwrap();
+    assert_eq!((provider.name.as_str(), provider.canonical.as_deref(), provider.integration_id.as_deref()), ("staging", Some("litellm"), Some("staging")));
+    assert!(catalog.model("production", "shared").is_none());
+    assert!(matches!(env.sign_in_to("production").await, AttemptStatus::Complete { .. }));
+    env.discovered_in(&config, "production", "shared").await;
+    assert_eq!(ids(&env.build(&config).await, "production"), ["shared"]);
+
+    env.chat(&config, "staging", "shared").await.unwrap();
+    env.chat(&config, "production", "shared").await.unwrap();
+    assert_eq!(staging.chat_authorization().as_deref(), Some("Bearer sk-cli-11"));
+    assert_eq!(production.chat_authorization().as_deref(), Some("Bearer sk-cli-1"));
+
+    env.expire_soon_for("staging").await;
+    env.chat(&config, "staging", "shared").await.unwrap();
+    assert_eq!(staging.chat_authorization().as_deref(), Some("Bearer sk-cli-12"));
+    assert_eq!(staging.refreshes.lock().len(), 1);
+    assert!(production.refreshes.lock().is_empty());
+
+    let account = env.models.integrations.store().list("staging").await.unwrap().pop().expect("a staging account");
+    integrations.remove_connection(&account.id).await.unwrap();
+    env.until_model(&config, "staging", "shared", |m| m.is_none()).await;
+    assert_eq!(staging.revoked.lock().len(), 1);
+    assert!(production.revoked.lock().is_empty());
+    env.chat(&config, "production", "shared").await.unwrap();
+    assert_eq!(production.chat_authorization().as_deref(), Some("Bearer sk-cli-1"));
+    assert!(!staging.authorizations().iter().any(|a| a == "Bearer sk-cli-1"));
+    assert!(!production.authorizations().iter().any(|a| a == "Bearer sk-cli-11" || a == "Bearer sk-cli-12"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciles_named_gateways_on_reload_and_rejects_a_sign_in_issued_by_the_previous_proxy() {
+    let env = setup();
+    let first = proxy().await;
+    let next = proxy().await;
+    let staging = |origin: String| gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": origin}, "models": {"pinned": {}}}}), true);
+    env.build(&gateways(json!({}), true)).await;
+    assert!(env.integrations().get("staging").await.unwrap().is_none());
+    let config = staging(first.origin());
+    env.build(&config).await;
+    assert!(env.integrations().get("staging").await.unwrap().unwrap().methods.iter().any(|m| m.to_json()["id"] == "browser"));
+    assert!(matches!(env.sign_in_to("staging").await, AttemptStatus::Complete { .. }));
+    env.discovered_in(&config, "staging", "claude-sonnet").await;
+
+    let config = staging(next.origin());
+    env.until_model(&config, "staging", "claude-sonnet", |m| m.is_none()).await;
+    let catalog = env.build(&config).await;
+    assert_eq!(catalog.provider("staging").and_then(|p| p.setting("baseURL")).cloned(), Some(json!(next.origin())));
+    assert_eq!(env.status("staging").await, Some(json!({"status": "needs_auth", "message": "Sign in to staging for its configured LiteLLM proxy."})));
+    assert!(matches!(env.chat(&config, "staging", "pinned").await, Err(oc_core::models::ModelError::Authorization(_))));
+    assert!(!next.authorizations().iter().any(|a| a == "Bearer sk-cli-1"));
+
+    // A gateway config no longer declares goes, its integration with it.
+    env.build(&gateways(json!({}), true)).await;
+    assert!(env.integrations().get("staging").await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepts_a_litellm_sign_in_when_the_configured_base_url_uses_a_variable() {
+    let env = setup();
+    let staging = proxy().await;
+    let configured = |url: String| gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": url}, "models": {"pinned": {}}}}), true);
+    let config = configured(staging.origin());
+    env.build(&config).await;
+    assert!(matches!(env.sign_in_to("staging").await, AttemptStatus::Complete { .. }));
+    // SAFETY: only this test reads the variable.
+    unsafe { std::env::set_var("OCD_TEST_LITELLM_STAGING_URL", staging.origin()) };
+    let config = configured("${OCD_TEST_LITELLM_STAGING_URL}".into());
+    let catalog = env.build(&config).await;
+    assert_eq!(catalog.provider("staging").and_then(|p| p.setting("baseURL")).cloned(), Some(json!("${OCD_TEST_LITELLM_STAGING_URL}")));
+    env.discovered_in(&config, "staging", "pinned").await;
+    env.chat(&config, "staging", "pinned").await.unwrap();
+    assert_eq!(staging.chat_authorization().as_deref(), Some("Bearer sk-cli-1"));
+}
+
+/// With `litellm_gateways` off (a release), a provider config gives `canonical: "litellm"` is an ordinary provider:
+/// config's own key method connects it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaves_named_gateways_to_config_while_the_flag_is_off() {
+    let env = setup();
+    let config = gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": "http://127.0.0.1:9"}}}), false);
+    env.build(&config).await;
+    let staging = env.integrations().get("staging").await.unwrap().unwrap();
+    assert_eq!(staging.methods.iter().map(|m| m.to_json()["type"].clone()).collect::<Vec<_>>(), [json!("key")]);
+    let on = gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": "http://127.0.0.1:9"}}}), true);
+    env.build(&on).await;
+    let staging = env.integrations().get("staging").await.unwrap().unwrap();
+    assert_eq!(staging.methods.iter().map(|m| m.to_json()["type"].clone()).collect::<Vec<_>>(), [json!("oauth"), json!("key")]);
+    // Turned off again, config's key method comes back.
+    env.build(&config).await;
+    let staging = env.integrations().get("staging").await.unwrap().unwrap();
+    assert_eq!(staging.methods.iter().map(|m| m.to_json()["type"].clone()).collect::<Vec<_>>(), [json!("key")]);
+    // A later document that points it at another provider takes the gateway away.
+    assert_eq!(oc_core::litellm::gateway_ids(&on, true), ["litellm", "staging"]);
+    let mut moved = on.clone();
+    moved.extend(gateways(json!({"staging": {"canonical": "openai"}}), true));
+    assert_eq!(oc_core::litellm::gateway_ids(&moved, true), ["litellm"]);
+    assert_eq!(oc_core::litellm::gateway_ids(&on, false), ["litellm"]);
 }

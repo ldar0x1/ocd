@@ -88,6 +88,8 @@ pub struct Listed {
     pub id: String,
     /// The model the gateway sends it to, when the gateway says.
     pub upstream: Option<String>,
+    /// Other model names the gateway says its target goes by, for finding it on models.dev (2.6.7, #74424).
+    pub targets: Option<Vec<String>>,
     /// From a plain list that reports no capabilities, such as LiteLLM's `/v1/models` fallback.
     pub plain: bool,
     pub chat: Option<bool>,
@@ -99,6 +101,8 @@ pub struct Listed {
     pub tools: Option<bool>,
     pub reasoning: Option<bool>,
     pub efforts: Option<Vec<String>>,
+    /// The effort the gateway uses when none is asked for (2.6.7, LiteLLM's `default_reasoning_effort`, #69752).
+    pub default_effort: Option<String>,
     pub cost: Option<Cost>,
 }
 
@@ -310,8 +314,12 @@ pub fn litellm_listed(raw: &Value) -> Option<Listed> {
     let mode = optional(object, "mode", |v| v.as_str().map(String::from)).ok()?;
     let max_input = optional(object, "max_input_tokens", Value::as_f64).ok()?;
     let max_output = optional(object, "max_output_tokens", Value::as_f64).ok()?;
+    let model = optional(object, "model", |v| v.as_str().map(String::from)).ok()?;
+    let base_model = optional(object, "base_model", |v| v.as_str().map(String::from)).ok()?;
+    let targets: Vec<String> = [model, base_model].into_iter().flatten().filter(|t| !t.is_empty()).collect();
     Some(Listed {
         id,
+        targets: (!targets.is_empty()).then_some(targets),
         plain: true,
         chat: mode.filter(|m| !m.is_empty()).map(|m| CHAT_MODES.contains(&m.as_str())),
         context: positive(max_input),
@@ -355,9 +363,43 @@ pub fn litellm_group(deployments: &[super::litellm::Deployment]) -> Vec<Listed> 
                 }),
                 _ => None,
             };
+            // 2.6.7 (#69752): only the efforts every deployment declares, without `default`, LiteLLM's name for the
+            // provider's own effort; none at all when only some declare theirs. A default only when all agree and it
+            // is offered.
+            let declared: Vec<&Vec<String>> = infos.iter().filter_map(|info| info.reasoning_effort_levels.as_ref()).collect();
+            let efforts = if declared.is_empty() {
+                None
+            } else if declared.len() == infos.len() {
+                let mut out: Vec<String> = vec![];
+                for effort in declared[0] {
+                    if effort != "default" && declared.iter().all(|list| list.contains(effort)) && !out.contains(effort) {
+                        out.push(effort.clone());
+                    }
+                }
+                Some(out)
+            } else {
+                Some(vec![])
+            };
+            let defaults: Vec<Option<&String>> = infos.iter().map(|info| info.default_reasoning_effort.as_ref()).collect();
+            let default_effort = match defaults[0] {
+                Some(first) if defaults.iter().all(|d| *d == Some(first)) && efforts.as_ref().is_none_or(|e| e.contains(first)) => {
+                    Some(first.clone())
+                }
+                _ => None,
+            };
+            // 2.6.7 (#74424): every name the deployments give their target, for finding it on models.dev.
+            let mut targets: Vec<String> = vec![];
+            for item in &items {
+                for target in [&item.top_model, &item.top_base_model, &item.model, &item.base_model, &item.info.base_model].into_iter().flatten() {
+                    if !target.is_empty() && !targets.contains(target) {
+                        targets.push(target.clone());
+                    }
+                }
+            }
             Listed {
                 id: id.to_string(),
                 upstream: items[0].model.clone(),
+                targets: (!targets.is_empty()).then_some(targets),
                 plain: false,
                 chat: Some(infos.iter().all(|info| info.mode.as_deref().is_none_or(|m| m.is_empty() || CHAT_MODES.contains(&m)))),
                 context: positive(least(infos.iter().map(|info| info.max_input_tokens))),
@@ -377,7 +419,8 @@ pub fn litellm_group(deployments: &[super::litellm::Deployment]) -> Vec<Listed> 
                 },
                 tools: all(|info| info.supports_function_calling),
                 reasoning: all(|info| info.supports_reasoning),
-                efforts: None,
+                efforts,
+                default_effort,
                 cost,
             }
         })
@@ -593,5 +636,67 @@ mod tests {
         assert_eq!(serde_json::to_value(&coder.cost).unwrap(), json!({"input": 3, "output": 15, "cache": {"read": 3, "write": 3}}));
         assert_eq!((grouped[1].reasoning, grouped[1].modalities.as_ref()), (Some(false), None));
         assert_eq!(litellm_listed(&json!({"id": "x", "mode": "embedding", "max_input_tokens": 5})).unwrap().chat, Some(false));
+        assert_eq!(
+            litellm_listed(&json!({"id": "x", "model": "openai/gpt-6-astra", "base_model": ""})).unwrap().targets,
+            Some(vec!["openai/gpt-6-astra".to_string()])
+        );
+        assert_eq!(litellm_listed(&json!({"id": "x", "model": null})).unwrap().targets, None);
+    }
+
+    /// 2.6.7 (#69752, #74424): the efforts and default every deployment declares, and the names of their targets.
+    #[test]
+    fn groups_litellm_reasoning_efforts_and_targets() {
+        use super::super::litellm::decode_deployment;
+        let declared = |name: &str, extra: Value| {
+            let mut info = json!({"mode": "chat", "supports_reasoning": true});
+            for (k, v) in extra.as_object().unwrap() {
+                info[k] = v.clone();
+            }
+            json!({"model_name": name, "litellm_params": {"model": format!("openai/{name}")}, "model_info": info})
+        };
+        let deployments: Vec<_> = [
+            declared("exact", json!({"reasoning_effort_levels": ["off", "low", "high", "xhigh"], "default_reasoning_effort": "high"})),
+            declared("repeated", json!({"reasoning_effort_levels": ["high", "low", "high"]})),
+            declared("filtered", json!({"reasoning_effort_levels": ["default", "low"]})),
+            declared("defaultOnly", json!({"default_reasoning_effort": "high"})),
+            declared("shared", json!({"reasoning_effort_levels": ["low", "high", "xhigh"]})),
+            declared("shared", json!({"reasoning_effort_levels": ["low", "high"]})),
+            declared("disjoint", json!({"reasoning_effort_levels": ["low"]})),
+            declared("disjoint", json!({"reasoning_effort_levels": ["xhigh"]})),
+            declared("partial", json!({"reasoning_effort_levels": ["low", "high"]})),
+            declared("partial", json!({})),
+            declared("agreed", json!({"reasoning_effort_levels": ["low", "high"], "default_reasoning_effort": "high"})),
+            declared("agreed", json!({"reasoning_effort_levels": ["high", "low"], "default_reasoning_effort": "high"})),
+            declared("conflicted", json!({"reasoning_effort_levels": ["low", "high"], "default_reasoning_effort": "high"})),
+            declared("conflicted", json!({"reasoning_effort_levels": ["low", "high"], "default_reasoning_effort": "low"})),
+            declared("offlist", json!({"reasoning_effort_levels": ["low"], "default_reasoning_effort": "xhigh"})),
+            json!({"model_name": "azure-claude", "model": "top", "base_model": "top-base",
+                "litellm_params": {"model": "azure/my-claude-deployment", "base_model": "claude-sonnet-4-6"},
+                "model_info": {"base_model": "claude-sonnet-4-6", "reasoning_effort_levels": null}}),
+        ]
+        .iter()
+        .filter_map(decode_deployment)
+        .collect();
+        assert_eq!(deployments.len(), 16);
+        let grouped = litellm_group(&deployments);
+        let get = |id: &str| grouped.iter().find(|g| g.id == id).unwrap();
+        let efforts = |id: &str| get(id).efforts.clone();
+        let strings = |values: &[&str]| Some(values.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+        assert_eq!(efforts("exact"), strings(&["off", "low", "high", "xhigh"]));
+        assert_eq!(get("exact").default_effort.as_deref(), Some("high"));
+        assert_eq!(efforts("repeated"), strings(&["high", "low"]));
+        assert_eq!(efforts("filtered"), strings(&["low"]));
+        assert_eq!((efforts("defaultOnly"), get("defaultOnly").default_effort.as_deref()), (None, Some("high")));
+        assert_eq!(efforts("shared"), strings(&["low", "high"]));
+        assert_eq!(efforts("disjoint"), strings(&[]));
+        assert_eq!(efforts("partial"), strings(&[]));
+        assert_eq!((efforts("agreed"), get("agreed").default_effort.as_deref()), (strings(&["low", "high"]), Some("high")));
+        assert_eq!(get("conflicted").default_effort, None);
+        assert_eq!(get("offlist").default_effort, None);
+        assert_eq!(get("azure-claude").targets, strings(&["top", "top-base", "azure/my-claude-deployment", "claude-sonnet-4-6"]));
+        assert_eq!(get("azure-claude").upstream.as_deref(), Some("azure/my-claude-deployment"));
+        assert_eq!(get("exact").targets, strings(&["openai/exact"]));
+        // A level list that isn't a list of strings fails the entry, as the schema does.
+        assert!(decode_deployment(&json!({"model_name": "bad", "model_info": {"reasoning_effort_levels": "high"}})).is_none());
     }
 }
