@@ -303,6 +303,15 @@ plan prompt and the Code Mode agents groups: `cma245` 5 of 6 (`cma245_script_end
 line), are now identical, and `session225_tool_misses` differs only in the order of a step's `session.usage.updated`
 against its shell's `experimental.job.updated`, as noted for S2.
 
+**2.6.7 Code Mode shell output (batch S8 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official
+2.6.7 binary, the new `fcm267` group is **4 of 4 identical**: a script gets 3,000 lines (99 KB) of shell output whole,
+1.26 MiB cut at 1 MiB with no line cap (`[lines 15888-24113 of 40000 cut (265 KB); …]`), the whole 99 KB under
+`tool_output` `{max_lines: 2, max_bytes: 1000}`, and a 1 MiB + 4 KiB line whole under a 2 MiB `max_bytes`. Rerun
+against the same binary, `fcm264` is 6 of 6 identical, `fcm231` 2 of 5, `fcm245` 2 of 3 and `fcm246` 3 of 6: the
+differences are the known ones listed below (a job's `experimental.job.updated` before the step's
+`session.usage.updated`, the planned restart's `seq` numbers) and, in `fcm231_tools` and `fcm231_all_flags`, 2.6.7's
+question-tool and Code Mode agents texts, which batch S5 ports.
+
 **2.6.7 Code Mode and tool fixes (batch S7 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official
 2.6.7 binary, the new `tools267` group is **5 of 5 identical**: `read`'s `limit` with `exclusiveMinimum: 0` in the
 definition and the Code Mode signature, `limit: 0` refused by validation, the reworded `fetch` line of both `execute`
