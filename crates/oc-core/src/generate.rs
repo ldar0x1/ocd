@@ -185,9 +185,9 @@ pub struct TextResult {
 /// forced output tool, no cache policy or affinity of its own, and a fresh `x-opencode-session` (gateways require
 /// session attribution even for a stateless call; no Session is stored).
 ///
-/// Provider plugins that care about a stateless call read only this request: the local agent CLI provider takes a
-/// non-primary request's system messages as its whole prompt (its bridge's `utility`), which is where
-/// 2.6.7's "stateless llm() keeps caller system prompts" (#73127, batch S14) applies.
+/// Provider plugins that care about a stateless call read only this request: the local agent CLI provider sees a
+/// `generate` without `x-opencode-session-id`, so it takes the request's system messages as its whole prompt (its
+/// bridge's `routing` and `utility`, `[""]` when there are none) instead of its own (2.6.7 #73127).
 pub fn text_request(model: oc_ai::LanguageModel, input: &TextInput) -> LLMRequest {
     let mut req = LLMRequest::new(model);
     req.system = input.system.iter().map(|text| oc_ai::types::SystemPart::text(text.clone())).collect();
