@@ -1381,11 +1381,12 @@ impl Models {
         {
             let provider = catalog.provider(provider_id);
             let canonical = selected.canonical.clone().or_else(|| provider.and_then(|p| p.canonical.clone()));
-            if catalog::litellm::is_litellm_provider(provider_id, canonical.as_deref()) {
-                let url = catalog::resolve::request_base_url(provider, selected, variant, &options).map_err(|e| ModelError::Resolve(e.to_string()))?;
-                if !oc_ai::credentials::flows::litellm::accepts_token(credential.as_ref(), url.as_ref().and_then(Value::as_str), provider_id, canonical.as_deref()) {
-                    return Err(ModelError::Authorization(oc_ai::credentials::flows::litellm::other_proxy_message(provider_id)));
-                }
+            // A URL that can't be resolved (an unknown variant, an unset variable) fails the resolve itself, as before.
+            if catalog::litellm::is_litellm_provider(provider_id, canonical.as_deref())
+                && let Ok(url) = catalog::resolve::request_base_url(provider, selected, variant, &options)
+                && !oc_ai::credentials::flows::litellm::accepts_token(credential.as_ref(), url.as_ref().and_then(Value::as_str), provider_id, canonical.as_deref())
+            {
+                return Err(ModelError::Authorization(oc_ai::credentials::flows::litellm::other_proxy_message(provider_id)));
             }
         }
         // 2.6.4: identities are on in every build, so the selected headers always go through them (2.5.1: only with the
