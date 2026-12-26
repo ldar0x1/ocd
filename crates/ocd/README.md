@@ -1,13 +1,13 @@
 # ocd (CLI binary)
 
-`ocd` is the Rust port of upstream `packages/cli` (opencode v2, `@opencode/cli` 2.6.4), built as if
+`ocd` is the Rust port of upstream `packages/cli` (opencode v2, `@opencode/cli` 2.6.7), built as if
 upstream's `OPENCODE_CLI_NAME` build constant were `ocd`. Spec: `docs/spec/01-cli-config-service.md`
 §0–§5, §7–§16. Build/test: `cargo build -p ocd`, `cargo test -p ocd`.
 
 ## Identity vs. compatibility
 
 The program identity is `ocd`: root command name in help/usage/errors (`ocd <subcommand>`,
-`Unrecognized flag: --x in command ocd run`), `--version` (`ocd v2.6.4`), completion scripts
+`Unrecognized flag: --x in command ocd run`), `--version` (`ocd v2.6.7`), completion scripts
 (`###-begin-ocd-completions-###`), the root description (`ocd command line interface`), and every
 message naming the executable (`Usage: ocd service ...`, `` run `ocd service unset disabled` ``,
 `ocd acp: ...`, `ocd mini requires a TTY stdout`, `ocd upgrade` retries, `ocd stats` card heading,
@@ -116,7 +116,7 @@ only browser openers); neither does ocd. Open the server URL yourself and sign i
 `ocd pair` / `/auth/connect/<code>`.
 
 **Building it.** Upstream embeds the app in the binary (`virtual:opencode-app-assets`). The
-2.6.4 archive is ~20 MB (202 files, 69 MB unpacked), so it is **not committed**:
+2.6.7 archive is ~20 MB (286 files, 61 MB unpacked), so it is **not committed**:
 
 ```sh
 scripts/build-web-ui.sh <upstream-checkout>     # BUN=<bun 1.4.4>, OPENCODE_CHANNEL (default latest),
@@ -125,12 +125,12 @@ cargo build -p ocd                              # embeds crates/ocd/web-ui/app-a
 ```
 
 From 2.6 the script builds Rune Web as upstream's `build-web` job does (`pwsh scripts/web.ps1 -NoServe` in
-`packages/desktop`, with the toolchain its `rust-toolchain.toml` names, 1.99.1 at v2.6.4, the `wasm32-unknown-unknown`
+`packages/desktop`, with the toolchain its `rust-toolchain.toml` names, 1.99.1 at v2.6.7, the `wasm32-unknown-unknown`
 target and `wasm-bindgen-cli` at `Cargo.lock`'s version, 0.2.129), or packs a build made elsewhere
 (`OPENCODE_WEB_DIR`); for a 2.5 checkout it runs `vite build` of `packages/app` as before. Either way upstream's own
 `buildAppArchive` (`packages/cli/script/app-assets.ts`) packs every file but source maps, `.br` sidecars and
 `SHA256SUMS`, brotli-compressed (quality 11 on `latest`), sorted, in `app-archive.ts`'s format. Packing the files of
-the 2.6.4 release's own archive this way gives that archive byte for byte; the script
+the 2.6.7 release's own archive this way gives that archive byte for byte; the script
 refuses output that mentions the checkout, the repo or `$HOME`. `build.rs` embeds
 `OCD_WEB_UI_ARCHIVE` (build-time env) or `crates/ocd/web-ui/app-archive.bin` with
 `include_bytes!` after checking that its index decodes (a bad file is skipped with a cargo

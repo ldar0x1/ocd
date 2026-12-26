@@ -7,14 +7,14 @@ Goal (user request): an exact behavioral replica of **opencode v2** in Rust — 
 `docs/PORTING.md`. Specs: `docs/spec/01..08` (~18k lines, all complete).
 
 ## Upstream reference
-- Repo `anomalyco/opencode`, tag `v2.6.4`, commit `a448ad5c1c124f63b3395a2099a9f19269282247`, MIT (`LICENSE-opencode`).
+- Repo `anomalyco/opencode`, tag `v2.6.7`, commit `e78283a2217c8c7501c5b45a4687ab1781f8e8c2`, MIT (`LICENSE-opencode`).
   The port started from branch `v2` at `4617210822bdbb31e5749751afbfb4584ccedac8` (2.0.26) and caught up with
-  2.1.4, 2.2.2, 2.2.5, 2.2.7, 2.3.0, 2.3.1, 2.3.2, 2.4.1, 2.4.3, 2.4.5, 2.4.6, 2.5.1 and 2.6.4 in batches
+  2.1.4, 2.2.2, 2.2.5, 2.2.7, 2.3.0, 2.3.1, 2.3.2, 2.4.1, 2.4.3, 2.4.5, 2.4.6, 2.5.1, 2.6.4 and 2.6.7 in batches
   (`docs/UPGRADE-<version>.md` each); the specs in `docs/spec/` still cite the 4617210 sources. The release tags are
   not descendants of each other: compare tag to tag, not commit logs.
 - Read-only checkout (may vanish with the session scratchpad; re-clone if missing):
-  `git clone https://github.com/anomalyco/opencode.git && git -C opencode checkout v2.6.4`
-  (was at `$OCD_SCRATCH/src/opencode-2.6.4`).
+  `git clone https://github.com/anomalyco/opencode.git && git -C opencode checkout v2.6.7`
+  (was at `$OCD_SCRATCH/src/opencode-2.6.7`).
 - Toolchain: rustup in `~/.cargo` (Rust 1.99, edition 2024). Always `export PATH=$HOME/.cargo/bin:$PATH`.
   Machine: 8 cores, 13 GB RAM. No git commits (user's global rule: only commit when asked; never add AI attribution).
 

@@ -47,9 +47,9 @@ The build works out its version from the git tags, the same way the release work
 
 | Checkout | `ocd --version` |
 |---|---|
-| Exactly at tag `v0.6.1` | `ocd v0.6.1+<commit> (opencode 2.6.4)`, the same as that release's binary |
-| Three commits after `v0.6.1` | `ocd v0.6.1+3.<commit> (opencode 2.6.4)` |
-| No `v*` tag | `ocd v20261121.124153+<commit> (opencode 2.6.4)`: the build time in UTC |
+| Exactly at tag `v0.6.1` | `ocd v0.6.1+<commit> (opencode 2.6.7)`, the same as that release's binary |
+| Three commits after `v0.6.1` | `ocd v0.6.1+3.<commit> (opencode 2.6.7)` |
+| No `v*` tag | `ocd v20261121.124153+<commit> (opencode 2.6.7)`: the build time in UTC |
 | Not a git checkout | The build time and a random hash |
 
 - **Fetch tags first:** run `git fetch --tags` so the latest tag is there.
@@ -68,7 +68,8 @@ embedded at compile time. From upstream 2.6 the web UI is Rune Web (Rust compile
 needs PowerShell 7 (`pwsh`), the Rust toolchain the checkout's `packages/desktop/rust-toolchain.toml` names with
 the `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version `packages/desktop/Cargo.lock` pins
 (see the header of `scripts/build-web-ui.sh`). It takes a long time; `OPENCODE_WEB_DIR` can name a build made
-elsewhere instead.
+elsewhere instead. At the pin the archive holds Rune Web's 286 files (61 MB unpacked); packing the files of the 2.6.7
+release's own archive with `OPENCODE_WEB_DIR` gives that archive byte for byte.
 
 ```sh
 git clone https://github.com/anomalyco/opencode.git ../opencode
