@@ -490,7 +490,9 @@ impl LocalProviders {
             let loaded = slot.loaded.read();
             loaded.models.is_empty() || loaded.connected
         };
-        let registered = integrations.as_ref().is_some_and(|i| i.refs().iter().any(|r| r.id == id));
+        // A registry being prepared creates the integration's ref before it registers its methods (the env method
+        // among them), so until it has methods its env variables still come from models.dev.
+        let registered = integrations.as_ref().is_some_and(|i| i.refs().iter().any(|r| r.id == id) && !i.methods(id).is_empty());
         if !exists || registered {
             return (false, None);
         }
