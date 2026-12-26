@@ -783,3 +783,45 @@ Batch entries are added here as they merge.
   - Suite (fenced, CARGO_BUILD_JOBS=1): 5,389 passed, 0 failed, 15 ignored. The workspace run hit its 2-hour timeout
     during oc-tui's unit tests (most of it was compiling), so oc-tui, oc-tunnel, oc-util and ocd were rerun on their
     own, then the workspace doc-tests.
+- **S11** (done): 2.6.7's AI wire changes (#74378 #74847 #74842 #74387 #70736 #74596 #74896 #74828 #74836).
+  - Decisions (#74378): `azure/decisions` (OpenAI's `/decisions` on `<resource>/openai/v1`, or `/deployments/<model>`
+    with `useDeploymentBasedUrls`, `api-version` query, key as `api-key`) and `google-vertex/decisions` (Google's
+    `/decisions` on the Interactions base URL; access token, ADC or Express key) in `decision_model` (oc-ai
+    providers/media.rs; the Azure target is shared with images via `azure_target`). Keyless Azure (`apiKey: false`) is
+    now `auth::none()` and keeps the caller's `authorization` for images too (it used to drop it). The registry was
+    already at 133 + alias (S10).
+  - Thinking titles (#74847): `thinking.display` `titles`/`updates` pass through; `titles` adds
+    `thinking-display-titles-2026-12-01` (shared.rs `THINKING_TITLES_BETA`) to `anthropic-beta` (after the binding
+    beta) and to Bedrock Converse's `anthropic_beta`; nothing when thinking is disabled.
+  - `schema_enforcement_failed` (#74842): fails the stream at the `message_delta` as a retryable incomplete stream
+    ("Anthropic Messages stopped with schema_enforcement_failed", the frame as the body) before any open tool call is
+    finalized; maps to `FinishReason::Error`. ocd's error model has no `code` field, so the frame is only in the body.
+  - Chat Completions (#74387): with `requireAssistantAfterTool`, a non-native system update is bridged with `Done.`
+    first and consecutive user messages merge (strings joined with a newline, else parts concatenated); a delta whose
+    `index` is held by another call with a different `id` becomes a new call and later deltas at that wire index
+    follow the alias.
+  - Bedrock keyless (#70736): `apiKey: false` on amazon-bedrock and Mantle means no credential (no bearer, no SigV4),
+    so an identity's token is the `authorization`; `auth` with `apiKey: false` fails ("Amazon Bedrock auth cannot be
+    combined with apiKey: false"); the resolver keeps `apiKey: false` for the Bedrock packages (`builds_keyless`)
+    instead of keeping their own SigV4 under an identity (user-visible; COMPATIBILITY "Identities" row updated).
+  - Settings isolation (#74596 #74896, left by S12): foreign connection keys filtered by `canonical ?? providerID`;
+    new catalog/inherit.rs `inherited_settings` (Bedrock's AWS keys/region, Alibaba's region only on its own packages)
+    used by `effective_model` and `prepared_settings` (resolve, media, request base URL), which fills a
+    `${AWS_REGION}` base URL from the provider region when the model's settings have no region.
+  - Empty catalog (#74828): a fetch that normalizes to no providers is ignored (warns, never cached); an empty cached
+    list is evicted as stale. `needsSpeeds` (#74836) ported too: the speeds list is built only when a provider has
+    decoded modes or non-AI SDK service tiers.
+  - Tests: oc-ai `ai_wire_2_6_7` (10: binding default, titles beta on Messages and Converse, schema stop, strict
+    bridge, merged users, parallel index, Azure/Vertex decision URLs and auth via `route::media::prepare`, Bedrock
+    rejections), `bedrock_keyless_2_6_7` (1, own binary: env AWS keys ignored), `catalog_settings_2_6_7` (3), four new
+    or extended `catalog_models_dev` tests; oc-core `identity` gains the Bedrock identity-token test (fixture
+    credentials in settings, nothing read from ~/.aws). All providers are loopback mocks or `prepare` only.
+  - Side by side (debug build vs the official 2.6.7 binary): new `ai267` group **8 of 8 identical** (PARITY.md row and
+    results; scenario count 634). Reruns: `ai264` 3/3, `gateway264` 3/3, `identities251` 4/4, `catalog267` 3/3,
+    `litellm267` 5/5 identical; `ai251` 7/8 and `providers246` 2/4, whose only differences are the system prompt and
+    the question tool description (other batches' prompt work, not S11).
+  - Suite: fenced `cargo test --workspace --no-fail-fast` (one job): 345 binaries, 5,419 passed, 0 failed, 15 ignored
+    (the first run hit the 7200 s timeout after compiling, with 3,800 passed and 0 failed so far; rerun whole).
+  - Left: nothing in S11's rows. The `code` field on the schema-enforcement error isn't representable in ocd's AIError
+    (body only). The branch is cut from a5630ac (S2/S4/S6/S12 stack) and needs a rebase onto main once that stack
+    lands; expected conflicts only in docs/PARITY.md (count, group list, results) and scripts/parity/scenarios.py.
