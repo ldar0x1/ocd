@@ -474,6 +474,71 @@ impl Sessions {
         c.execute("UPDATE session_v2 SET time_suspended = NULL, resume_attempts = 0 WHERE id = ?", [session])?;
         Ok(())
     }
+
+    /// `store.abandonSubtrees` (2.6.7): abandons every session nobody will drain again, with its whole subtree:
+    /// children whose parent was deleted and, given the Code Mode `marker` key, every Code Mode worker (`agent()` and
+    /// `agent.start()` children, idle or not, marked by the key whose `childID` names the session itself), whose
+    /// script died with the previous process. Sessions in `keep`, and their subtrees, are left alone. Clears their
+    /// claims, resume accounting and doorbells and deletes the still-running job rows they own or are, so no job
+    /// resume revives them; settled reports stay for the caller to deliver without waking anyone. Returns the
+    /// abandoned sessions that had state to clear or job rows of their own.
+    pub fn abandon_subtrees(c: &rusqlite::Connection, marker: Option<&str>, keep: &std::collections::HashSet<String>) -> rusqlite::Result<Vec<String>> {
+        // One JSON parameter, so a large `keep` never meets SQLite's bind-variable limit.
+        let keep = serde_json::to_string(&keep.iter().collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
+        let marker_root = if marker.is_some() {
+            "OR ((CASE WHEN json_valid(s.metadata) THEN json_extract(s.metadata, ?2) END) = s.id \
+               AND (CASE WHEN json_valid(s.metadata) THEN json_type(s.metadata, ?3) END) IN ('true', 'false'))"
+        } else {
+            ""
+        };
+        let tree = format!(
+            "WITH RECURSIVE dead_tree(id) AS ( \
+               SELECT s.id FROM session_v2 AS s \
+               WHERE NOT EXISTS (SELECT 1 FROM json_each(?1) AS k WHERE k.value = s.id) \
+                 AND ((s.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM session_v2 AS p WHERE p.id = s.parent_id)) \
+                   {marker_root}) \
+               UNION \
+               SELECT child.id FROM session_v2 AS child JOIN dead_tree ON child.parent_id = dead_tree.id \
+               WHERE NOT EXISTS (SELECT 1 FROM json_each(?1) AS k WHERE k.value = child.id) \
+             ) "
+        );
+        let paths = marker.map(|marker| (format!("$.{marker}.childID"), format!("$.{marker}.structured")));
+        let bind = |s: &mut rusqlite::Statement<'_>| -> rusqlite::Result<()> {
+            s.raw_bind_parameter(1, &keep)?;
+            if let Some((child, structured)) = &paths {
+                s.raw_bind_parameter(2, child)?;
+                s.raw_bind_parameter(3, structured)?;
+            }
+            Ok(())
+        };
+        // Only sessions with state to clear or reports owed to them count as abandoned: a long-finished `agent()`
+        // child is left untouched.
+        let mut select = c.prepare(&format!(
+            "{tree} SELECT s.id FROM session_v2 AS s WHERE s.id IN (SELECT id FROM dead_tree) \
+               AND (s.time_suspended IS NOT NULL OR s.resume_attempts <> 0 OR s.doorbell = 1 \
+                 OR s.id IN (SELECT session_id FROM job) OR s.id IN (SELECT child_session_id FROM job))"
+        ))?;
+        bind(&mut select)?;
+        let mut abandoned = Vec::new();
+        let mut rows = select.raw_query();
+        while let Some(row) = rows.next()? {
+            abandoned.push(row.get(0)?);
+        }
+        drop(rows);
+        let mut update = c.prepare(&format!(
+            "{tree} UPDATE session_v2 SET time_suspended = NULL, resume_attempts = 0, doorbell = 0 \
+             WHERE id IN (SELECT id FROM dead_tree) AND (time_suspended IS NOT NULL OR resume_attempts <> 0 OR doorbell = 1)"
+        ))?;
+        bind(&mut update)?;
+        update.raw_execute()?;
+        let mut delete = c.prepare(&format!(
+            "{tree} DELETE FROM job WHERE status = 'running' \
+               AND (session_id IN (SELECT id FROM dead_tree) OR child_session_id IN (SELECT id FROM dead_tree))"
+        ))?;
+        bind(&mut delete)?;
+        delete.raw_execute()?;
+        Ok(abandoned)
+    }
 }
 
 // ---------- fork / delete (`core/src/session.ts:319-377`) ----------

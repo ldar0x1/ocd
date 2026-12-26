@@ -61,8 +61,14 @@ struct Held {
     outcome: Outcome,
 }
 
-/// A poke to use instead of the coordinator's (restart recovery defers its pokes until every resume is counted).
-pub type Wake = Arc<dyn Fn(&str) + Send + Sync>;
+/// `recheck`'s options (2.6.7): `restart` is the boot sweep's recheck of a held child, which rings the child's own
+/// doorbell for prompts of its own instead of settling; `poke` says, when it is asked, whether a poke may go out now
+/// (the sweep defers them until every resume is counted, and its final phase pokes ringing sessions itself).
+#[derive(Clone, Default)]
+pub struct Recheck {
+    pub restart: bool,
+    pub poke: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
 
 enum PostCommit {
     None,
@@ -504,9 +510,10 @@ impl SubagentReport {
     }
 
     /// `recheck`: a held report whose blocking work is gone settles now. An active session is rechecked once it is
-    /// idle. With `wake` (restart recovery), a held session with prompts of its own pending rings its doorbell for
-    /// them and is poked through `wake` instead (2.6.7).
-    pub fn recheck(self: &Arc<Self>, session: String, wake: Option<Wake>) -> futures::future::BoxFuture<'static, ()> {
+    /// idle. On a restart recheck, pending work in the held subtree keeps it held, and when some of it is the
+    /// session's own its doorbell rings for it and it is poked (when `poke` allows) instead (2.6.7). A report it
+    /// settles pokes its parent only when `poke` allows.
+    pub fn recheck(self: &Arc<Self>, session: String, options: Recheck) -> futures::future::BoxFuture<'static, ()> {
         let this = self.clone();
         Box::pin(async move {
             let Some(app) = this.app() else { return };
@@ -523,23 +530,30 @@ impl SubagentReport {
                 tokio::spawn(async move {
                     coordinator.await_idle(&session).await;
                     me.pending_rechecks.lock().remove(&session);
-                    me.recheck(session, wake).await;
+                    me.recheck(session, options).await;
                 });
                 return;
             }
-            if let Some(wake) = &wake
-                && pending_inbox(&app, &session).iter().any(|item| item.session_id == session)
-            {
-                if let Err(error) = app.db.with(|c| crate::doorbell::ring(c, &session)) {
-                    tracing::error!(sessionID = %session, %error, "failed to ring a held subagent's doorbell");
+            let poke = options.poke.as_ref().is_none_or(|poke| poke());
+            if options.restart {
+                let pending = pending_inbox(&app, &session);
+                if !pending.is_empty() {
+                    if !pending.iter().any(|item| item.session_id == session) {
+                        return;
+                    }
+                    if let Err(error) = app.db.with(|c| crate::doorbell::ring(c, &session)) {
+                        tracing::error!(sessionID = %session, %error, "failed to ring a held subagent's doorbell");
+                    }
+                    if poke && let Some(coordinator) = app.coordinator.get() {
+                        coordinator.poke(&session);
+                    }
+                    return;
                 }
-                wake(&session);
-                return;
             }
             if !blocking(&app, &session).is_empty() {
                 return;
             }
-            this.settle_held(&app, &session, record, HeldEnd::Held, false, wake).await;
+            this.settle_held(&app, &session, record, HeldEnd::Held, false, poke).await;
         })
     }
 
@@ -549,7 +563,7 @@ impl SubagentReport {
         self.settled_version.fetch_add(1, Ordering::SeqCst);
         let held: Vec<String> = self.held.lock().keys().cloned().collect();
         for session in held {
-            self.recheck(session, None).await;
+            self.recheck(session, Recheck::default()).await;
         }
     }
 
@@ -565,11 +579,11 @@ impl SubagentReport {
             }
             return;
         }
-        self.settle_held(&app, session, record, HeldEnd::Cancelled, stop, None).await;
+        self.settle_held(&app, session, record, HeldEnd::Cancelled, stop, true).await;
     }
 
     /// `settleHeldReport`: writes a held report's outbox row and delivers it, or drops it when it is owed to nobody.
-    async fn settle_held(&self, app: &Arc<App>, session: &str, record: Held, end: HeldEnd, stop: bool, wake: Option<Wake>) {
+    async fn settle_held(&self, app: &Arc<App>, session: &str, record: Held, end: HeldEnd, stop: bool, poke: bool) {
         if !self.finishing.lock().insert(session.to_string()) {
             if stop {
                 crate::codemode_agents::stop_tree(app, session).await;
@@ -655,7 +669,7 @@ impl SubagentReport {
             tracing::error!(sessionID = session, error = %e, "failed to record a held subagent report");
         }
         self.held.lock().remove(session);
-        let delivered = crate::bus::without_location_async(deliver_report(app, report, true, wake)).await;
+        let delivered = crate::bus::without_location_async(deliver_report(app, report, true, poke)).await;
         if let Err(e) = delivered {
             tracing::error!(sessionID = session, error = %e, "Held subagent report delivery failed");
         }
@@ -744,7 +758,7 @@ impl Settlement {
                 Ok(())
             }
             // Admitted by the global execution layer, outside any location (no envelope location).
-            PostCommit::Deliver(report) => crate::bus::without_location_async(deliver_report(app, report, self.join, None)).await,
+            PostCommit::Deliver(report) => crate::bus::without_location_async(deliver_report(app, report, self.join, true)).await,
         }
     }
 }
@@ -774,10 +788,10 @@ pub async fn publish_terminal(app: &App, session: &str, event: SessionEvent, set
 }
 
 /// `deliverReport`: admits the report in its parent (the admission rings the parent's doorbell), acknowledges its row
-/// and pokes the parent (through `wake` when given). Stateless: a stop that raced the admission silenced the doorbell,
+/// and pokes the parent unless `poke` is false (a restart sweep's deferred recheck). Stateless: a stop that raced the admission silenced the doorbell,
 /// so the poke cannot revive the parent, busy or idle; a reverted parent's doorbell stays muted until the revert
 /// clears. A running held job is released once delivery is over, whatever became of it.
-async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, join: bool, wake: Option<Wake>) -> anyhow::Result<()> {
+async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, join: bool, poke: bool) -> anyhow::Result<()> {
     let JobRecovery::Subagent { parent_session_id, child_session_id, .. } = &report.recovery else { return Ok(()) };
     if app.sessions.get(parent_session_id).is_err()
         || crate::codemode_agents::is_stopping(child_session_id)
@@ -825,18 +839,13 @@ async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, join: bool
             return Err(e.into());
         }
     }
-    if let Ok(parent) = app.sessions.get(parent_session_id)
+    if poke
+        && let Ok(parent) = app.sessions.get(parent_session_id)
         && parent.revert.is_none()
         && !crate::codemode_agents::inactive_worker_ancestor(app, parent_session_id)
+        && let Some(c) = app.coordinator.get()
     {
-        match &wake {
-            Some(wake) => wake(parent_session_id),
-            None => {
-                if let Some(c) = app.coordinator.get() {
-                    c.poke(parent_session_id);
-                }
-            }
-        }
+        c.poke(parent_session_id);
     }
     Ok(())
 }

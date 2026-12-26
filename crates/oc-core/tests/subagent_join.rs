@@ -704,4 +704,33 @@ async fn restart_cases(h: &Harness) {
     assert_eq!(reports[0].0, "msg_woken_row");
     assert_eq!(reports[0].1, body(&child, "completed", "Woken", "Woken answer"));
     settled(h, &child).await;
+
+    // subagent-report.test.ts "wakes a held subagent with a pending prompt" (2.6.7): a restart recheck of a held child
+    // whose own prompt waits (admitted without ringing) rings its doorbell for it instead of settling, and pokes it
+    // once pokes may go out.
+    let p = h.session("Parent", None).await;
+    let child = h.session("Held wake", Some(&p)).await;
+    let input = PromptInput { text: format!("{PREFIX}pending prompt"), resume: Some(false), ..Default::default() };
+    h.app.sessions.prompt(&child, input).await.unwrap();
+    let rung = |id: &str| h.app.db.with(|c| oc_core::doorbell::rung(c, id)).unwrap();
+    assert!(!rung(&child));
+    turns(h, &["Held wake answer"]);
+    h.app.subagent_report.restore_held(&child, None);
+    let deferred = oc_core::subagent_report::Recheck { restart: true, poke: Some(Arc::new(|| false)) };
+    h.app.subagent_report.recheck(child.clone(), deferred).await;
+    assert!(rung(&child), "the recheck rang the held child's doorbell");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!h.app.coordinator().is_active(&child), "its poke waits");
+    assert!(h.reports(&p).is_empty(), "held, not settled");
+    let restart = oc_core::subagent_report::Recheck { restart: true, poke: None };
+    h.app.subagent_report.recheck(child.clone(), restart).await;
+    for _ in 0..1500 {
+        if oc_core::inbox::list(&h.app.bus, &child).unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.idle(&child).await;
+    assert!(oc_core::inbox::list(&h.app.bus, &child).unwrap().is_empty(), "the poke drained the pending prompt");
+    assert!(!rung(&child));
 }

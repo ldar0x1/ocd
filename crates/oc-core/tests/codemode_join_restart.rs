@@ -1,8 +1,9 @@
 //! Join scripts after a restart (2.6.4, #71470; `subagent-join-restart.test.ts` "registers its job before the
 //! resumed script waits", in ocd's terms): under `subagent_join` a script resumed by replay starts only once the
 //! surviving subagent jobs are rehydrated, so its first live call already sees a held child's job as work its session
-//! owns. ocd resumes no script while an `agent()` call runs (`codemode_journal`), so no `agent()` child is kept across
-//! a restart and the held row here is a plain subagent's.
+//! owns. ocd resumes no script while an `agent()` call runs (`codemode_journal`), so the held row here is a plain
+//! subagent's; a durable `agent()` child of the resumed run is still kept (2.6.7), and one of a run no boot resumes is
+//! abandoned.
 //!
 //! The restart is played in one process: a second `App` on the same database stands for the next server.
 
@@ -124,6 +125,9 @@ async fn a_resumed_join_script_starts_after_held_subagents_are_rehydrated() {
                 if raw.contains("You name conversations") {
                     return text("Title");
                 }
+                if raw.contains("AGENT CHILD WORK") {
+                    return text("agent child done");
+                }
                 if raw.contains("CHILD TASK") {
                     tokio::time::sleep(Duration::from_secs(600)).await;
                     return text("late");
@@ -207,6 +211,24 @@ async fn a_resumed_join_script_starts_after_held_subagents_are_rehydrated() {
     assert!(oc_core::codemode_runs::saved_run(&run));
     wait_until("the saved run to park", || oc_core::codemode_runs::parked(&run)).await;
 
+    // 2.6.7 (`subagent-join-restart.test.ts` "keeps an unclaimed ringing durable agent() child alive across
+    // restart"): a durable `agent()` child of the saved run, left ringing without a claim, is kept by the resumed run
+    // and drained; one of a run no boot resumes is abandoned with its doorbell.
+    let mut agents = Vec::new();
+    for (title, run_id) in [("kept agent child", run.clone()), ("dead agent child", "cm_not_resumed".to_string())] {
+        let id = app
+            .sessions
+            .create(CreateInput { parent_id: Some(session.clone()), title: Some(title.into()), agent: Some("general".into()), ..Default::default() })
+            .await
+            .unwrap()
+            .id;
+        let marker = json!({"codemodeAgent": {"childID": id, "structured": false, "kind": "agent", "runID": run_id}});
+        app.db.with(|c| c.execute("UPDATE session_v2 SET metadata = ? WHERE id = ?", rusqlite::params![marker.to_string(), id])).unwrap();
+        app.sessions.prompt(&id, PromptInput { text: "AGENT CHILD WORK".into(), ..Default::default() }).await.unwrap();
+        assert!(app.db.with(|c| oc_core::doorbell::rung(c, &id)).unwrap());
+        agents.push(id);
+    }
+
     // The next server boots on the same database.
     oc_core::codemode_runs::forget_saved();
     let global = oc_util::Global::acquire().unwrap();
@@ -225,6 +247,16 @@ async fn a_resumed_join_script_starts_after_held_subagents_are_rehydrated() {
     assert!(next.jobs.get(&child).is_some());
     // The call is settled as moved to the background job of its run.
     assert!(matches!(tool_state(&next, &session, "call_script"), Some(ToolState::Completed { .. })));
+
+    let (kept, dead) = (&agents[0], &agents[1]);
+    wait_until("the kept agent() child's drain", || oc_core::inbox::list(&next.bus, kept).unwrap().is_empty()).await;
+    tokio::time::timeout(Duration::from_secs(30), next.coordinator().await_idle(kept)).await.unwrap();
+    assert!(!next.db.with(|c| oc_core::doorbell::rung(c, kept)).unwrap());
+    let answered = next.db.session_messages(kept).unwrap().into_iter().any(|(_, m)| matches!(m, Message::Assistant(_)));
+    assert!(answered, "the kept child ran its turn");
+    assert!(!next.db.with(|c| oc_core::doorbell::rung(c, dead)).unwrap(), "the dead child's doorbell was abandoned");
+    assert!(!next.coordinator().is_active(dead));
+    assert_eq!(oc_core::inbox::list(&next.bus, dead).unwrap().len(), 1);
 
     hold.add_permits(8);
     let _ = next.stop_execution(&child, oc_core::coordinator::Reason::User).await;

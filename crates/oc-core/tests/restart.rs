@@ -128,12 +128,13 @@ async fn pending_background_jobs_are_settled() {
 
     let texts = synthetic_texts(&app, &parent.id);
     assert_eq!(texts.len(), 4, "{texts:#?}");
+    // Code Mode scripts are recovered first, then shell, image and video jobs, then subagents (restart.ts).
+    assert_eq!(texts[0], "<background-result kind=\"codemode\" id=\"cm_run\" state=\"cancelled\">\nInterrupted by server restart.\n</background-result>");
+    assert_eq!(texts[1], "<background-result kind=\"codemode\" id=\"cm_done\" state=\"completed\">\nresult: done\n</background-result>");
     assert_eq!(
-        texts[0],
+        texts[2],
         "<background-result kind=\"shell\" id=\"job_1\" state=\"cancelled\" command=\"sleep 100\">\nCommand cancelled because the server restarted\n</background-result>"
     );
-    assert_eq!(texts[1], "<background-result kind=\"codemode\" id=\"cm_run\" state=\"cancelled\">\nInterrupted by server restart.\n</background-result>");
-    assert_eq!(texts[2], "<background-result kind=\"codemode\" id=\"cm_done\" state=\"completed\">\nresult: done\n</background-result>");
     assert_eq!(
         texts[3],
         format!("<background-result kind=\"subagent\" sessionID=\"{}\" state=\"completed\" description=\"do work\">\nall done\n</background-result>", child.id)

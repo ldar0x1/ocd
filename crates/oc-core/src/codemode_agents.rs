@@ -141,6 +141,11 @@ pub fn is_open_worker(session_id: &str) -> bool {
     OPEN.lock().contains(session_id)
 }
 
+/// `openWorkerIDs`: the workers whose handles this process holds open (the restart sweep keeps their trees).
+pub fn open_worker_ids() -> HashSet<String> {
+    OPEN.lock().clone()
+}
+
 pub fn mark_stopping(session_id: &str) {
     *STOPPING.lock().entry(session_id.to_string()).or_default() += 1;
 }

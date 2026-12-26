@@ -1,8 +1,13 @@
 //! Restart recovery (`core/session/execution/restart.ts`, 2.3.0): resume sessions whose execution claim survived a
 //! process exit, and settle background jobs that were pending at that time. Shell and image outcomes are admitted
 //! first, then subagent rows: a finished row replays its formatted report, a running child only counts its restart
-//! attempt. Wakes from replayed reports wait until every suspended session counted its attempt; directly driven
-//! children resume like root sessions; recovered subagent jobs start last.
+//! attempt. Directly driven children resume like root sessions; recovered subagent jobs start last.
+//!
+//! The doorbell (2.6.7, #67630): notices admitted during the sweep ring their sessions' doorbells in SQLite, and
+//! their pokes wait until every suspended session counted its attempt. Subtrees nobody will drain again (children of
+//! a deleted parent, dead Code Mode workers, cancelled subagent children) are abandoned with their claims, doorbells
+//! and running job rows; a settled report still owed to an abandoned parent reaches its inbox quietly. Only a sweep
+//! that completes pokes every session still ringing without a claim, after silencing doorbells whose work is gone.
 //!
 //! Shell commands that survived the restart in the process daemon are taken back: a running shell job is watched
 //! again (`ShellTool.reattach`), and a foreground shell call the previous server left unsettled is settled as moved
@@ -18,9 +23,9 @@
 //! restored and rehydrated (2.6.4, #71470), its call still settled before any session continues its turn.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
@@ -246,18 +251,13 @@ impl Engine {
             }
             return;
         }
-        let engine = self.clone();
+        let (engine, notices) = (self.clone(), notices.clone());
         tokio::spawn(async move {
             let Some((notice, notification)) = notify.await else { return };
             let session = notice.session_id.clone();
-            let admitted = engine
-                .app
-                .sessions
-                .synthetic(&session, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, true)
-                .await;
-            match admitted {
-                Ok(_) => engine.poke_owner(&session),
-                Err(Admission::NotFound(_)) => {}
+            // Through the sweep's notices, whose poke waits for its last phase.
+            match notices.synthetic(&engine.app, notice, true).await {
+                Ok(()) | Err(Admission::NotFound(_)) => {}
                 Err(error) => {
                     tracing::warn!(sessionID = %session, error = %error, "failed to report a recovered shell command");
                     return;
@@ -714,12 +714,21 @@ impl Engine {
 
     /// `deliverSubagentSafe`: replay a formatted report. A deleted parent acknowledges the row; a conflicting
     /// notification ID keeps it for the next boot; any other failure is logged and keeps it too.
-    async fn deliver_subagent_safe(&self, notices: &Notices, bg_nid: &str, recovery: &JobRecovery, status: JobStatus, output: Option<String>, error: Option<String>) {
+    async fn deliver_subagent_safe(
+        &self,
+        notices: &Notices,
+        resume: bool,
+        bg_nid: &str,
+        recovery: &JobRecovery,
+        status: JobStatus,
+        output: Option<String>,
+        error: Option<String>,
+    ) {
         let JobRecovery::Subagent { parent_session_id, child_session_id, outstanding, .. } = recovery else { return };
         // A report with a still-running list replays it only while `subagent_join` is off for the child (2.6.4).
         let join = outstanding.as_ref().is_some_and(|o| !o.is_empty()) && self.subagent_join_of(child_session_id).await;
         let Some(notice) = subagent_notice_with(status, output, error, Some(bg_nid.to_string()), recovery, join) else { return };
-        match notices.synthetic(&self.app, notice, true).await {
+        match notices.synthetic(&self.app, notice, resume).await {
             Ok(()) => self.app.jobs.complete_background(bg_nid),
             Err(Admission::NotFound(_)) => self.app.jobs.complete_background(bg_nid),
             Err(Admission::PromptConflict(_)) => tracing::warn!(
@@ -746,7 +755,7 @@ impl Engine {
 
     /// `recoverSubagent`: replay a finished row, terminalize a child past its budget, or count its attempt and report
     /// it as resumable (it starts only after every suspended session counted its own).
-    async fn recover_subagent(&self, bg: &Background, notices: &Notices, suspended_claims: &HashSet<String>) -> Recovered {
+    async fn recover_subagent(&self, bg: &Background, notices: &Notices, resume: bool, suspended_claims: &HashSet<String>) -> Recovered {
         let JobRecovery::Subagent { parent_session_id, child_session_id, .. } = &bg.recovery else { return Recovered::None };
         let parent_of_child: Option<Option<String>> = self
             .app
@@ -761,7 +770,7 @@ impl Engine {
         }
         if bg.status != JobStatus::Running {
             // The outbox row already holds the formatted result; replay it without touching the child.
-            self.deliver_subagent_safe(notices, &bg.notification_id, &bg.recovery, bg.status, bg.output.clone(), bg.error.clone()).await;
+            self.deliver_subagent_safe(notices, resume, &bg.notification_id, &bg.recovery, bg.status, bg.output.clone(), bg.error.clone()).await;
             return Recovered::None;
         }
         if self.app.coordinator().is_active(child_session_id) {
@@ -774,7 +783,7 @@ impl Engine {
         }
         // An exhausted child is terminalized directly on the bus, outside the coordinator, so no report settles it.
         if !self.prepare_resume(child_session_id).await.unwrap_or(false) {
-            self.deliver_subagent_safe(notices, &bg.notification_id, &bg.recovery, JobStatus::Error, None, Some(RESUME_EXHAUSTED.into()))
+            self.deliver_subagent_safe(notices, resume, &bg.notification_id, &bg.recovery, JobStatus::Error, None, Some(RESUME_EXHAUSTED.into()))
                 .await;
             return Recovered::None;
         }
@@ -790,6 +799,13 @@ impl Engine {
     }
 
     /// `resumeSuspendedSessions` (called at managed server boot). Returns how many sessions it resumed.
+    ///
+    /// Phase 1 abandons the subtrees nobody will drain again (children of a deleted parent) before recovery can touch
+    /// them. Phases 2 and 3 recover jobs, Code Mode scripts, the dead Code Mode trees (Phase 1b abandons them once the
+    /// resumed scripts have kept the `agent()` children they still wait on) and the claimed sessions; notices admitted
+    /// meanwhile ring their doorbells, but their pokes wait. Phase 4, only once the earlier phases completed, gives
+    /// every session still ringing without a claim its drain, after silencing doorbells whose work is already gone
+    /// (2.6.7, #67630).
     pub async fn resume_suspended(self: &Arc<Self>) -> anyhow::Result<usize> {
         // Older binaries sharing the database still mark restarts with `wake_on_restart`: move their marks into
         // doorbells before recovering anything (2.6.7).
@@ -797,9 +813,29 @@ impl Engine {
         let coordinator = self.app.coordinator();
         let active: HashSet<String> = coordinator.active().into_iter().collect();
         let all_pending: Vec<Background> = self.app.jobs.pending_background().iter().filter_map(background).collect();
+        // Cancelled unsettled subagent children stop for good: their claim and doorbell are abandoned below, so their
+        // unsettled calls are neither recovered nor settled as live work first. A stale cancelled row is superseded
+        // when a newer running row names the same child.
+        let mut cancelled = HashSet::new();
+        for (index, bg) in all_pending.iter().enumerate() {
+            let (JobStatus::Cancelled, JobRecovery::Subagent { child_session_id, .. }, None) = (bg.status, &bg.recovery, &bg.error) else {
+                continue;
+            };
+            if active.contains(child_session_id) {
+                continue;
+            }
+            let superseded = all_pending[index + 1..].iter().any(|other| {
+                other.status == JobStatus::Running
+                    && matches!(&other.recovery, JobRecovery::Subagent { child_session_id: child, .. } if child == child_session_id)
+            });
+            if !superseded {
+                cancelled.insert(child_session_id.clone());
+            }
+        }
         // Dead Code Mode workers (closed, or unclosed with no script left to drive them) and their descendants: their
         // jobs are dropped, the commands they left running stopped, their claims released, and orphaned workers
-        // marked closed (2.4.5). No script survives a restart here, so an agent() child is dead like a worker.
+        // marked closed (2.4.5). Classified before recovering and cleaned only afterwards: recovery takes over the
+        // scripts it can, and what it could not resume is what the dead-worker sweep settles.
         let mut dead = DeadWorkers::default();
         let mut pending = Vec::new();
         let mut dead_pending = Vec::new();
@@ -811,25 +847,257 @@ impl Engine {
             let is_dead = dead.check(&self.app, &active, &owner) || child.is_some_and(|c| dead.check(&self.app, &active, &c));
             if is_dead { dead_pending.push(bg) } else { pending.push(bg) }
         }
-        // Suspended sessions in a dead worker's tree: their unsettled calls are settled below like any other, but
-        // they are never resumed.
-        let mut dead_sessions = HashSet::new();
+        // Suspended sessions a dead worker owns: none of their calls can resume, so Code Mode recovery skips them and
+        // the dead-worker sweep cleans them.
+        let mut dead_sessions = indexmap::IndexMap::new();
         for id in self.list_suspended()? {
             if !active.contains(&id) && dead.check(&self.app, &active, &id) {
-                dead_sessions.insert(id);
+                if let Ok(Some(session)) = self.app.db.session_get(&id) {
+                    dead_sessions.insert(id, session);
+                }
             }
         }
-        for bg in &dead_pending {
+        // Phase 1: abandon the subtrees under a deleted parent before recovery can touch them. Dead `agent()`
+        // children wait for Code Mode recovery, where the kept ones are known.
+        let keep: HashSet<String> = active.iter().cloned().chain(crate::codemode_agents::open_worker_ids()).collect();
+        let abandoned: HashSet<String> =
+            self.app.db.transaction(|c| Ok(crate::session::Sessions::abandon_subtrees(c, None, &keep)?))?.into_iter().collect();
+        if !abandoned.is_empty() {
+            self.drop_abandoned_rows(&mut pending, &mut dead_pending);
+        }
+        // Claimed sessions wait for recovery's accounting, including sessions that exhaust their budget. Dead workers
+        // are left out: their calls are cleaned, never resumed. Running subagent children join once Code Mode adoption
+        // and the dead-tree sweep have made their claims and job rows final.
+        let suspended: HashSet<String> =
+            self.list_suspended()?.into_iter().filter(|id| !active.contains(id) && !dead_sessions.contains_key(id)).collect();
+        let notices = Notices { defer: Arc::new(AtomicBool::new(true)) };
+        let mut sweep = Sweep {
+            active,
+            keep,
+            pending,
+            dead_pending,
+            dead,
+            dead_sessions,
+            abandoned,
+            suspended,
+            cancelled,
+            unaccounted: HashSet::new(),
+        };
+        let result = self.sweep(&mut sweep, &notices).await;
+        // Phase 4: only after the earlier phases complete normally, every doorbell left ringing without a claim gets
+        // its drain, after clearing stale doorbells whose work is already gone. A failed sweep leaves the doorbells
+        // for the next boot.
+        if result.is_ok() {
+            notices.defer.store(false, Ordering::SeqCst);
+            let ringing = self.app.db.with(|c| crate::doorbell::list_ringing(c, false)).unwrap_or_else(|error| {
+                tracing::warn!(%error, "failed to list ringing doorbells");
+                Vec::new()
+            });
+            for id in ringing.into_iter().filter(|id| !sweep.unaccounted.contains(id)) {
+                self.poke_owner(&id);
+            }
+        }
+        result
+    }
+
+    /// Phases 2 and 3 of the sweep.
+    async fn sweep(self: &Arc<Self>, s: &mut Sweep, notices: &Notices) -> anyhow::Result<usize> {
+        let coordinator = self.app.coordinator();
+        let recoverable = |bg: &Background| !self.app.jobs.get(&bg.id).is_some_and(|j| j.status == JobStatus::Running);
+        // Execute calls this boot settled, whose Code Mode commands are then stopped.
+        let mut settled_calls: HashSet<String> = HashSet::new();
+        // The scripts this boot resumes, started once the shell sweeps are done (S16).
+        let mut scripts: Vec<ResumedScript> = Vec::new();
+        let mut pending_ids: HashSet<String> = s.pending.iter().map(|b| b.id.clone()).collect();
+        // Code Mode resume runs before the dead-worker and shell sweeps: a script this boot takes over still owns the
+        // calls and commands it started, while one that cannot resume is reported and discarded here. Scripts are
+        // collected, not started yet, so an `agent()` child is classified and cleaned up before a resumed script can
+        // wait on it again.
+        let jobs: Vec<&Background> = s.pending.iter().filter(|b| matches!(b.recovery, JobRecovery::Codemode { .. })).collect();
+        for bg in jobs {
+            self.recover_codemode_job(bg, &s.cancelled, notices, &mut settled_calls, &mut scripts).await;
+        }
+        // A foreground execute leaves no job row, so its running call is recovered from the run it saved.
+        let suspended: Vec<String> = s.suspended.iter().cloned().collect();
+        self.recover_code_mode_sessions(&suspended, &s.cancelled, notices, &pending_ids, &mut settled_calls, &mut scripts).await;
+
+        // A durable `agent()` child has nobody else to run it: only the wait of the exact run that started it
+        // reconnects to it. Such a child keeps its claim and marker so that wait can resume it, while an
+        // `agent.start()` worker, and a child whose own run did not resume, stays dead. A kept child was classified
+        // dead only because no surviving run was known to wait on it yet: it is recovered as an ordinary suspended
+        // session, round by round, since a child's resumed script can keep `agent()` children of its own.
+        let mut kept: HashSet<String> = HashSet::new();
+        loop {
+            let runs: std::collections::HashMap<String, String> =
+                scripts.iter().map(|script| (script.call.run_id.clone(), script.session_id.clone())).collect();
+            let kept_child = |session: &oc_schema::types::SessionInfo| kept_agent_child(session, &runs);
+            let mut candidate: indexmap::IndexMap<String, oc_schema::types::SessionInfo> = s.dead_sessions.clone();
+            for session in &s.dead.orphaned {
+                candidate.entry(session.id.clone()).or_insert_with(|| session.clone());
+            }
+            // A descendant's own background jobs may be the only row naming it in the dead sweep.
+            for bg in &s.dead_pending {
+                let owner = job_owner(&bg.recovery);
+                if candidate.contains_key(&owner) {
+                    continue;
+                }
+                if let Ok(Some(session)) = self.app.db.session_get(&owner) {
+                    candidate.insert(owner, session);
+                }
+            }
+            // A durable `agent()` child never writes a job row for itself. A crash between its admission (or a report's
+            // acknowledgement) and its claim leaves it ringing without a claim, so its doorbell is the only row naming it.
+            for id in self.app.db.with(|c| crate::doorbell::list_ringing(c, true))? {
+                if kept.contains(&id) || candidate.contains_key(&id) {
+                    continue;
+                }
+                if let Ok(Some(session)) = self.app.db.session_get(&id) {
+                    candidate.insert(id, session);
+                }
+            }
+            let mut adopted: Vec<oc_schema::types::SessionInfo> = Vec::new();
+            for session in candidate.values() {
+                if kept.contains(&session.id) {
+                    continue;
+                }
+                if kept_child(session) {
+                    adopted.push(session.clone());
+                    continue;
+                }
+                if crate::codemode_agents::session_marker(&session.id, session.metadata.as_ref()).is_some() {
+                    continue;
+                }
+                // A non-marker subagent descendant under a kept `agent()` child belongs to that child's live tree, so
+                // it is adopted too. The walk never crosses another Code Mode boundary: a dead worker or an unresumed
+                // `agent()` child owns nothing live.
+                let mut current = session.parent_id.clone();
+                let mut seen = HashSet::new();
+                while let Some(id) = current.take() {
+                    if !seen.insert(id.clone()) {
+                        break;
+                    }
+                    let Some(parent) = candidate.get(&id).cloned().or_else(|| self.app.db.session_get(&id).ok().flatten()) else { break };
+                    if kept_child(&parent) {
+                        adopted.push(session.clone());
+                        break;
+                    }
+                    if crate::codemode_agents::session_marker(&parent.id, parent.metadata.as_ref()).is_some()
+                        && !crate::codemode_agents::is_open_worker(&parent.id)
+                    {
+                        break;
+                    }
+                    current = parent.parent_id;
+                }
+            }
+            if adopted.is_empty() {
+                break;
+            }
+            let ids: Vec<String> = adopted.iter().map(|session| session.id.clone()).collect();
+            for id in &ids {
+                // No longer a dead worker: it resumes as a living session and the dead-worker sweep leaves it alone.
+                kept.insert(id.clone());
+                s.dead_sessions.shift_remove(id);
+                s.dead.orphaned.retain(|session| &session.id != id);
+                s.suspended.insert(id.clone());
+            }
+            self.recover_code_mode_sessions(&ids, &s.cancelled, notices, &pending_ids, &mut settled_calls, &mut scripts).await;
+            let mut moved = Vec::new();
+            let mut index = s.dead_pending.len();
+            while index > 0 {
+                index -= 1;
+                let bg = &s.dead_pending[index];
+                if !ids.contains(&job_owner(&bg.recovery)) {
+                    continue;
+                }
+                if let JobRecovery::Subagent { child_session_id, .. } = &bg.recovery
+                    && s.dead.check(&self.app, &s.active, child_session_id)
+                    && !kept.contains(child_session_id)
+                {
+                    continue;
+                }
+                let bg = s.dead_pending.remove(index);
+                pending_ids.insert(bg.id.clone());
+                moved.push(bg.id.clone());
+                s.pending.push(bg);
+            }
+            let jobs: Vec<&Background> =
+                s.pending.iter().filter(|b| moved.contains(&b.id) && matches!(b.recovery, JobRecovery::Codemode { .. })).collect();
+            for bg in jobs {
+                self.recover_codemode_job(bg, &s.cancelled, notices, &mut settled_calls, &mut scripts).await;
+            }
+        }
+        // Phase 1b: abandon the dead Code Mode subtrees now that resumed scripts have kept their living `agent()`
+        // children. Kept children and active trees are left alone.
+        let keep: HashSet<String> = s.keep.iter().cloned().chain(kept.iter().cloned()).collect();
+        let marker = crate::codemode_agents::METADATA_KEY;
+        s.abandoned.extend(self.app.db.transaction(|c| Ok(crate::session::Sessions::abandon_subtrees(c, Some(marker), &keep)?))?);
+        // Every session whose Code Mode job this sweep classified, before the rows are filtered again.
+        let mut codemode_sessions: Vec<String> = Vec::new();
+        for bg in &s.pending {
+            if let JobRecovery::Codemode { session_id, .. } = &bg.recovery
+                && !codemode_sessions.contains(session_id)
+            {
+                codemode_sessions.push(session_id.clone());
+            }
+        }
+        // Abandoning can delete a running job row a dead tree owns: the rows left are filtered again, and the claims
+        // it cleared read again, before deriving the children's accounting.
+        self.drop_abandoned_rows(&mut s.pending, &mut s.dead_pending);
+        let suspended_claims: HashSet<String> = self.list_suspended()?.into_iter().collect();
+        // Adoption and the dead-tree sweep have settled which subagent children this boot owns.
+        let mut children: HashSet<String> = HashSet::new();
+        for bg in &s.pending {
+            let JobRecovery::Subagent { child_session_id, .. } = &bg.recovery else { continue };
+            if bg.status != JobStatus::Running {
+                continue;
+            }
+            // A held child (no claim, `subagent_join` on) is neither resumed nor suspended.
+            if !suspended_claims.contains(child_session_id) && self.subagent_join_of(child_session_id).await {
+                continue;
+            }
+            children.insert(child_session_id.clone());
+        }
+        // A cancel persisted before its child could release the claim (a crash in between) leaves the claim, and maybe
+        // the doorbell, behind. Settlement writes an error to the outbox atomically with release, so such an older
+        // report can coexist with a new claim. Only the cancelled child stops for good (2.6.7): its own children are
+        // still owed.
+        for bg in &s.pending {
+            if let (JobStatus::Cancelled, JobRecovery::Subagent { child_session_id, .. }, None) = (bg.status, &bg.recovery, &bg.error)
+                && !s.active.contains(child_session_id)
+                && !children.contains(child_session_id)
+            {
+                self.app.db.with(|c| crate::doorbell::abandon(c, child_session_id))?;
+                self.cleanup_dead_worker(notices, child_session_id).await;
+                s.suspended.remove(child_session_id);
+            }
+        }
+        scripts.retain(|script| !s.cancelled.contains(&script.session_id));
+        for child in &children {
+            if s.active.contains(child) || s.dead_sessions.contains_key(child) {
+                continue;
+            }
+            s.suspended.insert(child.clone());
+            if !suspended_claims.contains(child) {
+                s.unaccounted.insert(child.clone());
+            }
+        }
+        // Dead-worker cleanup now that recovery has taken over what it could. A dead worker is never told its script
+        // was interrupted: the notice would wake it for a turn nobody waits on, so only its part is settled, which the
+        // next boot cannot report again (2.4.6, #68401).
+        for bg in std::mem::take(&mut s.dead_pending) {
             match &bg.recovery {
+                // A settled report for an abandoned parent is still owed to that parent's inbox, quietly: its
+                // admission records it without ringing or waking the parent (2.6.7).
+                JobRecovery::Subagent { .. } if bg.status != JobStatus::Running => {
+                    self.deliver_subagent_safe(notices, false, &bg.notification_id, &bg.recovery, bg.status, bg.output.clone(), bg.error.clone())
+                        .await;
+                    continue;
+                }
                 JobRecovery::Shell { shell_id, .. } if bg.status == JobStatus::Running => {
                     let _ = self.shell.stop(shell_id, oc_schema::message::ShellStatus::Killed);
                 }
-                // Nobody drains a dead tree's child again: its claim and doorbell are abandoned (2.6.7).
-                JobRecovery::Subagent { child_session_id, .. } if !active.contains(child_session_id) => {
-                    self.app.db.with(|c| crate::doorbell::abandon(c, child_session_id))?;
-                }
-                // A dead worker's script is discarded and its running call failed, with no notice to wake it (2.4.6,
-                // #68401).
+                // The worker's script job names the run its saved call left behind, even when the call's part was
+                // already settled at shutdown.
                 JobRecovery::Codemode { session_id, .. } => {
                     crate::codemode_runs::cancel(&self.app.global.cache, &bg.id, session_id);
                     if let Some(call) = self.code_mode_call_for_run(session_id, &bg.id).filter(|call| call.running) {
@@ -840,7 +1108,23 @@ impl Engine {
             }
             self.app.jobs.complete_background(&bg.notification_id);
         }
-        for session in std::mem::take(&mut dead.orphaned) {
+        // What remains in the dead maps is what no resumed script waits on. Only an orphaned worker gets the closed
+        // marker: a non-worker descendant of a dead worker tree must not be stamped as one. Their claims and doorbells
+        // were already cleared by the abandon.
+        let mut cleaned: HashSet<String> = HashSet::new();
+        let mut abandoned: Vec<String> = s.abandoned.iter().cloned().collect();
+        abandoned.sort();
+        for id in abandoned {
+            self.cleanup_dead_worker(notices, &id).await;
+            cleaned.insert(id);
+        }
+        let dead: Vec<String> = s.dead_sessions.keys().cloned().chain(s.dead.orphaned.iter().map(|session| session.id.clone())).collect();
+        for id in dead {
+            if cleaned.insert(id.clone()) {
+                self.cleanup_dead_worker(notices, &id).await;
+            }
+        }
+        for session in std::mem::take(&mut s.dead.orphaned) {
             let mut metadata = session.metadata.clone().unwrap_or_default();
             metadata.insert(
                 crate::codemode_agents::METADATA_KEY.into(),
@@ -848,77 +1132,10 @@ impl Engine {
             );
             let _ = self.app.sessions.set_metadata(&session.id, metadata);
         }
-        let suspended_claims: HashSet<String> = self.list_suspended()?.into_iter().collect();
-        let mut children: HashSet<String> = HashSet::new();
-        for b in &pending {
-            let JobRecovery::Subagent { child_session_id, .. } = &b.recovery else { continue };
-            if b.status != JobStatus::Running {
-                continue;
-            }
-            // A held child (no claim, `subagent_join` on) is neither resumed nor suspended.
-            if !suspended_claims.contains(child_session_id) && self.subagent_join_of(child_session_id).await {
-                continue;
-            }
-            children.insert(child_session_id.clone());
-        }
-        self.release_orphaned_child_claims()?;
-        // A cancel persisted before its child could release the claim (a crash in between) leaves the claim behind.
-        // The cancelled child stops for good: its claim and doorbell are abandoned (2.6.7).
-        for bg in &pending {
-            if let (JobStatus::Cancelled, JobRecovery::Subagent { child_session_id, .. }, None) = (bg.status, &bg.recovery, &bg.error) {
-                if !active.contains(child_session_id) && !children.contains(child_session_id) {
-                    self.app.db.with(|c| crate::doorbell::abandon(c, child_session_id))?;
-                }
-            }
-        }
-        // Early notices wait for recovery's accounting, including sessions that exhaust their budget.
-        let suspended: HashSet<String> =
-            suspended_claims.iter().cloned().chain(children.iter().cloned()).filter(|s| !active.contains(s)).collect();
-        // Sessions whose doorbell rings without a claim (work admitted before the crash that no drain took, including
-        // reports acknowledged before it) get their drain once recovery is done (2.6.7).
-        // TODO(S3): upstream's Phase 4 (`listRinging` after Phases 1-3 complete normally, minus unaccounted sessions)
-        // and `abandonSubtrees` replace this list.
-        let marked: Vec<String> = self
-            .app
-            .db
-            .with(|c| crate::doorbell::list_ringing(c, false))?
-            .into_iter()
-            .filter(|id| !suspended.contains(id))
-            .collect();
-        let notices = Notices {
-            suspended: Arc::new(Mutex::new(suspended)),
-            wakes: Arc::new(Mutex::new(Some(marked))),
-        };
-        let result = self.sweep(&pending, &children, &dead_sessions, &notices, &suspended_claims).await;
-        // Deferred pokes go out even when the sweep failed part way; later ones (a held child rechecked once it is
-        // idle) go out at once.
-        let wakes = notices.wakes.lock().take().unwrap_or_default();
-        for id in wakes {
-            self.poke_owner(&id);
-        }
-        result
-    }
-
-    async fn sweep(
-        self: &Arc<Self>,
-        pending: &[Background],
-        children: &HashSet<String>,
-        dead: &HashSet<String>,
-        notices: &Notices,
-        suspended_claims: &HashSet<String>,
-    ) -> anyhow::Result<usize> {
-        let coordinator = self.app.coordinator();
-        let recoverable = |bg: &Background| !self.app.jobs.get(&bg.id).is_some_and(|j| j.status == JobStatus::Running);
-        // Shell and tool outcomes first, then calls a killed server left unsettled, and only then recovered children,
-        // whose first resume would otherwise fail their own unsettled shell calls.
+        // Shell, image and video jobs resume after the Code Mode sweep; recovered children start later still, so their
+        // first resume cannot fail on an unsettled shell call of their own.
         let mut reattached = HashSet::new();
-        // Execute calls this boot settled, and the sessions of script jobs that did not resume, whose Code Mode
-        // commands are then stopped.
-        let mut settled_calls: HashSet<String> = HashSet::new();
-        let mut codemode_sessions: Vec<String> = Vec::new();
-        // The scripts this boot resumes, started once the shell sweeps are done (S16).
-        let mut scripts: Vec<ResumedScript> = Vec::new();
-        for bg in pending.iter().filter(|b| !matches!(b.recovery, JobRecovery::Subagent { .. })) {
+        for bg in s.pending.iter().filter(|b| !matches!(b.recovery, JobRecovery::Subagent { .. } | JobRecovery::Codemode { .. })) {
             if !recoverable(bg) {
                 continue;
             }
@@ -926,26 +1143,10 @@ impl Engine {
                 JobRecovery::Shell { .. } => self.recover_shell_job(bg, notices, &mut reattached).await,
                 JobRecovery::Image { .. } => self.recover_image(bg).await,
                 JobRecovery::Video { .. } => self.recover_video(bg).await,
-                JobRecovery::Codemode { session_id, .. } => {
-                    let (settled, resumed) = self.recover_codemode(bg, notices).await;
-                    settled_calls.extend(settled);
-                    scripts.extend(resumed);
-                    if !codemode_sessions.contains(session_id) {
-                        codemode_sessions.push(session_id.clone());
-                    }
-                }
-                JobRecovery::Subagent { .. } => {}
+                _ => {}
             }
         }
-        let suspended: Vec<String> = notices.suspended.lock().iter().cloned().collect();
-        // A foreground execute leaves no job row, so its running call is recovered from the run it saved.
-        let pending_ids: HashSet<String> = pending.iter().map(|b| b.id.clone()).collect();
-        for session in &suspended {
-            match self.recover_code_mode_calls(session, notices, &pending_ids, dead.contains(session), &mut scripts).await {
-                Ok(calls) => settled_calls.extend(calls),
-                Err(error) => tracing::warn!(sessionID = %session, error = %error, "failed to recover Code Mode calls"),
-            }
-        }
+        let suspended: Vec<String> = s.suspended.iter().cloned().collect();
         for session in &suspended {
             if let Err(error) = self.settle_backgrounded_calls(session, notices, &reattached).await {
                 tracing::warn!(sessionID = %session, error = %error, "failed to settle backgrounded shell calls");
@@ -955,42 +1156,53 @@ impl Engine {
         // the commands of a script job that ended.
         let protected: HashSet<String> = scripts.iter().map(|script| script.call.call_id.clone()).collect();
         for session in suspended.iter().chain(codemode_sessions.iter().filter(|s| !suspended.contains(s))) {
-            if let Err(error) = self.settle_code_mode_shells(session, &settled_calls, &protected, dead.contains(session)).await {
+            if let Err(error) = self.settle_code_mode_shells(session, &settled_calls, &protected, false).await {
                 tracing::warn!(sessionID = %session, error = %error, "failed to settle orphaned Code Mode shells");
             }
         }
-        // Resumed scripts start after the shell sweeps and before subagents and direct resumes: a session's continued
-        // turn then finds its execute call settled as still running. Under `subagent_join` a resumed script's waits
-        // read the surviving subagent jobs, so its job starts only once those are restored and rehydrated (2.6.4,
-        // #71470); its call is settled here all the same.
-        // Started when dropped, so a sweep that fails part way still runs the scripts whose calls it settled.
+        // Resumed scripts start after the shell sweeps and before subagents and direct resumes, deepest children first
+        // (recovery appends a kept child's script after its parent's), so a kept child's call is settled before its
+        // parent's wait resumes that child. Under `subagent_join` a resumed script's waits read the surviving subagent
+        // jobs, so its job starts only once those are restored and rehydrated (2.6.4, #71470); its call is settled
+        // here all the same. Started when dropped, so a sweep that fails part way still runs the scripts whose calls
+        // it settled.
         struct StartLater(Arc<Engine>, Vec<ResumedScript>);
         impl Drop for StartLater {
             fn drop(&mut self) {
-                for script in std::mem::take(&mut self.1) {
+                for script in std::mem::take(&mut self.1).into_iter().rev() {
                     self.0.start_resumed(script, true);
                 }
             }
         }
         let mut join_scripts = StartLater(self.clone(), Vec::new());
+        let mut normal = Vec::new();
         for script in scripts {
             if self.subagent_join_of(&script.session_id).await {
                 self.settle_resumed_call(&script.session_id, &script.call);
                 join_scripts.1.push(script);
             } else {
-                self.start_resumed(script, false);
+                normal.push(script);
             }
+        }
+        for script in normal.into_iter().rev() {
+            self.start_resumed(script, false);
         }
         let mut resumable = Vec::new();
         let mut held = Vec::new();
-        for bg in pending.iter().filter(|b| matches!(b.recovery, JobRecovery::Subagent { .. })) {
+        for bg in s.pending.iter().filter(|b| matches!(b.recovery, JobRecovery::Subagent { .. })) {
+            let JobRecovery::Subagent { parent_session_id, child_session_id, .. } = &bg.recovery else { continue };
             if !recoverable(bg) {
+                s.unaccounted.remove(child_session_id);
                 continue;
             }
-            match self.recover_subagent(bg, notices, suspended_claims).await {
+            // A report for an abandoned parent is delivered quietly.
+            let resume = !s.abandoned.contains(parent_session_id);
+            match self.recover_subagent(bg, notices, resume, &suspended_claims).await {
                 Recovered::Resume => resumable.push(bg),
                 Recovered::Held => held.push(bg),
-                Recovered::None => {}
+                Recovered::None => {
+                    s.unaccounted.remove(child_session_id);
+                }
             }
         }
         // A directly driven child can also settle and wake its parent. Count every claimed execution before starting
@@ -1001,17 +1213,17 @@ impl Engine {
             if resumed.contains(&id) || children.contains(&id) {
                 continue;
             }
-            // A Code Mode child is never resumed here: nobody awaits a worker or an agent() child after a restart, nor
-            // anything under a dead one.
-            let marked = || {
-                self.app.sessions.get(&id).is_ok_and(|session| {
-                    crate::codemode_agents::session_marker(&session.id, session.metadata.as_ref()).is_some()
-                        && !crate::codemode_agents::is_open_worker(&session.id)
-                })
-            };
-            if dead.contains(&id) || marked() {
-                notices.suspended.lock().remove(&id);
-                self.app.db.with(|c| crate::doorbell::abandon(c, &id))?;
+            // A Code Mode child is never resumed here. An `agent.start()` worker has nobody awaiting it after a
+            // restart, and a durable `agent()` child is resumed by the wait of the script whose run this boot took
+            // over, which needs the child's claim and marker: only a child without a resumed script is abandoned
+            // (every other worker already was).
+            if let Ok(session) = self.app.sessions.get(&id)
+                && crate::codemode_agents::session_marker(&session.id, session.metadata.as_ref()).is_some()
+                && !crate::codemode_agents::is_open_worker(&session.id)
+            {
+                if !kept.contains(&id) {
+                    self.app.db.with(|c| crate::doorbell::abandon(c, &id))?;
+                }
                 continue;
             }
             if self.prepare_resume(&id).await? {
@@ -1020,9 +1232,9 @@ impl Engine {
         }
         let count = direct.len() + resumable.len();
         for id in direct {
-            notices.suspended.lock().remove(&id);
             let c = coordinator.clone();
-            // It continues the turn the restart interrupted: queued prompts wait for that turn to end (#67880).
+            // It continues the turn the restart interrupted: queued prompts wait for that turn to end (#67880). The
+            // session stays claimed, so the last phase's doorbell sweep leaves it to this resume.
             tokio::spawn(async move {
                 c.run_continued(&id).await;
             });
@@ -1031,12 +1243,12 @@ impl Engine {
         for bg in resumable {
             crate::job::start_subagent(&self.app, bg.recovery.clone(), Some(bg.notification_id.clone()), true);
             if let JobRecovery::Subagent { child_session_id, .. } = &bg.recovery {
-                notices.suspended.lock().remove(child_session_id);
+                s.unaccounted.remove(child_session_id);
             }
         }
         // Unclaimed running rows come back as held jobs with their notification IDs (2.6.4, #71464). Their turns
-        // already settled: once every tool is recovered, each is woken if prompts of its own wait, reports if nothing
-        // blocks it anymore, or stays held.
+        // already settled: once every tool is recovered, each rings and is poked if prompts of its own wait, reports if
+        // nothing blocks it anymore, or stays held.
         for bg in &held {
             let JobRecovery::Subagent { child_session_id, after_seq, .. } = &bg.recovery else { continue };
             if self.app.jobs.get(&bg.id).is_some_and(|job| job.status == JobStatus::Running) {
@@ -1046,30 +1258,109 @@ impl Engine {
             crate::job::rehydrate_subagent(&self.app, bg.recovery.clone(), bg.notification_id.clone());
         }
         drop(join_scripts);
-        let (suspended, deferred, app) = (notices.suspended.clone(), notices.wakes.clone(), Arc::downgrade(&self.app));
-        let wake_held: crate::subagent_report::Wake = Arc::new(move |id: &str| {
-            if suspended.lock().contains(id) {
-                return;
-            }
-            if let Some(wakes) = deferred.lock().as_mut() {
-                if !wakes.iter().any(|w| w == id) {
-                    wakes.push(id.to_string());
-                }
-                return;
-            }
-            let Some(app) = app.upgrade() else { return };
-            if app.sessions.pokeable(id)
-                && let Some(c) = app.coordinator.get()
-            {
-                c.poke(id);
-            }
-        });
+        // Pokes wait for the last phase; a recheck that waits for its session to go idle pokes once that phase began.
+        let defer = notices.defer.clone();
+        let options = crate::subagent_report::Recheck { restart: true, poke: Some(Arc::new(move || !defer.load(Ordering::SeqCst))) };
         for bg in &held {
             if let JobRecovery::Subagent { child_session_id, .. } = &bg.recovery {
-                self.app.subagent_report.recheck(child_session_id.clone(), Some(wake_held.clone())).await;
+                self.app.subagent_report.recheck(child_session_id.clone(), options.clone()).await;
             }
         }
         Ok(count)
+    }
+
+    /// Code Mode recovery of one script job (`recoverCodeModeJobs`): a cancelled subagent child's run is discarded and
+    /// its running call failed; a job this process already runs keeps its watcher; any other is resumed or reported.
+    async fn recover_codemode_job(
+        self: &Arc<Self>,
+        bg: &Background,
+        cancelled: &HashSet<String>,
+        notices: &Notices,
+        settled_calls: &mut HashSet<String>,
+        scripts: &mut Vec<ResumedScript>,
+    ) {
+        let JobRecovery::Codemode { session_id, .. } = &bg.recovery else { return };
+        if cancelled.contains(session_id) {
+            crate::codemode_runs::cancel(&self.app.global.cache, &bg.id, session_id);
+            if let Some(call) = self.code_mode_call_for_run(session_id, &bg.id).filter(|call| call.running) {
+                self.fail_code_mode_call(session_id, &call);
+            }
+            self.app.jobs.complete_background(&bg.notification_id);
+            return;
+        }
+        if self.app.jobs.get(&bg.id).is_some_and(|j| j.status == JobStatus::Running) {
+            return;
+        }
+        let (settled, resumed) = self.recover_codemode(bg, notices).await;
+        settled_calls.extend(settled);
+        scripts.extend(resumed);
+    }
+
+    /// `recoverCodeModeSession`: the running execute calls of sessions that are not cancelled subagent children.
+    async fn recover_code_mode_sessions(
+        self: &Arc<Self>,
+        sessions: &[String],
+        cancelled: &HashSet<String>,
+        notices: &Notices,
+        pending_ids: &HashSet<String>,
+        settled_calls: &mut HashSet<String>,
+        scripts: &mut Vec<ResumedScript>,
+    ) {
+        for session in sessions.iter().filter(|session| !cancelled.contains(*session)) {
+            match self.recover_code_mode_calls(session, notices, pending_ids, false, scripts).await {
+                Ok(calls) => settled_calls.extend(calls),
+                Err(error) => tracing::warn!(sessionID = %session, error = %error, "failed to recover Code Mode calls"),
+            }
+        }
+    }
+
+    /// `cleanupDeadWorker`: ends the work a dead session left, its saved execute runs (discarded, their parts failed
+    /// without a notice, so the session stays asleep), its running shell calls and its Code Mode shells.
+    async fn cleanup_dead_worker(self: &Arc<Self>, notices: &Notices, session_id: &str) {
+        if let Err(error) = self.recover_code_mode_calls(session_id, notices, &HashSet::new(), true, &mut Vec::new()).await {
+            tracing::warn!(sessionID = %session_id, error = %error, "failed to discard a dead session's Code Mode calls");
+        }
+        let calls: Vec<(String, String)> = self
+            .app
+            .db
+            .session_messages(session_id)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(_, m)| match m {
+                oc_schema::Message::Assistant(a) if a.time.completed.is_none() => Some(a),
+                _ => None,
+            })
+            .flat_map(|a| {
+                a.content.iter().filter_map(|part| match part {
+                    AssistantContent::Tool { id, name, state: ToolState::Running { .. }, .. } if name == "shell" => Some((a.id.clone(), id.clone())),
+                    _ => None,
+                })
+            })
+            .collect();
+        if !calls.is_empty() && self.shell_of(session_id).await.is_some() {
+            for (assistant, call) in calls {
+                let tool_call = oc_tools::shell::daemon::ToolCall { session_id: session_id.into(), assistant_message_id: assistant, call_id: call };
+                if let Some(info) = self.shell.by_tool_call(&tool_call) {
+                    let _ = self.shell.stop(&info.id, oc_schema::message::ShellStatus::Killed);
+                }
+            }
+        }
+        if let Err(error) = self.settle_code_mode_shells(session_id, &HashSet::new(), &HashSet::new(), true).await {
+            tracing::warn!(sessionID = %session_id, error = %error, "failed to stop a dead session's Code Mode shells");
+        }
+    }
+
+    /// Drops the pending rows an abandon deleted: a running row gone from the table moves to the dead sweep.
+    fn drop_abandoned_rows(&self, pending: &mut Vec<Background>, dead_pending: &mut Vec<Background>) {
+        let remaining: HashSet<String> =
+            self.app.jobs.pending_background().iter().filter_map(background).map(|bg| bg.notification_id).collect();
+        for bg in std::mem::take(pending) {
+            if remaining.contains(&bg.notification_id) {
+                pending.push(bg);
+            } else if bg.status == JobStatus::Running {
+                dead_pending.push(bg);
+            }
+        }
     }
 
     /// Pokes a session that still exists and has no staged revert, after clearing a stale doorbell whose work is
@@ -1085,18 +1376,6 @@ impl Engine {
         if !silenced {
             self.app.coordinator().poke(id);
         }
-    }
-
-    /// `SessionStore.releaseOrphanedChildClaims`: release the claims of children whose parent was deleted.
-    fn release_orphaned_child_claims(&self) -> anyhow::Result<()> {
-        self.app.db.with(|c| {
-            c.execute(
-                "UPDATE session_v2 SET time_suspended = NULL, resume_attempts = 0 \
-                 WHERE time_suspended IS NOT NULL AND parent_id NOT IN (SELECT id FROM session_v2)",
-                [],
-            )
-        })?;
-        Ok(())
     }
 }
 
@@ -1151,13 +1430,49 @@ fn recovery_session(recovery: &JobRecovery) -> Option<String> {
     serde_json::to_value(recovery).ok()?.get("sessionID")?.as_str().map(String::from)
 }
 
-/// Restart notices: one with `resume` rings its session's doorbell as it is admitted; the poke is held until every
-/// suspended session counted its restart attempt (`notices.synthetic` in `resumeSuspendedSessions`), and never sent
-/// to a session the sweep resumes.
+/// Restart notices (`SessionSynthetic.make(store, inbox, deferredPoke)`): one with `resume` rings its session's
+/// doorbell as it is admitted, and pokes it only once the sweep's last phase began; until then the pokes wait, so a
+/// tool finishing mid-sweep cannot start its owner before its resume was counted (2.6.7).
+#[derive(Clone)]
 struct Notices {
-    suspended: Arc<Mutex<HashSet<String>>>,
-    /// Deferred pokes, `None` once recovery is done.
-    wakes: Arc<Mutex<Option<Vec<String>>>>,
+    /// Pokes wait while set; cleared only when the sweep completed.
+    defer: Arc<AtomicBool>,
+}
+
+/// The sweep's state between its phases.
+struct Sweep {
+    active: HashSet<String>,
+    /// Active sessions and the workers this process holds open: their subtrees are never abandoned.
+    keep: HashSet<String>,
+    pending: Vec<Background>,
+    dead_pending: Vec<Background>,
+    dead: DeadWorkers,
+    /// Suspended sessions a dead worker tree owns.
+    dead_sessions: indexmap::IndexMap<String, oc_schema::types::SessionInfo>,
+    /// Sessions the abandons cleared.
+    abandoned: HashSet<String>,
+    /// Claimed sessions (and running children) waiting for recovery's accounting.
+    suspended: HashSet<String>,
+    /// Cancelled subagent children, stopped for good.
+    cancelled: HashSet<String>,
+    /// Running children without a claim that no recovery accounted for yet: the last phase leaves their doorbells.
+    unaccounted: HashSet<String>,
+}
+
+/// The session a job belongs to: a subagent row's parent, any other job's session.
+fn job_owner(recovery: &JobRecovery) -> String {
+    match recovery {
+        JobRecovery::Subagent { parent_session_id, .. } => parent_session_id.clone(),
+        other => recovery_session(other).unwrap_or_default(),
+    }
+}
+
+/// `keptAgentChild`: a durable `agent()` child whose own run this boot resumed in its parent.
+fn kept_agent_child(session: &oc_schema::types::SessionInfo, runs: &std::collections::HashMap<String, String>) -> bool {
+    let Some(marker) = crate::codemode_agents::session_marker(&session.id, session.metadata.as_ref()) else { return false };
+    marker.kind.as_deref() == Some("agent")
+        && marker.closed != Some(true)
+        && marker.run_id.as_ref().zip(session.parent_id.as_ref()).is_some_and(|(run, parent)| runs.get(run) == Some(parent))
 }
 
 /// `recoverSubagent`'s answer.
@@ -1168,19 +1483,18 @@ enum Recovered {
 }
 
 impl Notices {
-    /// Admits a notice; with `resume`, its admission rings the session's doorbell and the session is poked once
-    /// recovery is done. A notice that asks for no wake stays in the inbox: a torn-down or worker session is not
-    /// revived.
+    /// Admits a notice; with `resume`, its admission rings the session's doorbell, and the session is poked at once
+    /// when pokes no longer wait (never a reverted one). A notice that asks for no wake stays in the inbox: a
+    /// torn-down or worker session is not revived.
     async fn synthetic(&self, app: &crate::app::App, notice: SubagentNotice, resume: bool) -> Result<(), Admission> {
         let session = notice.session_id.clone();
         app.sessions.synthetic(&session, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, resume).await?;
-        if resume && !self.suspended.lock().contains(&session) {
-            let mut wakes = self.wakes.lock();
-            if let Some(wakes) = wakes.as_mut()
-                && !wakes.contains(&session)
-            {
-                wakes.push(session);
-            }
+        if resume
+            && !self.defer.load(Ordering::SeqCst)
+            && app.sessions.pokeable(&session)
+            && let Some(coordinator) = app.coordinator.get()
+        {
+            coordinator.poke(&session);
         }
         Ok(())
     }
