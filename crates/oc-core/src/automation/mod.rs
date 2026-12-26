@@ -1069,7 +1069,7 @@ impl Automations {
     /// case the first wake was lost (2.6.7). False when the prompt is gone.
     fn ring_pending(&self, message_id: &str, target: &str) -> bool {
         self.db
-            .transaction(|c| {
+            .immediate(|c| {
                 let pending = c.query_row("SELECT id FROM session_inbox WHERE id = ?", [message_id], |_| Ok(())).optional()?.is_some();
                 if pending {
                     crate::doorbell::ring(c, target)?;

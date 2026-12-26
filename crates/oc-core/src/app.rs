@@ -319,7 +319,7 @@ impl App {
     pub fn interrupt_execution(&self, session_id: &str, reason: Option<crate::coordinator::Reason>, resume: bool) -> bool {
         let Some(c) = self.coordinator.get() else { return false };
         let reason = reason.or(Some(crate::coordinator::Reason::User));
-        let stopped = self.db.transaction(|conn| {
+        let stopped = self.db.immediate(|conn| {
             let resumable = resume && crate::inbox::boundary(conn, session_id, crate::inbox::Reach::Control)?.drainable();
             crate::doorbell::silence(conn, session_id)?;
             if resumable {

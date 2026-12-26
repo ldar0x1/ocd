@@ -15,7 +15,8 @@
 //! `time_updated`: operational bookkeeping never reorders the session list.
 //!
 //! These are flat statements on the caller's connection: callers that read and write ([`take`],
-//! [`claim_and_take`]) run them inside a transaction they own.
+//! [`claim_and_take`]) run them inside a transaction they own, begun IMMEDIATE: in WAL mode a deferred transaction
+//! that reads first fails at once with "database is locked" when another connection commits before it writes.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -82,7 +83,7 @@ pub fn rung(c: &Connection, session: &str) -> rusqlite::Result<bool> {
 /// with `session_inbox.wake_on_restart` and ignore `session_v2.doorbell`, and they may share the database. Every boot
 /// moves any marks they wrote into doorbells before recovering anything, as migration 79 did once.
 pub fn transfer_wake_on_restart(db: &oc_storage::Database) -> anyhow::Result<()> {
-    db.transaction(|c| {
+    db.immediate(|c| {
         c.execute(
             "UPDATE session_v2 SET doorbell = 1 WHERE id IN (SELECT session_id FROM session_inbox WHERE wake_on_restart = 1)",
             [],
@@ -96,7 +97,7 @@ pub fn transfer_wake_on_restart(db: &oc_storage::Database) -> anyhow::Result<()>
 /// transaction so an admission either lands before the check (and keeps it ringing) or rings again after it. Returns
 /// whether it silenced the doorbell.
 pub fn silence_idle(db: &oc_storage::Database, session: &str) -> anyhow::Result<bool> {
-    db.transaction(|c| {
+    db.immediate(|c| {
         if !peek(c, session)? {
             return Ok(false);
         }
@@ -129,7 +130,7 @@ impl crate::coordinator::Doorbell for Durable {
     }
 
     fn take(&self, key: &str, live: &dyn Fn() -> bool) -> bool {
-        self.0.transaction(|c| Ok(live() && take(c, key)?)).unwrap_or_else(|error| {
+        self.0.immediate(|c| Ok(live() && take(c, key)?)).unwrap_or_else(|error| {
             tracing::error!(sessionID = key, %error, "failed to take the session doorbell");
             false
         })
