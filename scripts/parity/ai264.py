@@ -57,8 +57,9 @@ def ai264_provider_options(ctx):
 @scenario("ai264")
 def ai264_reasoning_only_reply(ctx):
     """A Chat Completions model answers the first prompt with reasoning and no text: the next request leaves that
-    reasoning-only assistant message out."""
+    reasoning-only assistant message out. From 2.6.7 (#73539) that next request is the nudge to produce a visible
+    response, and the second prompt's request leaves it out too."""
     cfg = {"model": "think/m1", "providers": _provider(ctx, "think", "openai-compatible", {"m1": _model()})}
-    run_prompt(ctx, [{"reasoning": ["Just ", "thinking."]}, {"text": "Answered."}], config_extra=cfg,
+    run_prompt(ctx, [{"reasoning": ["Just ", "thinking."]}, {"text": "Answered."}, {"text": "Now."}], config_extra=cfg,
                after=lambda ctx, sid: ctx.prompt(sid, "and now?", label="session.prompt.second"), events=_wire)
     ctx.rec("llm.messages", _messages(ctx))

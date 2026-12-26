@@ -193,7 +193,8 @@ fn row<'a>(lines: &'a [String], needle: &str) -> &'a str {
     lines.iter().find(|l| l.contains(needle)).map(|s| s.as_str()).unwrap_or_else(|| panic!("no row with {needle:?}:\n{}", lines.join("\n")))
 }
 
-/// `identity_status` (2.6.4, #71027): the integration's own status stands in for a sign-in nobody has made yet.
+/// The integration's own status stands in for a sign-in nobody has made yet (2.6.4 #71027, behind `identity_status`;
+/// always on since 2.6.7, where the flag graduated).
 #[test]
 fn asks_for_a_sign_in_an_integration_reports_it_needs_before_it_has_any_connection() {
     let mut a = app();
