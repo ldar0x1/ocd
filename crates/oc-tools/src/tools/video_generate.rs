@@ -218,7 +218,7 @@ impl VideoGenerateTool {
             if info.len() > MAX_INPUT_BYTES {
                 return Err(ToolError::new(format!("{value} is larger than 100 MiB.")));
             }
-            let bytes = tokio::fs::read(&target.absolute).await.map_err(|e| ToolError::caused_by(LEAF, e.to_string()))?;
+            let bytes = tokio::fs::read(&target.absolute).await.map_err(|_| ToolError::caused_by(LEAF, ""))?;
             let Some(mime) = crate::mime::detect_media_type(&bytes) else {
                 return Err(ToolError::new(format!("{value} is not a supported image, video or audio file.")));
             };

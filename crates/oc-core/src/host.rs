@@ -37,6 +37,15 @@ pub struct CoreHost {
     pub location_closed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
+/// A session failure as a tool's cause: `Session.NotFoundError` has no message of its own, so the session shows the
+/// tool's (2.6.7, #72674).
+fn session_cause(error: crate::session::SessionError) -> String {
+    match error {
+        crate::session::SessionError::NotFound(_) => String::new(),
+        error => error.to_string(),
+    }
+}
+
 impl CoreHost {
     /// Injects instruction files not already in the session's history as one synthetic message: each a local path
     /// read here, or a file already read elsewhere (a paired machine's, `gpu:/work/AGENTS.md`) with its content.
@@ -311,7 +320,7 @@ impl ToolHost for CoreHost {
     }
 
     async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
-        let s = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
+        let s = self.app.sessions.get(session_id).map_err(session_cause)?;
         Ok(SessionSummary { id: s.id, parent_id: s.parent_id, agent: s.agent, model: s.model, directory: s.location.directory })
     }
 
@@ -372,7 +381,7 @@ impl ToolHost for CoreHost {
     }
 
     async fn session_rename(&self, session_id: &str, title: &str) -> Result<(), String> {
-        self.app.sessions.rename(session_id, title).map_err(|e| e.to_string())
+        self.app.sessions.rename(session_id, title).map_err(session_cause)
     }
 
     async fn session_move(&self, session_id: &str, directory: &str) -> Result<(), String> {

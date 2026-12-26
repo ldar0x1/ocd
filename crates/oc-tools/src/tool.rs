@@ -409,6 +409,9 @@ pub struct ToolError {
     pub content: Option<Vec<ToolContent>>,
     pub metadata: Option<Metadata>,
     pub kind: ToolErrorKind,
+    /// What the session stores and the model sees, when it was settled before this failure was rebuilt
+    /// (`ToolFailureWithNote.sessionError`, 2.6.7): the repair note before the resolved message, with its type.
+    pub resolved: Option<SessionErrorInfo>,
 }
 
 /// `SessionError.Error` subset produced by `toSessionError` for tool failures.
@@ -421,7 +424,7 @@ pub struct SessionErrorInfo {
 
 impl ToolError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), cause: None, content: None, metadata: None, kind: ToolErrorKind::Failure }
+        Self { message: message.into(), cause: None, content: None, metadata: None, kind: ToolErrorKind::Failure, resolved: None }
     }
 
     pub fn with_cause(message: impl Into<String>, cause: ErrorCause) -> Self {
@@ -467,9 +470,20 @@ impl ToolError {
         ToolError::with_cause(message, ErrorCause::Tool(Box::new(self)))
     }
 
+    /// `ToolFailureWithNote` (2.6.7, #72674): `note` comes before the resolved failure, so it survives a long
+    /// message cut at the tool output limits; the resolved type, the cause and the metadata stay.
+    pub fn with_note(self, note: &str) -> Self {
+        let resolved = self.to_session_error();
+        let message = format!("{note}\n\n{}", resolved.message);
+        Self { message: message.clone(), resolved: Some(SessionErrorInfo { message, ..resolved }), ..self }
+    }
+
     /// `toSessionError` for a tool failure (§0.9): unwrap the cause recursively; an empty
     /// cause message falls back to this failure's message.
     pub fn to_session_error(&self) -> SessionErrorInfo {
+        if let Some(resolved) = &self.resolved {
+            return resolved.clone();
+        }
         let Some(cause) = &self.cause else {
             return SessionErrorInfo { kind: "tool.execution".into(), message: self.message.clone() };
         };

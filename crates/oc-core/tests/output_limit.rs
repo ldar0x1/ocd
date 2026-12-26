@@ -362,7 +362,8 @@ async fn continues_after_output_limits() {
     assert!(!sent.contains("omitted-marker"));
 
     // session-step.test.ts (2.6.4, #69535): a failed tool's message is cut to the tool output limits like its
-    // output, keeping its start and end around the cut note.
+    // output, keeping its start and end around the cut note (a cause's message too, 2.6.7: see runner.rs's
+    // `failed_tool_tests`).
     h.requests.lock().clear();
     let lines: Vec<String> = (1..=2400).map(|index| format!("line {index}")).collect();
     let args = json!({ "filePath": 1, "lines": lines }).to_string();
@@ -379,8 +380,9 @@ async fn continues_after_output_limits() {
     assert!(saved.contains("\"line 1200\""));
     assert_eq!(saved.lines().count().to_string(), found[3].to_string());
 
-    // The stored message is the failure's own (2.6.4's step bounds `error.message`), not its cause's: only the type
-    // comes from the cause. A file this user can't open fails as "Unable to read <path>", type `unknown`.
+    // The stored message is the resolved failure's (2.6.7's step bounds `toSessionError(error).message`, #72674): the
+    // cause's message, or the tool's own when the cause has none. A file this user can't open fails in the file
+    // system (`Environment.Failed`, no message), so it reads "Unable to read <path>", type `tool.execution`.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -392,7 +394,7 @@ async fn continues_after_output_limits() {
             h.push(vec![tool_args(&args, "tool_calls"), text("Recovered", "stop")]);
             h.prompt("Read the locked file").await;
             let error = tool_error(&h.messages()).expect("failed tool");
-            assert_eq!((error.kind.as_str(), error.message.as_str()), ("unknown", "Unable to read locked.txt"));
+            assert_eq!((error.kind.as_str(), error.message.as_str()), ("tool.execution", "Unable to read locked.txt"));
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
     }

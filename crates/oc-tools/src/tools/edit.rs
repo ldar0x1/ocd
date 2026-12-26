@@ -12,7 +12,7 @@ use crate::file_diff::{FileDiff, file_diff};
 use crate::file_mutation::{self, FileError, Files};
 use crate::formatter::Formatter;
 use crate::patch::normalize_unicode;
-use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
+use crate::tool::{DefinitionContext, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util::{bom, js};
 
 pub const DESCRIPTION: &str = "Edit the contents of a file by finding and replacing exact text. When editing text from Read output, preserve the exact indentation (tabs or spaces) and omit the line-number prefix, such as `1: `. Never include the prefix in oldString or newString. Write line breaks as \\n; the file's existing CRLF or LF line endings are matched and preserved. To change line endings themselves, make oldString and newString differ only in \\r; that edit applies to the exact bytes. If there is no exact match, the edit retries while ignoring typographic quote, dash, and space variants, then trailing whitespace on each line. The edit fails if oldString is not found. By default, oldString must identify a UNIQUE location. Multiple matches FAIL unless replaceAll is true. Add more surrounding context to disambiguate, or set replaceAll to true to replace every occurrence. Use replaceAll when the change should apply to every occurrence, such as renaming a variable.";
@@ -379,11 +379,10 @@ impl EditTool {
     }
 }
 
+/// `Unable to edit <path>` with the file system's failure as its cause, which has no message of its own unless a
+/// machine's (2.6.7: the session shows the cause's message, else the tool's).
 fn file_failure(leaf: &str, error: FileError) -> ToolError {
-    match error {
-        FileError::Machine(_) => error.into_tool_error(leaf),
-        error => ToolError::with_cause(leaf, ErrorCause::Error(error.patch_message())),
-    }
+    error.into_tool_error(leaf)
 }
 
 impl EditTool {

@@ -83,6 +83,12 @@ struct Input {
 
 pub struct SubagentTool;
 
+/// A session that isn't there: `Session.NotFoundError` has no message of its own, so the session shows the tool's
+/// (2.6.7, #72674).
+fn not_found(message: String) -> ToolError {
+    ToolError::with_cause(message, ErrorCause::Error(String::new()))
+}
+
 /// Whether a session API failure is `Session.FolderNotFoundError`'s message.
 pub fn is_folder_not_found(message: &str) -> bool {
     message.starts_with("Session folder ") && message.contains(" no longer exists. Move this session to an existing folder")
@@ -184,7 +190,7 @@ impl Tool for SubagentTool {
         let parent = host
             .session_get(&ctx.session_id)
             .await
-            .map_err(|m| ToolError::with_cause(format!("Parent session not found: {}", ctx.session_id), ErrorCause::Error(m)))?;
+            .map_err(|_| not_found(format!("Parent session not found: {}", ctx.session_id)))?;
         let mut current = parent.clone();
         let mut depth = 0u64;
         while let Some(parent_id) = current.parent_id.clone() {
@@ -192,7 +198,7 @@ impl Tool for SubagentTool {
             current = host
                 .session_get(&parent_id)
                 .await
-                .map_err(|m| ToolError::with_cause(format!("Parent session not found: {parent_id}"), ErrorCause::Error(m)))?;
+                .map_err(|_| not_found(format!("Parent session not found: {parent_id}")))?;
         }
         let limit = ctx.config.subagent_depth.unwrap_or(2);
         if depth >= limit {
@@ -216,7 +222,7 @@ impl Tool for SubagentTool {
             Some(id) => Some(
                 host.session_get(id)
                     .await
-                    .map_err(|m| ToolError::with_cause(format!("Subagent session not found: {id}"), ErrorCause::Error(m)))?,
+                    .map_err(|_| not_found(format!("Subagent session not found: {id}")))?,
             ),
         };
         if let Some(existing) = &existing {
@@ -250,8 +256,10 @@ impl Tool for SubagentTool {
                 let model = override_model.clone().or_else(|| agent.model.clone()).or(inherited);
                 host.session_create(&ctx.session_id, &input.description, &input.agent, model).await.map_err(|m| {
                     // `Session.FolderNotFoundError` keeps its own message (2.6.4, #70244).
-                    let message = if is_folder_not_found(&m) { m.clone() } else { format!("Parent session not found: {}", ctx.session_id) };
-                    ToolError::with_cause(message, ErrorCause::Error(m))
+                    if is_folder_not_found(&m) {
+                        return ToolError::with_cause(m.clone(), ErrorCause::Error(m));
+                    }
+                    not_found(format!("Parent session not found: {}", ctx.session_id))
                 })?
             }
         };

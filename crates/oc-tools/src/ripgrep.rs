@@ -504,7 +504,9 @@ impl Ripgrep {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| RipgrepError::Failed(format!("ripgrep execution failed: {e}")))?;
+            // `failure("ripgrep execution failed", cause)`: a spawn that failed (a folder this user can't enter, say)
+            // keeps its reason in the cause, which the session doesn't show.
+            .map_err(|_| RipgrepError::Failed("ripgrep execution failed".into()))?;
         let mut stderr = child.stderr.take().expect("stderr");
         let stderr_task = tokio::spawn(async move {
             let mut buffer = Vec::new();

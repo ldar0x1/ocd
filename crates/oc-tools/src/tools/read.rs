@@ -1078,7 +1078,9 @@ fn map_read_error(error: ReadError, input_path: &str) -> ToolError {
             let message = error.message();
             ToolError::with_cause(message.clone(), ErrorCause::Error(message))
         }
-        other => ToolError::with_cause(format!("Unable to read {input_path}"), ErrorCause::Error(other.message())),
+        // `Environment.Failed` (a file this user can't open, a machine's refusal of the path) has no message of its
+        // own, so the session shows the tool's (2.6.7, #72674).
+        _ => ToolError::with_cause(format!("Unable to read {input_path}"), ErrorCause::Error(String::new())),
     }
 }
 

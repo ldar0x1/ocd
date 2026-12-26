@@ -247,7 +247,7 @@ impl ImageGenerateTool {
         if info.len() as usize > MAX_INPUT_BYTES {
             return Err(ToolError::new(format!("{source} is larger than 20 MiB.")));
         }
-        tokio::fs::read(&target.absolute).await.map_err(|e| ToolError::caused_by(LEAF, e.to_string()))
+        tokio::fs::read(&target.absolute).await.map_err(|_| ToolError::caused_by(LEAF, ""))
     }
 }
 

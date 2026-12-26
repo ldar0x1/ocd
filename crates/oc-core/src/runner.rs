@@ -2740,23 +2740,7 @@ impl ToolRunner for LocalTools {
                 ToolRun::Ok { content: result.content, metadata: result.metadata }
             }
             Err(e) => match e.kind {
-                ToolErrorKind::Failure => {
-                    // A failed tool's message reaches the model like its output does, so it gets the same limits
-                    // (2.6.0, #69535). The message is the failure's own (the tool's curated one, with any repair
-                    // note); only the type comes from its cause.
-                    let kind = e.to_session_error().kind;
-                    let bounded = oc_tools::tool_output::truncate(oc_tools::ToolResult::text(e.message.clone()), max_lines, max_bytes, &data);
-                    let message = bounded
-                        .content
-                        .iter()
-                        .filter_map(|item| match item {
-                            oc_schema::ToolContent::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ToolRun::Failed { error: SessionError::new(kind, message), metadata: e.metadata.clone() }
-                }
+                ToolErrorKind::Failure => failed_run(&e, max_lines, max_bytes, &data),
                 ToolErrorKind::Declined => ToolRun::Declined { question: None },
                 ToolErrorKind::LocationClosed => ToolRun::Cancelled(e.message.clone()),
                 ToolErrorKind::QuestionDismissed => ToolRun::Declined { question: Some(e.message.clone()) },
@@ -2764,6 +2748,24 @@ impl ToolRunner for LocalTools {
             },
         }
     }
+}
+
+/// A failed tool call as the session stores it: its resolved failure (`toSessionError`: the cause's message, or the
+/// tool's own when the cause has none, 2.6.7 #72674), whose message reaches the model like output does and so gets the
+/// same limits (2.6.0, #69535).
+fn failed_run(e: &oc_tools::ToolError, max_lines: usize, max_bytes: usize, data: &std::path::Path) -> ToolRun {
+    let failure = e.to_session_error();
+    let bounded = oc_tools::tool_output::truncate(oc_tools::ToolResult::text(failure.message), max_lines, max_bytes, data);
+    let message = bounded
+        .content
+        .iter()
+        .filter_map(|item| match item {
+            oc_schema::ToolContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    ToolRun::Failed { error: SessionError::new(failure.kind, message), metadata: e.metadata.clone() }
 }
 
 /// `tool.list` for plugins: the location's tool domain after every transform.
@@ -3022,7 +3024,8 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
                     content.extend(oc_tools::registry::normalize_content(std::mem::take(&mut r.content), r.output.as_ref()));
                     r.content = content;
                 }
-                Err(e) if e.kind == ToolErrorKind::Failure => e.message = format!("{note}\n\n{}", e.message),
+                // The note comes before the resolved failure, whose type, cause and metadata stay (2.6.7).
+                Err(e) if e.kind == ToolErrorKind::Failure => *e = std::mem::replace(e, oc_tools::ToolError::new("")).with_note(&note),
                 Err(_) => {}
             }
         }
@@ -3337,6 +3340,62 @@ mod freeform_tests {
         assert_eq!(tools, expected);
         // The shared definitions keep their encoding.
         assert!(definitions.iter().all(|d| d.freeform.is_some()));
+    }
+}
+
+#[cfg(test)]
+mod failed_tool_tests {
+    use super::*;
+    use oc_tools::tool::ErrorCause;
+    use oc_tools::ToolError;
+
+    fn stored(error: &ToolError, data: &std::path::Path) -> SessionError {
+        match failed_run(error, 2000, 51200, data) {
+            ToolRun::Failed { error, .. } => error,
+            _ => unreachable!(),
+        }
+    }
+
+    /// session-step.test.ts "reports the cause even when its text also appears in the command" (2.6.7, #72674).
+    #[test]
+    fn reports_the_cause_even_when_its_text_also_appears_in_the_command() {
+        let data = tempfile::tempdir().unwrap();
+        let error = ToolError::caused_by("Unable to execute command: echo denied", "denied");
+        assert_eq!(stored(&error, data.path()).message, "denied");
+        // A cause with no message leaves the tool's own (`Tool.Error` without a cause is `tool.execution`).
+        let silent = ToolError::with_cause("Unable to read locked.txt", ErrorCause::Error(String::new()));
+        let error = stored(&silent, data.path());
+        assert_eq!((error.kind.as_str(), error.message.as_str()), ("tool.execution", "Unable to read locked.txt"));
+    }
+
+    /// session-step.test.ts "cuts a failed tool's message to the tool output limits" (2.6.7: the long text is the
+    /// cause's).
+    #[test]
+    fn cuts_a_failed_tools_message_to_the_tool_output_limits() {
+        let data = tempfile::tempdir().unwrap();
+        let lines: Vec<String> = (1..=2400).map(|index| format!("line {index}")).collect();
+        let error = ToolError::caused_by("Command failed", lines.join("\n"));
+        let message = stored(&error, data.path()).message;
+        let cut = regex::Regex::new(r"\nline 1000\n\n\[lines 1001-1400 of 2400 cut \(.+\); full output saved to .+\]\n\nline 1401\n[\s\S]+\nline 2400$").unwrap();
+        assert!(cut.is_match(&message), "{message}");
+    }
+
+    /// tool-input-repair-integration.test.ts "runs a top-level call to a Code Mode tool and says to call it inside
+    /// execute" (2.6.7): the note comes before the resolved message, and the metadata stays.
+    #[test]
+    fn the_repair_note_comes_before_the_resolved_message() {
+        let note = "<tool-repair>\nacme_fails is a Code Mode tool.\n</tool-repair>";
+        let metadata: serde_json::Map<String, serde_json::Value> = [("exitCode".to_string(), serde_json::json!(1))].into_iter().collect();
+        let failed = ToolError::caused_by("Command failed", "boom").with_metadata(metadata.clone()).with_note(note);
+        assert!(failed.message.starts_with(note));
+        assert_eq!(failed.to_session_error().message, format!("{note}\n\nboom"));
+        assert_eq!(failed.to_session_error().kind, "unknown");
+        assert_eq!(failed.metadata, Some(metadata));
+        let data = tempfile::tempdir().unwrap();
+        assert_eq!(stored(&failed, data.path()).message, format!("{note}\n\nboom"));
+        // A failure with no cause keeps its own message after the note.
+        let plain = ToolError::new("boom").with_note(note);
+        assert_eq!((plain.message.as_str(), plain.to_session_error().kind.as_str()), (format!("{note}\n\nboom").as_str(), "tool.execution"));
     }
 }
 

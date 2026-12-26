@@ -109,13 +109,14 @@ impl FileError {
     }
 
     /// The tool failure `leaf` caused by this, when the tool has no message of its own for it: a machine's failure says
-    /// why, a local failure gives its message.
+    /// why; a local failure is `Environment.Failed`, `NotFound` or `WrongKind`, which have no message, so the session
+    /// shows the tool's (2.6.7, #72674).
     pub fn into_tool_error(self, leaf: impl Into<String>) -> crate::tool::ToolError {
         use crate::tool::{ErrorCause, ToolError};
         match self {
             FileError::Machine(message) => crate::environment::machine_error(leaf, crate::environment::Failed::machine(message)),
             FileError::NotFound | FileError::WrongKind(_) => ToolError::with_cause(leaf, ErrorCause::Error(String::new())),
-            FileError::Failed(message) => ToolError::with_cause(leaf, ErrorCause::Error(message)),
+            FileError::Failed(_) => ToolError::with_cause(leaf, ErrorCause::Error(String::new())),
             FileError::InvalidUtf8 => ToolError::with_cause(leaf, ErrorCause::Error(INVALID_UTF8.into())),
         }
     }

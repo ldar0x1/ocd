@@ -164,7 +164,8 @@ impl Tool for GrepTool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ToolError::new(format!("Search path does not exist: {}", input.path.as_deref().unwrap_or("."))));
             }
-            Err(e) => return Err(ToolError::with_cause(leaf, ErrorCause::Error(e.to_string()))),
+            // `Environment.Failed` has no message: the session shows the tool's.
+            Err(_) => return Err(ToolError::with_cause(leaf, ErrorCause::Error(String::new()))),
         };
         let is_dir = kind.is_dir();
         let cwd = if is_dir { root.clone() } else { util::dirname(&root) };

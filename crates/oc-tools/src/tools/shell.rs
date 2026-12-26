@@ -534,9 +534,13 @@ fn workdir_error(leaf: &str, failed: crate::environment::Failed) -> ToolError {
     ToolError::with_cause(leaf, ErrorCause::Error(failed.message))
 }
 
-/// A command that failed on a machine: the tool's message says why, and the cause keeps the reason.
-fn on_machine(leaf: &str, reason: String) -> ToolError {
-    ToolError::with_cause(crate::environment::with_reason(leaf, &reason), ErrorCause::Error(reason))
+/// A start that failed on a machine: a machine's own failure (offline, lost, removed) resolves to its message alone,
+/// type `tool.execution` (`machineMessage`); a start the worker refused is a plain cause.
+fn on_machine(leaf: &str, error: MachineError) -> ToolError {
+    match error {
+        MachineError::Other(message) => ToolError::with_cause(leaf, ErrorCause::Error(message)),
+        error => crate::environment::Failed::machine(error.to_string()).into_tool_error(leaf),
+    }
 }
 
 /// Approval can outlive the directory, so validate it immediately before spawning.
@@ -840,11 +844,10 @@ impl Tool for ShellTool {
             // On a paired machine, its worker writes the output file there. A start the machine refused may be the
             // working directory's fault: only then is the directory asked of the machine, to say what is wrong with
             // it. An offline machine, or one whose answer was lost, is asked nothing more (2.5.1, #69227).
-            // A start that failed on the machine says why (see `with_reason`); this server's own failure does not.
             Some(machine) => match self.service.start_remote(&invocation, metadata, &ctx.project_id, machine).await {
                 Ok(info) => Ok(info),
                 Err(RemoteStartError::Machine(error @ (MachineError::NotSent { .. } | MachineError::Unknown { .. }))) => {
-                    Err(on_machine(&leaf, error.to_string()))
+                    Err(on_machine(&leaf, error))
                 }
                 Err(RemoteStartError::Local(message)) => Err(ToolError::with_cause(leaf.clone(), ErrorCause::Error(message))),
                 Err(RemoteStartError::Machine(error)) => {
@@ -856,9 +859,10 @@ impl Tool for ShellTool {
                     // A directory, or a stat that failed too, leaves the start's own error.
                     match kind {
                         Ok(kind) if kind != Some(oc_machine::wire::FileType::Directory) => {
-                            return Err(on_machine(&leaf, machine_working_directory(&machine.id, &invocation.cwd, kind)));
+                            let message = machine_working_directory(&machine.id, &invocation.cwd, kind);
+                            return Err(ToolError::with_cause(leaf, ErrorCause::Error(message)));
                         }
-                        _ => Err(on_machine(&leaf, error.to_string())),
+                        _ => Err(on_machine(&leaf, error)),
                     }
                 }
             },

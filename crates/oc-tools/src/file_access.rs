@@ -438,19 +438,17 @@ mod tests {
         place_in(directory, Path::new("/home/me"), cross, envs, text, base, &working).map(|placed| placed.place)
     }
 
-    /// A deliberate difference from 2.6.4: a failure on a machine says why after the tool's own message, while the type
-    /// (and the model message of Code Mode, which unwraps the cause) is still the cause's. Any other failure keeps the
-    /// tool's message alone.
+    /// `toSessionError`'s `machineMessage` (2.6.7, #72674): a failure on a machine reaches the session as its reason
+    /// alone, type `tool.execution`; the tool keeps its own message. Any other cause with no message leaves the tool's.
     #[test]
-    fn a_machine_failure_says_why_after_the_tool_message() {
+    fn a_machine_failure_resolves_to_its_reason() {
         let error = Failed::machine("gpu is offline, command not sent").into_tool_error("Unable to read gpu:/x");
-        assert_eq!(error.message, "Unable to read gpu:/x: gpu is offline, command not sent");
+        assert_eq!(error.message, "Unable to read gpu:/x");
         let session = error.to_session_error();
         assert_eq!((session.kind.as_str(), session.message.as_str()), ("tool.execution", "gpu is offline, command not sent"));
         let refused = Failed { message: "EACCES".into(), machine: false }.into_tool_error("Unable to read gpu:/x");
-        assert_eq!(refused.message, "Unable to read gpu:/x");
-        assert_eq!(crate::environment::with_reason("", "why"), "why");
-        assert_eq!(crate::environment::with_reason("Unable to read x", ""), "Unable to read x");
+        let session = refused.to_session_error();
+        assert_eq!((session.kind.as_str(), session.message.as_str()), ("tool.execution", "Unable to read gpu:/x"));
     }
 
     /// `machine-path.test.ts`: only text the model typed, on this server's own Location, can name an environment.

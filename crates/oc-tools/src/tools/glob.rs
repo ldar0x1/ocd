@@ -107,7 +107,8 @@ impl Tool for GlobTool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ToolError::new(format!("Search path does not exist: {shown}")));
             }
-            Err(e) => return Err(ToolError::with_cause(leaf, ErrorCause::Error(e.to_string()))),
+            // `Environment.Failed` has no message: the session shows the tool's.
+            Err(_) => return Err(ToolError::with_cause(leaf, ErrorCause::Error(String::new()))),
         }
         let root = target.absolute.clone();
         let limit = input.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
