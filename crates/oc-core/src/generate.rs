@@ -132,10 +132,10 @@ pub struct SessionGenerated {
     pub output: Option<Value>,
 }
 
-/// The forced tool a request with an output schema answers through (`SessionGenerate.OUTPUT_TOOL`).
+/// The forced tool a request with an output schema answers through (`OUTPUT_TOOL` in `core/generate.ts`).
 pub const OUTPUT_TOOL: &str = "respond";
 
-/// A `SessionGenerate.generate` input with `history: false`: only `system` and `prompt` are sent, not the session's
+/// Code Mode's `llm()` input ([`Engine::session_llm`]): only `system` and `prompt` are sent, not the session's
 /// instructions or messages.
 #[derive(Debug, Clone, Default)]
 pub struct Stateless {
@@ -160,6 +160,78 @@ fn tool_choice_rejected(error: &AIError) -> bool {
         }
         _ => false,
     }
+}
+
+/// `Generate.text`'s input: the prompt, the caller's system text and an optional output schema.
+#[derive(Debug, Clone, Default)]
+pub struct TextInput {
+    pub prompt: String,
+    /// Sent as the only system part; without it the request has none.
+    pub system: Option<String>,
+    /// A JSON Schema with an object root: the model must answer by calling [`OUTPUT_TOOL`].
+    pub output: Option<Value>,
+}
+
+/// What [`text`] returns: the answer, the output tool's arguments (not yet checked) and the provider's usage.
+#[derive(Debug, Clone, Default)]
+pub struct TextResult {
+    pub text: String,
+    pub output: Option<Value>,
+    pub usage: Option<oc_ai::Usage>,
+}
+
+/// The base request of `Generate.text` (2.6.7, #73209), as `ai.request` builds it: the caller's system text exactly as
+/// given (no identity, model-family or session instructions), the prompt as the only message, no tools but the
+/// forced output tool, no cache policy or affinity of its own, and a fresh `x-opencode-session` (gateways require
+/// session attribution even for a stateless call; no Session is stored).
+///
+/// Provider plugins that care about a stateless call read only this request: the local agent CLI provider takes a
+/// non-primary request's system messages as its whole prompt (its bridge's `utility`), which is where
+/// 2.6.7's "stateless llm() keeps caller system prompts" (#73127, batch S14) applies.
+pub fn text_request(model: oc_ai::LanguageModel, input: &TextInput) -> LLMRequest {
+    let mut req = LLMRequest::new(model);
+    req.system = input.system.iter().map(|text| oc_ai::types::SystemPart::text(text.clone())).collect();
+    req.messages = vec![LlmMessage::new(Role::User, vec![ContentPart::text(input.prompt.clone())])];
+    if let Some(schema) = &input.output {
+        req.tools = vec![oc_ai::types::ToolEntry::Tool(oc_ai::types::ToolDefinition::new(
+            OUTPUT_TOOL,
+            "Return your answer by calling this tool.",
+            schema.clone(),
+        ))];
+        req.tool_choice = Some(oc_ai::types::ToolChoice::named(OUTPUT_TOOL));
+    }
+    let mut headers = indexmap::IndexMap::new();
+    headers.insert("x-opencode-session".to_string(), oc_schema::id::session());
+    req.http = Some(oc_ai::types::HttpOptions { headers: Some(headers), ..Default::default() });
+    req
+}
+
+/// `Generate.text`: sends a [`text_request`] (perhaps prepared by provider hooks, with their `http` middleware), retried
+/// only when the provider clearly did not run it (`ModelRetry.retryOneShot`). With `output`, a provider that rejects a
+/// named `tool_choice` (#45953) is asked once more with `auto` and a line asking for the output tool.
+pub async fn text(client: &oc_ai::Client, req: LLMRequest, http: Option<Arc<dyn oc_ai::route::transport::HttpHook>>, output: bool) -> Result<TextResult, AIError> {
+    let send = |req: LLMRequest| {
+        let http = http.clone();
+        crate::retry::one_shot(move || client.generate_with(req.clone(), CancellationToken::new(), http.clone()))
+    };
+    let response = match send(req.clone()).await {
+        Err(error) if output && tool_choice_rejected(&error) => {
+            let mut fallback = req;
+            fallback.tool_choice = Some(oc_ai::types::ToolChoice::from_str("auto"));
+            fallback.system.push(oc_ai::types::SystemPart::text(format!("Return your answer by calling the `{OUTPUT_TOOL}` tool.")));
+            send(fallback).await?
+        }
+        other => other?,
+    };
+    let call = output
+        .then(|| {
+            response.tool_calls().into_iter().find_map(|event| match event {
+                oc_ai::LLMEvent::ToolCall { name, input, .. } if name == OUTPUT_TOOL => Some(input.clone()),
+                _ => None,
+            })
+        })
+        .flatten();
+    Ok(TextResult { text: response.text(), output: call, usage: response.usage })
 }
 
 impl Engine {
@@ -206,10 +278,11 @@ impl Engine {
         Ok(SessionGenerated { text: response.text(), cost, tokens, output: None })
     }
 
-    /// `SessionGenerate.generate` with `history: false` (Code Mode's `llm()`): the session's model (or `model`), no
-    /// tools but the output tool, and no history. It skips the session's tool snapshot and instructions, so parallel
-    /// calls stay cheap. Usage is recorded on the session with source `generate`.
-    pub async fn session_generate_stateless(self: &Arc<Self>, session_id: &str, input: Stateless) -> anyhow::Result<SessionGenerated> {
+    /// Code Mode's `llm()` (2.6.7, #73209): a stateless [`text`] call with the session's model (or `model`). The request
+    /// carries only the caller's `system` text and the prompt, a fresh `x-opencode-session` and no affinity; only the
+    /// provider routing and HTTP hooks run ([`crate::plugin_request::provider`], scoped to the session), not the
+    /// session prompt hooks. Usage is recorded on the session with source `generate`.
+    pub async fn session_llm(self: &Arc<Self>, session_id: &str, input: Stateless) -> anyhow::Result<SessionGenerated> {
         let session = self.app.sessions.get(session_id)?;
         let location = self.location(&session.location.directory).await?;
         self.app.plugins.await_activation(&location.key).await;
@@ -236,73 +309,35 @@ impl Engine {
                 crate::errors::StepFailed(oc_schema::types::SessionError::new(kind, e.to_string()))
             })?;
         crate::thinking_signature::apply(&mut resolved);
-        let system = agents.select(Some(&agent_id)).and_then(|agent| agent.system.clone());
-        let mut req = LLMRequest::new(resolved.language_model.clone());
-        // The `generate` hooks: the identity and model-family prompt plugins shape the system text; the tool hooks
-        // find nothing to change with only the output tool.
-        let tools: &[&str] = if input.output.is_some() { &[OUTPUT_TOOL] } else { &[] };
-        let identity = crate::prompt::ModelIdentity::of(&resolved.model);
-        req.system = crate::prompt::stateless_parts(input.system.as_deref(), system.is_some(), tools, &identity)
-            .into_iter()
-            .map(oc_ai::types::SystemPart::text)
-            .collect();
-        req.messages = vec![LlmMessage::user_text(input.prompt.clone())];
-        if let Some(schema) = &input.output {
-            req.tools = vec![oc_ai::types::ToolEntry::Tool(oc_ai::types::ToolDefinition::new(
-                OUTPUT_TOOL,
-                "Return your answer by calling this tool.",
-                schema.clone(),
-            ))];
-            req.tool_choice = Some(oc_ai::types::ToolChoice::named(OUTPUT_TOOL));
-        }
-        self.session_http(&session, &mut req);
-        req.cache = crate::runner::request_cache(&resolved);
-        let shaped = crate::plugin_request::shape(
+        let text_input = TextInput { prompt: input.prompt, system: input.system, output: input.output };
+        let mut req = text_request(resolved.language_model.clone(), &text_input);
+        // Providers need the parent ID for auth and routing. Keep it out of the stateless request headers.
+        let http = crate::plugin_request::provider(
             &self.app.plugins,
             &location.key,
             kind,
             session_id,
             &agent_id,
             &resolved.model_ref(),
+            &session.project_id,
+            &self.app.version,
             &mut req,
-            None,
-            system.as_deref(),
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        tracing::info!(sessionID = session_id, providerID = %resolved.model.provider_id, modelID = %resolved.model.id, "sending session generation request");
-        let send = |req: LLMRequest| {
-            let http = shaped.http.clone();
-            crate::retry::buffered(move || self.client.generate_with(req.clone(), CancellationToken::new(), http.clone()))
-        };
-        let response = match send(req.clone()).await {
-            // Fall back once to "auto" with only the output tool offered, nudging the model to call it.
-            Err(error) if input.output.is_some() && tool_choice_rejected(&error) => {
-                let mut fallback = req;
-                fallback.tool_choice = Some(oc_ai::types::ToolChoice::from_str("auto"));
-                fallback.system.push(oc_ai::types::SystemPart::text(format!("Return your answer by calling the `{OUTPUT_TOOL}` tool.")));
-                send(fallback).await?
-            }
-            other => other?,
-        };
-        let (cost, tokens) = crate::usage::record(response.usage.as_ref(), &crate::usage::costs(&resolved));
+        let result = text(&self.client, req, http, text_input.output.is_some()).await?;
+        let (cost, tokens) = crate::usage::record(result.usage.as_ref(), &crate::usage::costs(&resolved));
         self.app.bus.commit_one(oc_schema::event::SessionEvent::UsageRecorded {
             session_id: session_id.to_string(),
             source: "generate".into(),
             cost,
-            tokens,
+            tokens: tokens.clone(),
         })?;
-        let output = input.output.as_ref().and_then(|_| {
-            response.tool_calls().into_iter().find_map(|event| match event {
-                oc_ai::LLMEvent::ToolCall { name, input, .. } if name == OUTPUT_TOOL => Some(input.clone()),
-                _ => None,
-            })
-        });
-        Ok(SessionGenerated { text: response.text(), cost, tokens, output })
+        Ok(SessionGenerated { text: result.text, cost, tokens, output: result.output })
     }
 
-    /// `Generate.text`: a one-off prompt against `model` or the default model, retried only when the
-    /// provider clearly did not run it (`ModelRetry.retryOneShot`).
+    /// `Generate.text` (the `generate.text` operation): a one-off prompt against `model` or the default model, retried
+    /// only when the provider clearly did not run it (`ModelRetry.retryOneShot`). No hooks run.
     pub async fn generate_text(self: &Arc<Self>, directory: &str, prompt: &str, model: Option<ModelRef>) -> Result<String, GenerateError> {
         let location = self.location(directory).await.map_err(|e| GenerateError::Unavailable { message: e.to_string(), service: None })?;
         let catalog = self.models.catalog_at(&location.entries, Some(&location.key)).await.map_err(|e| GenerateError::Unavailable { message: e.to_string(), service: None })?;
@@ -327,16 +362,9 @@ impl Engine {
                 None => GenerateError::Unavailable { message: e.to_string(), service: Some(r.provider_id.clone()) },
             }
         })?;
-        let mut req = LLMRequest::new(resolved.language_model.clone());
-        req.messages = vec![LlmMessage::new(Role::User, vec![ContentPart::text(prompt)])];
-        let mut headers = indexmap::IndexMap::new();
-        // Gateways require session attribution even for a stateless call; no Session is stored.
-        headers.insert("x-opencode-session".to_string(), oc_schema::id::session());
-        req.http = Some(oc_ai::types::HttpOptions { headers: Some(headers), ..Default::default() });
-        let response = crate::retry::one_shot(|| self.client.generate(req.clone(), CancellationToken::new()))
-            .await
-            .map_err(|e| provider_error(&r, &e))?;
-        Ok(response.text())
+        let req = text_request(resolved.language_model.clone(), &TextInput { prompt: prompt.to_string(), system: None, output: None });
+        let response = text(&self.client, req, None, false).await.map_err(|e| provider_error(&r, &e))?;
+        Ok(response.text)
     }
 
     /// `ModelResolver.resolveImage` / `resolveDecision` / `resolveVideo` at `directory`'s location: an enabled model of that type by

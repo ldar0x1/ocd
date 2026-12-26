@@ -62,18 +62,6 @@ pub fn system_parts(agent_system: Option<&str>, tools: &[&str], model: &ModelIde
     [base, identity(model), baseline.to_string(), guidance].into_iter().filter(|p| !p.is_empty()).collect()
 }
 
-/// The system parts of a request without history (Code Mode's `llm()`, `SessionGenerate` with `history: false`):
-/// the caller's `system` text, which the model-family hooks rewrite when the agent has no system prompt of its own
-/// (`OptimizePlugin` changes `event.system[0]` only when there is one), then the identity inserted at index 1.
-pub fn stateless_parts(system: Option<&str>, agent_system: bool, tools: &[&str], model: &ModelIdentity) -> Vec<String> {
-    let mut parts: Vec<String> = system.map(|s| s.to_string()).into_iter().collect();
-    if !agent_system && let Some(first) = parts.first_mut() {
-        *first = family(std::mem::take(first), tools, model);
-    }
-    parts.insert(parts.len().min(1), identity(model));
-    parts
-}
-
 /// `IdentityPlugin.identity`.
 fn identity(model: &ModelIdentity) -> String {
     identity_text(model.name, model.provider_id, model.id)
@@ -949,19 +937,6 @@ mod tests {
 
     /// `generate` hooks on a request without history (`llm()`): the identity goes second, or alone, and the
     /// family prompt rewrites the caller's system text only when the agent has none.
-    #[test]
-    fn stateless_system() {
-        let mock = ModelIdentity { id: "m1", name: "Mock One", provider_id: "mock", family: None };
-        let identity = "# Your Model\n- Name: Mock One\n- Provider ID: mock\n- Model ID: m1";
-        assert_eq!(stateless_parts(Some("Be brief."), false, &["respond"], &mock), ["Be brief.", identity]);
-        assert_eq!(stateless_parts(None, false, &[], &mock), [identity]);
-        let claude = ModelIdentity { id: "claude-sonnet", name: "Claude", provider_id: "anthropic", family: None };
-        let parts = stateless_parts(Some("Be brief."), false, &[], &claude);
-        assert_eq!(parts[0], format!("Be brief.\n\n{}", render(ANTHROPIC, &[])));
-        assert_eq!(stateless_parts(Some("Be brief."), true, &[], &claude)[0], "Be brief.");
-        assert_eq!(stateless_parts(None, false, &[], &claude).len(), 1);
-    }
-
     /// optimize.test.ts "matches Kimi by models.dev family and falls back to the id only without one" (2.6.4, #70123).
     #[test]
     fn matches_kimi_by_family_then_by_id_or_name() {

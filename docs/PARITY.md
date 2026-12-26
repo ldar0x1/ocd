@@ -31,7 +31,7 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
 python3 scripts/parity.py -q                # everything (about 3 hours; split it with --group to run shards side by side)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246 foundation251 instructions251 ai251 catalog251 config251 mcp251 copilot251 claude251 google251 codemode251 speeds251 mcpapps251 repl251 artifact251 identities251 litellm251 foundation264 tools264 language264 codemode264 catalog264 web264 ai264 server264 automation264 gateway264 session264 project264 fcm264 media264 optin264 cli264 speech264 repl264 join264 asset264 mcp264 agentcli264 cmjoin264 gatewayopt264 persistent264 kimi264 foundation267 mcpauth267 run267 catalog267 gui267 tools267 doorbell267 runner267 errors267 litellm267 restart267
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246 foundation251 instructions251 ai251 catalog251 config251 mcp251 copilot251 claude251 google251 codemode251 speeds251 mcpapps251 repl251 artifact251 identities251 litellm251 foundation264 tools264 language264 codemode264 catalog264 web264 ai264 server264 automation264 gateway264 session264 project264 fcm264 media264 optin264 cli264 speech264 repl264 join264 asset264 mcp264 agentcli264 cmjoin264 gatewayopt264 persistent264 kimi264 foundation267 mcpauth267 run267 catalog267 gui267 tools267 doorbell267 runner267 errors267 litellm267 restart267 cma267
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -133,7 +133,7 @@ are also 2.4.5's. The replay corpora above stay as recorded (2.2.2, 2.3.0, 2.3.1
 to theirs, and the records whose result a later version changed are in the skip lists, most of them naming the
 2.4.5 recording that holds the new result.
 
-## Scenarios (627)
+## Scenarios (628)
 
 | group | scenarios |
 |---|---|
@@ -284,6 +284,23 @@ providers with `canonical: "litellm"` without `litellm_gateways` and with it nam
 gateway's integration, sign-in, catalog and prompt; removing the sign-in through the global location revokes nothing
 in either, as that location has no such gateway). Rerun against the 2.6.7 binary, `litellm251` (4) and `gateway264`
 (3) stay identical.
+| cma267 | 2.6.7's stateless Code Mode `llm()` (#73209), opt-in `codemode_agents`, against the 2.6.7 binary (`scripts/parity/cma267.py`, with the `llm267-plugin` fixture: a `generate` hook adding system text, a `model.request` hook routing `generate` requests and reporting what it saw, an `http.request` hook marking the wire request): `cma267_llm_request`, three `llm()` calls (with system text, without, and with a schema): each request's system and other messages, tools and tool choice, cache keys, whether its `x-opencode-session` looks like a session ID, is the parent's or repeats another call's, the affinity headers it carries, the User-Agent (version normalised), whether `x-opencode-project` is the parent's project, `x-opencode-client`, the hooks' marks and what `model.request` saw (scope and header names); then the parent's `session.usage.recorded` events and input tokens |
+
+## Results
+
+**2.6.7 stateless Code Mode `llm()` and the question-tool revert (batch S5 of the 2.6.7 catch-up; debug build,
+2026-12-26):** against the official 2.6.7 binary, the new `cma267` group is **1 of 1 identical**: three `llm()` requests
+with only the caller's system text (none without one, and not the `generate` hook's), a fresh `x-opencode-session` per
+call that isn't the parent's, no affinity or session-ID headers and no cache key, the client headers after the session
+header as `model.request` sees them (scoped to the parent session and its agent), the `http.request` hook's mark, and
+the usage recorded on the parent as `generate`. Against the 2.6.4 binary every request differs (the identity and the
+hook's system text, the parent's session headers). Rerun against the 2.6.7 binary, the groups that record the system or
+plan prompt and the Code Mode agents groups: `cma245` 5 of 6 (`cma245_script_end` as before), `cma246` (3),
+`cmjoin264` (3), `project264` (2), `instructions251` (3), `kimi264`, `s243_plan_instructions`, `loop_llm_request`,
+`readonly_instructions` and `plugin_hooks` identical; `session225` 9 of 10: `session225_reasoning_switch` and
+`session225_reasoning_interrupted`, which differed in 2.6.7's system prompt (ocd still sent 2.6.4's question-tool
+line), are now identical, and `session225_tool_misses` differs only in the order of a step's `session.usage.updated`
+against its shell's `experimental.job.updated`, as noted for S2.
 
 **2.6.7 Code Mode and tool fixes (batch S7 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official
 2.6.7 binary, the new `tools267` group is **5 of 5 identical**: `read`'s `limit` with `exclusiveMinimum: 0` in the

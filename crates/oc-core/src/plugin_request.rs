@@ -688,6 +688,43 @@ fn last_prompt(plugins: &Arc<Plugins>, session_id: &str) -> (String, bool) {
         .unwrap_or_default()
 }
 
+/// The client headers every model request carries (`SessionModelRequest.provider`, 2.6.7 #73209): `App.useragent`
+/// (opencode/<channel>/<version>/<app name>), the project and the client. The `model.request` hooks see them after
+/// the request's own headers.
+pub(crate) fn client_headers(version: &str, project_id: &str) -> [(String, String); 3] {
+    [
+        ("User-Agent".into(), format!("opencode/{}/{version}/{}", oc_util::version::CHANNEL, oc_util::version::ARTIFACT)),
+        ("x-opencode-project".into(), project_id.to_string()),
+        ("x-opencode-client".into(), oc_util::version::ARTIFACT.into()),
+    ]
+}
+
+/// `SessionModelRequest.provider` (2.6.7, #73209): provider routing and the HTTP hooks for a prepared request,
+/// without the prompt hooks (`context`, `generate`, ...) that would change its prompt. The request's headers gain the
+/// [`client_headers`], then the `model.request` hooks (built-in provider plugins first) may change them and the base
+/// URL. Returns the `http.*` middleware, when a plugin registered either hook. Code Mode's stateless `llm()` uses it
+/// with the parent session's id, agent and project as the hooks' scope.
+#[allow(clippy::too_many_arguments)]
+pub async fn provider(
+    plugins: &Arc<Plugins>,
+    key: &str,
+    kind: Kind,
+    session_id: &str,
+    agent: &str,
+    model: &ModelRef,
+    project_id: &str,
+    version: &str,
+    req: &mut LLMRequest,
+) -> Result<Option<Arc<dyn HttpHook>>, HookError> {
+    let mut http = req.http.clone().unwrap_or_default();
+    let mut headers = http.headers.clone().unwrap_or_default();
+    headers.extend(client_headers(version, project_id));
+    http.headers = Some(headers);
+    req.http = Some(http);
+    model_request(plugins, key, kind, session_id, agent, model, req).await?;
+    Ok(http_hooks(plugins, key, kind, session_id, agent, model))
+}
+
 /// `session.model.request`: the hook may change the base URL and the headers.
 pub async fn model_request(
     plugins: &Arc<Plugins>,

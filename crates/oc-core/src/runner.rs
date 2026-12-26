@@ -1471,14 +1471,9 @@ impl Engine {
         if let Some(p) = &s.parent_id {
             headers.insert("x-parent-session-id".into(), p.clone());
         }
-        // `App.useragent`: opencode/<channel>/<version>/<app name> (core/src/app.ts).
-        headers.insert(
-            "User-Agent".into(),
-            format!("opencode/{}/{}/{}", oc_util::version::CHANNEL, self.app.version, oc_util::version::ARTIFACT),
-        );
-        headers.insert("x-opencode-project".into(), s.project_id.clone());
         headers.insert("x-opencode-session".into(), affinity.clone());
-        headers.insert("x-opencode-client".into(), oc_util::version::ARTIFACT.into());
+        // The client headers follow the session's own, as the `model.request` hooks see them (2.6.7, #73209).
+        headers.extend(crate::plugin_request::client_headers(&self.app.version, &s.project_id));
         req.http = Some(HttpOptions { headers: Some(headers), ..Default::default() });
         let re = regex::Regex::new(r"^ses_[0-9a-f]{64}$").unwrap();
         req.prompt_cache_key = Some(if re.is_match(&affinity) { affinity[4..].to_string() } else { affinity });

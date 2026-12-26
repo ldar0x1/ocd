@@ -64,9 +64,9 @@ fn tool_names(body: &Value) -> Vec<String> {
     body["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect()
 }
 
-/// Every request a session sent, in order.
+/// Every model request by its `x-opencode-session-id`, and the stateless `llm()` requests with their headers.
 #[derive(Default)]
-struct Recorded(Mutex<Vec<(String, Value)>>);
+struct Recorded(Mutex<Vec<(String, Value)>>, Mutex<Vec<(HashMap<String, String>, Value)>>);
 
 impl Recorded {
     fn of(&self, session: &str) -> Vec<Value> {
@@ -175,10 +175,30 @@ async fn codemode_agents_end_to_end() {
                 recorded.0.lock().push((session, body.clone()));
                 let user = last_user(&body);
                 let after_tool = last_role(&body) == "tool";
-                // llm(): one forced `respond` call.
+                // llm(): one forced `respond` call, or plain text without a schema; 42 input tokens each.
+                let stateless = !headers.contains_key("x-opencode-session-id");
+                if stateless {
+                    let seen = headers.iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())).collect();
+                    recorded.1.lock().push((seen, body.clone()));
+                }
+                // A gateway that only takes `tool_choice: auto` rejects the named choice.
+                if tool_names(&body) == ["respond"] && user.contains("FALLBACK") {
+                    if body["tool_choice"] != json!("auto") {
+                        let error = json!({"error": {"message": "Only tool_choice: auto is supported by this gateway", "type": "invalid_request_error"}});
+                        return Response::builder().status(400).header("content-type", "application/json").body(Body::from(error.to_string())).unwrap();
+                    }
+                    return sse(&tool_call("r-auto", "respond", json!({"ok": true})));
+                }
                 if tool_names(&body) == ["respond"] {
                     let answer = if user.contains("Your previous answer did not match") { json!({"k": "ok"}) } else { json!({"k": 1}) };
-                    return sse(&tool_call("r1", "respond", answer));
+                    let mut chunks = tool_call("r1", "respond", answer);
+                    chunks[2]["usage"] = json!({"prompt_tokens": 42, "completion_tokens": 1, "total_tokens": 43});
+                    return sse(&chunks);
+                }
+                if stateless && user.contains("PLAIN") {
+                    let mut chunks = text(if user.contains("Save crashes") { "bug" } else { "ok" });
+                    chunks[1]["usage"] = json!({"prompt_tokens": 42, "completion_tokens": 1, "total_tokens": 43});
+                    return sse(&chunks);
                 }
                 if user.contains("You are a subagent started by a Code Mode script") || user.contains("structured_output") {
                     // The first answer misses the schema, and the reminder turn fails.
@@ -331,6 +351,8 @@ async fn codemode_agents_end_to_end() {
     assert!(out.contains("function,function,function,undefined,0,1,1,start"), "{out}");
     let first = &recorded.of(&s_on.id)[0];
     assert!(first.to_string().contains("## agent(), agent.start() and llm() in Code Mode"));
+    // agents.test.ts (2.6.7): the guide's worker lifetime text.
+    assert!(first.to_string().contains("A worker belongs to the script that started it"));
     assert!(!tool_names(first).contains(&"structured_output".to_string()));
 
     // Argument checks fail the call with upstream's messages.
@@ -461,7 +483,40 @@ return JSON.stringify([a.status, a.reason?.message ?? null, b.status, b.value ??
     let prompts = user_texts(&app, &child).into_iter().filter(|t| t.contains("INTERRUPT task")).count();
     assert_eq!(prompts, 1, "the interrupt is not retried");
 
+    // ---- llm() (codemode-agents-e2e.test.ts, 2.6.7 #73209) "keeps provider routing and usage without running session
+    // prompt hooks": only the caller's system text (none without one), a fresh session header, no affinity, the client
+    // headers, and usage recorded on the parent as `generate`.
+    let before = app.sessions.get(&s_on.id).unwrap().tokens.input;
+    recorded.1.lock().clear();
+    let out = run(s_on.id.clone(), "plain", r#"return JSON.stringify([await llm("PLAIN Save crashes.", { system: "Classify the issue." }), await llm("PLAIN Say ok")])"#).await;
+    assert!(out.contains(r#"["bug","ok"]"#), "{out}");
+    let calls = recorded.1.lock().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let systems: Vec<Vec<String>> = calls
+        .iter()
+        .map(|(_, b)| b["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "system").map(content).collect())
+        .collect();
+    assert_eq!(systems, [vec!["Classify the issue.".to_string()], vec![]]);
+    let ids: Vec<&str> = calls.iter().map(|(h, _)| h.get("x-opencode-session").map(String::as_str).unwrap_or_default()).collect();
+    assert!(!ids.contains(&s_on.id.as_str()), "{ids:?}");
+    assert_ne!(ids[0], ids[1]);
+    for (headers, body) in &calls {
+        assert_eq!(body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").count(), 1, "{body}");
+        assert!(body.get("tools").is_none_or(|t| t.as_array().is_some_and(|t| t.is_empty())), "{body}");
+        assert!(body.get("prompt_cache_key").is_none(), "{body}");
+        assert!(headers["x-opencode-session"].starts_with("ses_"), "{headers:?}");
+        assert!(headers["user-agent"].starts_with("opencode/"), "{headers:?}");
+        assert_eq!(headers["x-opencode-project"], s_on.project_id, "{headers:?}");
+        assert_eq!(headers["x-opencode-client"], "cli", "{headers:?}");
+        for affinity in ["x-opencode-session-id", "x-opencode-parent-session-id", "x-session-affinity", "x-session-id", "x-parent-session-id"] {
+            assert!(!headers.contains_key(affinity), "{affinity}: {headers:?}");
+        }
+    }
+    // The two llm() calls, plus the main session's two turns.
+    assert_eq!(app.sessions.get(&s_on.id).unwrap().tokens.input - before, 42 * 2 + 10 * 2);
+
     // ---- llm(): no tools but `respond`, no history, and asked again with what was wrong.
+    recorded.1.lock().clear();
     let out = run(
         s_on.id.clone(),
         "llm",
@@ -470,17 +525,33 @@ return JSON.stringify(r)"#,
     )
     .await;
     assert!(out.contains(r#"{"k":"ok"}"#), "{out}");
-    let calls: Vec<Value> = recorded.of(&s_on.id).into_iter().filter(|b| tool_names(b) == ["respond"]).collect();
+    let calls: Vec<Value> = recorded.1.lock().iter().map(|(_, b)| b.clone()).filter(|b| tool_names(b) == ["respond"]).collect();
     assert_eq!(calls.len(), 2);
     for call in &calls {
         assert_eq!(call["tool_choice"], json!({"type": "function", "function": {"name": "respond"}}));
         let roles: Vec<&str> = call["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["system", "user"], "only the system text and the prompt");
-        // The `generate` hooks add the identity after the caller's system text.
-        assert_eq!(content(&call["messages"][0]), "Be brief.\n# Your Model\n- Name: Mock One\n- Provider ID: mock\n- Model ID: m1");
+        // Only the caller's system text: no identity or model-family text (2.6.7).
+        assert_eq!(content(&call["messages"][0]), "Be brief.");
     }
     assert_eq!(content(&calls[0]["messages"][1]), "CLASSIFY this");
     assert!(content(&calls[1]["messages"][1]).starts_with("CLASSIFY this\n\nYour previous answer did not match the required schema:\n- k: "));
+
+    // ---- "falls back to toolChoice auto when a provider rejects named tool_choice"
+    recorded.1.lock().clear();
+    let out = run(
+        s_on.id.clone(),
+        "fallback",
+        r#"return JSON.stringify(await llm("FALLBACK Say ok", { schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }))"#,
+    )
+    .await;
+    assert!(out.contains(r#"{"ok":true}"#), "{out}");
+    let calls: Vec<Value> = recorded.1.lock().iter().map(|(_, b)| b.clone()).filter(|b| tool_names(b) == ["respond"]).collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["tool_choice"], json!({"type": "function", "function": {"name": "respond"}}));
+    assert_eq!(calls[1]["tool_choice"], json!("auto"));
+    let last = calls[1]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "system").map(content).collect::<Vec<_>>();
+    assert_eq!(last, ["Return your answer by calling the `respond` tool."]);
 
     // ---- A durable `agent()` call the script never yields after starts nothing, as in 2.4.5.
     let before = children(&app, &s_on.id);
