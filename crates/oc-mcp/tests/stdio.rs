@@ -588,6 +588,7 @@ async fn stdio_handshake_declares_capabilities() {
             args: vec!["fake_stdio_server_entry".into(), "--exact".into(), "--nocapture".into()],
             cwd: dir.path().to_path_buf(),
             environment: env,
+            isolated: false,
         },
         tx,
     );
@@ -700,6 +701,7 @@ async fn framing(mode: &str) -> (Vec<Value>, Vec<String>) {
             args: vec!["fake_framing_server_entry".into(), "--exact".into(), "--nocapture".into()],
             cwd: dir.path().to_path_buf(),
             environment: env,
+            isolated: false,
         },
         tx,
     );

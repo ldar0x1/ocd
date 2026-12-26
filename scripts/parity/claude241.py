@@ -38,7 +38,9 @@ def _folders(ctx, log):
             if entry["event"] != "spawn":
                 continue
             argv = entry["argv"]
-            kind = "search" if "--tools=WebSearch" in argv else "chat" if "--include-partial-messages" in argv else "check"
+            # A web search is `claude ... mcp serve` since 2.6.7, a one-off `claude` with only WebSearch before
+            search = argv[-2:] == ["mcp", "serve"] or "--tools=WebSearch" in argv
+            kind = "search" if search else "chat" if "--include-partial-messages" in argv else "check"
             out.append([kind, entry["env"].get("CLAUDE_CONFIG_DIR")])
     ctx.rec(FOLDERS_LABEL, out)
 
@@ -195,15 +197,15 @@ def claude_renamed_models(ctx):
 
 @scenario("claude241")
 def claude_websearch(ctx):
-    """#65704: Claude Agent is a web search provider only while connected (never the default): a query runs a
-    one-off `claude` with only WebSearch (haiku, thinking off, two turns, no transcript, outside the project, the
-    provider's gateway settings), and the results carry Claude's summary on the first link."""
+    """#65704: Claude Agent is a web search provider only while connected (never the default): a query calls Claude
+    Code's WebSearch (on one `claude --setting-sources= mcp serve` since 2.6.7: haiku, its own folder under the cache,
+    the provider's gateway settings), and the results carry Claude's summary on the first link; a refused search and
+    one that found only a note."""
     output = {"query": "Node.js release schedule", "results": [
         {"tool_use_id": "srv_1", "content": [
             {"title": "Evolving the Node.js Release Schedule", "url": "https://nodejs.org/blog/announcements/evolving"},
             {"title": "Node.js Releases", "url": "https://nodejs.org/en/about/releases/"}]},
         "Node.js is changing its release schedule.", "  ", "Every release becomes LTS."]}
-    # The relay closes `claude` as soon as the results arrive; the stand-in then waits for its input to end.
     log = _setup(ctx, {"turns": [[{"websearch": output}, {"hold": True}],
                                  LIMIT, [{"text": "I know this one."}]]},
                  provider={"settings": {"baseURL": "http://127.0.0.1:9/gateway"}})

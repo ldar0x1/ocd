@@ -169,7 +169,7 @@ pub fn short(name: &str) -> String {
     format!("{cut}_{}", &hash[..10])
 }
 
-fn tool_name(tool: &Value) -> &str {
+pub(crate) fn tool_name(tool: &Value) -> &str {
     tool.get("name").and_then(Value::as_str).unwrap_or_default()
 }
 

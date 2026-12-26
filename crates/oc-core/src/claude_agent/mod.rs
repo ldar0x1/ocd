@@ -664,7 +664,6 @@ impl Location {
             system: process::SystemPrompt::Default,
             hooks: None,
             tools: None,
-            web_search: false,
         };
         let next = match probe::run(options).await {
             Ok(probe) => State::Ready(probe, config_dir),

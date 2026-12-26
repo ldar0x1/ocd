@@ -291,7 +291,6 @@ async fn probe_reports_version_account_and_context_windows() {
         system: SystemPrompt::Default,
         hooks: None,
         tools: None,
-        web_search: false,
     };
     let result = probe::run(options).await.unwrap();
     assert_eq!(result.version.as_deref(), Some("2.1.302"));
@@ -365,7 +364,6 @@ async fn logged_out_and_old_versions() {
         system: SystemPrompt::Default,
         hooks: None,
         tools: None,
-        web_search: false,
     };
     // An old Claude Code still lists its models (no context discovery before 2.1.257).
     let result = probe::run(options).await.unwrap();
@@ -500,6 +498,44 @@ async fn tool_calls_park_the_turn_until_the_next_step() {
     registry.close().await;
 }
 
+/// tools.test.ts "a bare tool name and its MCP name both reach OpenCode once" (2.6.7 #73106): `initialize` aliases each
+/// offered tool's bare name to its MCP name, and a call the model wrote without the prefix is still OpenCode's.
+#[tokio::test]
+async fn a_bare_tool_name_reaches_opencode() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "turns": [[
+        { "tools": [{ "name": "read", "bare": true, "input": { "filePath": "a.txt" } }] },
+        { "text": "The marker is LEMON-IBIS." },
+    ]] }));
+    let ctx = context(&env, Arc::default(), Arc::default());
+    let registry = Registry::new();
+    let lookup = json!({ "type": "function", "name": "mcp.example/search", "inputSchema": { "type": "object" } });
+    let (first, parts) = request(Some("ses_b"), vec![user("Read a.txt")], vec![read_tool(), lookup]);
+    registry.run(&ctx, first, CancellationToken::new()).await.unwrap();
+    let init = &env.received()[0]["request"];
+    let short = oc_core::claude_agent::convert::short("mcp.example/search");
+    let mut aliases = serde_json::Map::new();
+    aliases.insert("read".into(), json!("mcp__opencode__read"));
+    aliases.insert(short.clone(), json!(format!("mcp__opencode__{short}")));
+    assert_eq!(init["toolAliases"], Value::Object(aliases));
+    let calls: Vec<Value> = parts.lock().iter().filter(|p| p["type"] == "tool-call").cloned().collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["toolName"], json!("read"));
+    assert_eq!(parts.lock().last().unwrap()["finishReason"]["unified"], json!("tool-calls"));
+    let id = calls[0]["toolCallId"].as_str().unwrap().to_string();
+    let prompt = vec![
+        user("Read a.txt"),
+        json!({ "role": "assistant", "content": [{ "type": "tool-call", "toolCallId": id, "toolName": "read", "input": { "filePath": "a.txt" } }] }),
+        json!({ "role": "tool", "content": [{ "type": "tool-result", "toolCallId": id, "toolName": "read", "output": { "type": "text", "value": "LEMON-IBIS" } }] }),
+    ];
+    let (second, parts) = request(Some("ses_b"), prompt, vec![read_tool()]);
+    tokio::time::timeout(Duration::from_secs(20), registry.run(&ctx, second, CancellationToken::new())).await.unwrap().unwrap();
+    assert_eq!(text(&parts), "The marker is LEMON-IBIS.");
+    registry.close().await;
+}
+
 #[tokio::test]
 async fn cancelling_interrupts_and_drains() {
     if standin().is_none() {
@@ -593,6 +629,7 @@ async fn side_calls_run_in_a_throwaway_process() {
     let argv = env.spawns()[0]["argv"].clone();
     assert!(argv.as_array().unwrap().contains(&json!("--no-session-persistence")));
     assert_eq!(env.received()[0]["request"]["systemPrompt"], json!(["Return only the requested output."]));
+    assert!(env.received()[0]["request"].get("toolAliases").is_none());
     // The process is stopped: interrupt, then stdin closes and it exits.
     for _ in 0..100 {
         if env.log().iter().any(|e| e["event"] == "exit") {
@@ -602,6 +639,39 @@ async fn side_calls_run_in_a_throwaway_process() {
     }
     assert!(env.log().iter().any(|e| e["event"] == "exit"));
     assert_eq!(env.received().last().unwrap()["request"]["subtype"], json!("interrupt"));
+}
+
+/// sessions.test.ts "standalone generation uses only the caller's prompt and optional output tool" (2.6.7 #73127), on
+/// the process side: a generation without a session runs in a throwaway process with only the caller's system text
+/// (`[""]` when there is none), and still offers its output tool.
+#[tokio::test]
+async fn a_standalone_generation_sends_only_the_callers_prompt() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "turns": [[{ "text": "Saved." }], [{ "text": "Saved." }]] }));
+    let ctx = context(&env, Arc::default(), Arc::default());
+    let registry = Registry::new();
+    let respond = json!({ "type": "function", "name": "respond", "inputSchema": { "type": "object" } });
+    for (system, tools) in [("You are a concise test assistant.", vec![respond]), ("", vec![])] {
+        let (mut call, _) = request(None, vec![user("Save crashes.")], tools);
+        call.system = SystemPrompt::Text(system.into());
+        registry.run(&ctx, call, CancellationToken::new()).await.unwrap();
+    }
+    let spawns = env.spawns();
+    assert_eq!(spawns.len(), 2);
+    for spawn in &spawns {
+        assert!(spawn["argv"].as_array().unwrap().contains(&json!("--no-session-persistence")));
+    }
+    let inits: Vec<Value> = env.received().into_iter().filter(|m| m["request"]["subtype"] == "initialize").map(|m| m["request"].clone()).collect();
+    assert_eq!(inits[0]["systemPrompt"], json!(["You are a concise test assistant."]));
+    assert!(inits[0].get("appendSystemPrompt").is_none());
+    assert_eq!(inits[0]["sdkMcpServers"], json!(["opencode"]));
+    assert_eq!(inits[1]["systemPrompt"], json!([""]));
+    assert!(inits[1].get("sdkMcpServers").is_none());
+    let users: Vec<Value> = env.received().into_iter().filter(|m| m["type"] == "user").collect();
+    assert_eq!(users[0]["message"]["content"], json!([{ "type": "text", "text": "Save crashes." }]));
+    registry.close().await;
 }
 
 #[tokio::test]
@@ -673,6 +743,40 @@ fn calls_to_tools_we_did_not_offer_are_left_to_claude_code() {
     assert_eq!(offered.last().unwrap()["finishReason"]["unified"], json!("tool-calls"));
     let unknown = first_tool_reply(tools(&["confirm"]));
     assert!(!unknown.iter().any(|p| p["type"] == "tool-call" || p["type"] == "finish"));
+}
+
+/// The recorded first reply, with its first call written as the bare name: resolving the aliases makes it OpenCode's,
+/// so both calls reach OpenCode once, under their own IDs.
+#[test]
+fn a_recorded_bare_tool_name_resolves_to_the_offered_tool() {
+    use oc_core::claude_agent::process::{resolve_aliases, tool_aliases};
+    let offered = tools(&["lookup", "confirm"]);
+    let aliases = tool_aliases(&offered);
+    assert_eq!(Value::Object(aliases.clone()), json!({ "lookup": "mcp__opencode__lookup", "confirm": "mcp__opencode__confirm" }));
+    let mut convert = Converter::new(offered);
+    let mut parts = vec![];
+    let mut first = None;
+    for mut message in claude_messages("tools") {
+        if message["type"] == "assistant" && first.is_none() {
+            message["message"]["content"][0]["name"] = json!("lookup");
+            first = message["message"]["content"][0]["id"].as_str().map(String::from);
+        }
+        resolve_aliases(&mut message, &aliases);
+        parts.extend(convert.convert(&message));
+        if message["type"] == "stream_event" && message["event"]["type"] == "message_stop" {
+            break;
+        }
+    }
+    let calls: Vec<&Value> = parts.iter().filter(|p| p["type"] == "tool-call").collect();
+    assert_eq!(calls.iter().map(|c| c["toolName"].as_str().unwrap()).collect::<Vec<_>>(), ["lookup", "lookup"]);
+    assert_eq!(calls[0]["toolCallId"].as_str(), first.as_deref());
+    // A subagent's message and names that are not aliases are left alone.
+    let mut nested = json!({ "type": "assistant", "parent_tool_use_id": "toolu_1", "message": { "content": [{ "type": "tool_use", "name": "lookup" }] } });
+    resolve_aliases(&mut nested, &aliases);
+    assert_eq!(nested["message"]["content"][0]["name"], json!("lookup"));
+    let mut own = json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "content": [{ "type": "tool_use", "name": "Bash" }] } });
+    resolve_aliases(&mut own, &aliases);
+    assert_eq!(own["message"]["content"][0]["name"], json!("Bash"));
 }
 
 #[test]
@@ -1217,63 +1321,194 @@ async fn the_default_folder_runs_without_naming_it() {
     registry.close().await;
 }
 
-// websearch.test.ts "searches in a claude with only WebSearch" (2.4.1), against the recorded exchange
-#[tokio::test]
-async fn the_web_search_relay_runs_claude_with_only_websearch() {
-    if standin().is_none() {
-        return;
+// ---------------------------------------------------------------------------------------------
+// Web search on one pooled `claude mcp serve` (2.6.7, `websearch.test.ts`)
+// ---------------------------------------------------------------------------------------------
+
+/// What Claude Code's WebSearch answers with: links, and Claude's notes on them.
+fn found_output() -> Value {
+    json!({ "results": [{ "content": [{ "title": "Releases", "url": "https://nodejs.org/releases" }] }, "Node.js 24 is the current LTS."] })
+}
+
+fn launch(env: &Env, connection: Vec<(String, String)>) -> websearch::Launch {
+    websearch::Launch {
+        executable: env.script.to_string_lossy().into_owned(),
+        process: env.env(),
+        connection,
+        cwd: env.dir.path().join("cache").join(websearch::FOLDER),
     }
-    let lines = recording("websearch");
-    let output = lines.iter().find_map(|l| l["message"].get("tool_use_result").cloned()).unwrap();
-    let env = Env::new(json!({ "turns": [[{ "websearch": output }, { "text": "Node.js moves to one release a year." }]] }));
-    let connection = vec![("ANTHROPIC_BASE_URL".to_string(), "https://gateway.example".to_string())];
-    let options = websearch::options(env.script.to_string_lossy().into_owned(), None, env.env(), &connection);
-    let found = websearch::search(options, "Node.js release schedule").await.unwrap();
-    assert!(found[0].title.as_deref().unwrap().starts_with("Summary of all results below, written by Claude"));
-    assert!(found[0].content.as_deref().unwrap().contains("Node.js"));
-    assert!(found.len() > 1);
-    let spawn = &env.spawns()[0];
-    let recorded_spawn = lines.iter().find(|l| l["from"] == "spawn").unwrap();
-    assert_eq!(spawn["argv"], recorded_spawn["args"]);
-    assert_eq!(spawn["env"]["ANTHROPIC_BASE_URL"], json!("https://gateway.example"));
-    // Compared as real paths: the temp folder can be a link (macOS) or a short name (Windows).
-    let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
-    assert_eq!(spawn["cwd"].as_str().map(PathBuf::from).map(real), Some(real(std::env::temp_dir())));
-    // The initialize request and the prompt, as the SDK writes them.
-    let sent: Vec<Value> = lines.iter().filter(|l| l["from"] == "sdk").map(|l| l["message"].clone()).collect();
-    let received = env.received();
-    assert_eq!(received[0]["request"], sent[0]["request"]);
-    assert_eq!(received[1], sent[1]);
-    // The process is closed as soon as the results arrive.
-    for _ in 0..200 {
-        if env.log().iter().any(|e| e["event"] == "exit") {
-            break;
+}
+
+/// Generous limits for a loaded machine, or the ones a test sets.
+fn timing(idle: u64, startup: u64, search: u64) -> websearch::Timing {
+    websearch::Timing { idle: Duration::from_secs(idle), startup: Duration::from_secs(startup), search: Duration::from_secs(search) }
+}
+
+/// The MCP requests the search processes received with this method.
+fn mcp_requests(env: &Env, method: &str) -> Vec<Value> {
+    env.received().into_iter().filter(|m| m["method"] == method).collect()
+}
+
+async fn eventually(check: impl Fn() -> bool) -> bool {
+    for _ in 0..400 {
+        if check() {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(env.log().iter().any(|e| e["event"] == "exit"));
+    check()
 }
 
+/// "is offered only while connected, and runs every search in one claude": two searches at once start one
+/// `claude --setting-sources= mcp serve` in its own empty folder, on the chats' connection with haiku.
 #[tokio::test]
-async fn the_web_search_relay_reports_refusals_and_replies_without_a_search() {
+async fn web_searches_share_one_claude_mcp_serve() {
     if standin().is_none() {
         return;
     }
-    let env = Env::new(json!({ "turns": [limit(), [{ "text": "I know this one." }]] }));
-    let search = |env: &Env| websearch::search(websearch::options(env.script.to_string_lossy().into_owned(), None, env.env(), &[]), "q");
-    let error = search(&env).await.unwrap_err();
-    assert!(error.contains("Resets at"), "{error}");
-    let error = search(&env).await.unwrap_err();
-    assert_eq!(error, "Claude finished without searching the web");
+    let env = Env::new(json!({ "turns": [[{ "websearch": found_output() }], [{ "websearch": found_output() }]] }));
+    let searches = websearch::Searches::new(timing(300, 30, 30));
+    let target = launch(&env, vec![("ANTHROPIC_BASE_URL".into(), "https://gateway.example".into())]);
+    let (first, second) =
+        tokio::join!(searches.search(target.clone(), "Node.js release schedule"), searches.search(target.clone(), "Node.js release schedule"));
+    let first = first.unwrap();
+    second.unwrap();
+    assert_eq!(
+        serde_json::to_value(&first).unwrap(),
+        json!([{
+            "url": "https://nodejs.org/releases",
+            "title": "Summary of all results below, written by Claude (top source: Releases)",
+            "content": "Node.js 24 is the current LTS.",
+            "time": {},
+        }])
+    );
+    let spawns = env.spawns();
+    assert_eq!(spawns.len(), 1, "one claude for both searches");
+    assert_eq!(spawns[0]["argv"], json!(["--setting-sources=", "mcp", "serve"]));
+    // Claude Code lists every file in its folder on startup, so a shared one like the temp folder makes searches slow
+    assert!(target.cwd.is_dir());
+    let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    assert_eq!(spawns[0]["cwd"].as_str().map(PathBuf::from).map(real), Some(real(target.cwd.clone())));
+    // Searches go through the same connection as chats, on the cheapest model, without the SDK's additions.
+    assert_eq!(spawns[0]["env"]["ANTHROPIC_BASE_URL"], json!("https://gateway.example"));
+    assert_eq!(spawns[0]["env"]["ANTHROPIC_MODEL"], json!("haiku"));
+    assert_eq!(spawns[0]["env"]["DISABLE_AUTO_COMPACT"], json!("1"));
+    assert!(spawns[0]["env"].get("CLAUDE_CODE_SIMPLE").is_none());
+    assert!(spawns[0]["env"].get("CLAUDE_AGENT_SDK_VERSION").is_none());
+    let initialize = &mcp_requests(&env, "initialize")[0]["params"];
+    assert_eq!(initialize["clientInfo"], json!({ "name": "opencode", "version": "1" }));
+    assert_eq!(initialize["capabilities"], json!({}));
+    // Older Claude Code versions reject any other argument
+    let calls = mcp_requests(&env, "tools/call");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["params"], json!({ "name": "WebSearch", "arguments": { "query": "Node.js release schedule" } }));
+    assert_eq!(searches.len(), 1);
 }
 
-#[test]
-fn the_recorded_web_search_gives_claudes_summary_and_links() {
-    let found = claude_messages("websearch").iter().find_map(websearch::results).unwrap();
-    assert!(found[0].title.as_deref().unwrap().starts_with("Summary of all results below, written by Claude (top source: Evolving"));
-    assert!(found[0].content.as_deref().unwrap().contains("Node.js"));
-    assert_eq!(found.len(), 13);
-    assert!(found[1..].iter().all(|r| r.content.is_none()));
+#[tokio::test]
+async fn another_claude_starts_after_one_exits() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "turns": [[{ "websearch": found_output(), "then_exit": true }], [{ "websearch": found_output() }]] }));
+    let searches = websearch::Searches::new(timing(300, 30, 30));
+    let target = launch(&env, vec![]);
+    searches.search(target.clone(), "first").await.unwrap();
+    assert!(eventually(|| searches.is_empty()).await, "the exited claude leaves the pool");
+    searches.search(target, "second").await.unwrap();
+    assert_eq!(env.spawns().len(), 2);
+}
+
+/// "replaces a claude that stops answering, once": a search that times out drops its claude, and the next search
+/// starts another; a second search timing out on the old claude must not drop the new one.
+#[tokio::test]
+async fn a_claude_that_stops_answering_is_replaced_once() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "turns": [[{ "hold": true }], [{ "hold": true }], [{ "websearch": found_output() }], [{ "websearch": found_output() }]] }));
+    let searches = websearch::Searches::new(timing(300, 30, 3));
+    let target = launch(&env, vec![]);
+    let first = tokio::spawn({
+        let (searches, target) = (searches.clone(), target.clone());
+        async move { searches.search(target, "first").await }
+    });
+    assert!(eventually(|| mcp_requests(&env, "tools/call").len() == 1).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let second = tokio::spawn({
+        let (searches, target) = (searches.clone(), target.clone());
+        async move { searches.search(target, "second").await }
+    });
+    assert!(eventually(|| mcp_requests(&env, "tools/call").len() == 2).await);
+    let error = first.await.unwrap().unwrap_err();
+    assert_eq!(error.message, "Claude did not finish the web search within a minute");
+    assert!(!error.tool);
+    // The stuck search is cancelled at the server.
+    assert!(eventually(|| !mcp_requests(&env, "notifications/cancelled").is_empty()).await);
+    searches.search(target.clone(), "third").await.unwrap();
+    // Times out on the old claude, which must not drop the new one
+    assert!(second.await.unwrap().is_err());
+    searches.search(target, "fourth").await.unwrap();
+    assert_eq!(env.spawns().len(), 2);
+}
+
+#[tokio::test]
+async fn claude_closes_after_its_idle_time_without_a_search() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "turns": [[{ "websearch": found_output() }]] }));
+    let searches = websearch::Searches::new(timing(2, 30, 30));
+    searches.search(launch(&env, vec![]), "first").await.unwrap();
+    assert!(!env.exited());
+    assert_eq!(searches.len(), 1);
+    assert!(eventually(|| env.exited()).await, "closed once idle");
+    assert!(searches.is_empty());
+}
+
+#[tokio::test]
+async fn a_logged_out_search_says_how_to_log_in() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "turns": [[{ "error": "Not logged in · Please run /login" }], [{ "error": "Search quota exhausted" }]] }));
+    let searches = websearch::Searches::new(timing(300, 30, 30));
+    let target = launch(&env, vec![("CLAUDE_CONFIG_DIR".into(), "/accounts/b".into())]);
+    let error = searches.search(target.clone(), "first").await.unwrap_err();
+    assert_eq!(error, oc_tools::websearch::ProviderError::tool(oc_core::claude_agent::login_message(Some("/accounts/b"))));
+    let error = searches.search(target, "second").await.unwrap_err();
+    assert_eq!(error, oc_tools::websearch::ProviderError::tool("Search quota exhausted"));
+    // A failed search is still an answer: the claude stays.
+    assert_eq!(env.spawns().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_startup_is_tried_again_instead_of_kept() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "serveStarts": [{ "exit": 3, "stderr": "boom" }], "turns": [[{ "websearch": found_output() }]] }));
+    let searches = websearch::Searches::new(timing(300, 30, 30));
+    let target = launch(&env, vec![]);
+    assert!(searches.search(target.clone(), "first").await.is_err());
+    searches.search(target, "second").await.unwrap();
+    assert_eq!(env.spawns().len(), 2);
+}
+
+#[tokio::test]
+async fn a_hung_startup_times_out_and_the_next_search_starts_a_fresh_claude() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "serveStarts": [{ "hold": true }], "turns": [[{ "websearch": found_output() }]] }));
+    let searches = websearch::Searches::new(timing(300, 3, 30));
+    let target = launch(&env, vec![]);
+    let error = searches.search(target.clone(), "first").await.unwrap_err();
+    assert_eq!(error.message, "Claude did not start within a minute");
+    // The hung claude is closed.
+    assert!(eventually(|| env.exited()).await);
+    searches.search(target, "second").await.unwrap();
+    assert_eq!(env.spawns().len(), 2);
 }
 
 /// `new Date(seconds * 1000).toLocaleTimeString()` as the interpreter's `Intl` formats it.

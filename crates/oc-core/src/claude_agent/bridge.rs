@@ -38,15 +38,15 @@ pub fn system_prompt(role: Option<&str>, instructions: Option<&str>) -> SystemPr
     SystemPrompt::Preset { append: blocks.join("\n\n") }
 }
 
-/// `ClaudeSystemPrompt.utility(prompt)`.
+/// `ClaudeSystemPrompt.utility(prompt)`: the caller's system blocks, and nothing else (2.6.7 #73127: no fallback
+/// text, so a call without any sends `systemPrompt: [""]`).
 pub fn utility(prompt: &[Value]) -> String {
     let blocks: Vec<String> = prompt
         .iter()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
         .map(|m| m.get("content").map(|c| c.as_str().map(String::from).unwrap_or_else(|| oc_ai::json::js_string(c))).unwrap_or_default())
         .collect();
-    let joined = blocks.join("\n\n");
-    if joined.is_empty() { "You are a text generation helper. Return only the requested output.".into() } else { joined }
+    blocks.join("\n\n")
 }
 
 /// Whether a `RuntimeInfo` is a Claude Agent model.
@@ -105,9 +105,22 @@ fn request_error(message: String) -> BridgeError {
     BridgeError::Provider { operation: TransportOperation::Request, shape: error_shape(&message) }
 }
 
-/// `ClaudeAgentLanguageModel.doStream(options)`.
-fn do_stream(claude: Arc<ClaudeAgent>, key: String, call: StreamCall) -> Result<PartStream, BridgeError> {
-    let options = &call.options;
+/// How a call runs, from its options (the head of `ClaudeAgentLanguageModel.doStream`).
+#[derive(Debug, PartialEq)]
+pub struct Routing {
+    /// The chat's own session: primary requests only.
+    pub session_id: Option<String>,
+    /// The session a branch copies (or a forked chat's source).
+    pub source_id: Option<String>,
+    pub effort: Option<String>,
+    /// The tools Claude may call.
+    pub offered: Vec<Value>,
+    pub system: SystemPrompt,
+    pub prompt: Vec<Value>,
+}
+
+/// Reads the request kind, session, tools and system prompt of a call's options.
+pub fn routing(options: &Value) -> Result<Routing, BridgeError> {
     let tools: Vec<Value> = if options.get("toolChoice").and_then(|c| c.get("type")).and_then(Value::as_str) == Some("none") {
         vec![]
     } else {
@@ -143,8 +156,21 @@ fn do_stream(claude: Arc<ClaudeAgent>, key: String, call: StreamCall) -> Result<
     // Branches offer the chat's tools and system prompt so Claude reuses the chat's prompt cache.
     let offered = if primary || branch { tools } else { vec![] };
     let prompt = options.get("prompt").and_then(Value::as_array).cloned().unwrap_or_default();
-    // Titles are standalone tasks, so OpenCode's system prompt replaces Claude Code's.
-    let system = if primary || branch { system_prompt(agent.as_deref(), instructions.as_deref()) } else { SystemPrompt::Text(utility(&prompt)) };
+    // Claude Code's prompt only for the chat and for branches of it (2.6.7 #73127). Titles and stateless generations
+    // (a `generate` without a session, such as Code Mode's `llm()`) are standalone tasks: the caller's system prompt
+    // replaces Claude Code's, even when the call offers tools.
+    let system = if primary || source_id.is_some() {
+        system_prompt(agent.as_deref(), instructions.as_deref())
+    } else {
+        SystemPrompt::Text(utility(&prompt))
+    };
+    Ok(Routing { session_id, source_id, effort, offered, system, prompt })
+}
+
+/// `ClaudeAgentLanguageModel.doStream(options)`.
+fn do_stream(claude: Arc<ClaudeAgent>, key: String, call: StreamCall) -> Result<PartStream, BridgeError> {
+    let options = &call.options;
+    let Routing { session_id, source_id, effort, offered, system, prompt } = routing(options)?;
     let model_id = call.model.get("modelID").or_else(|| call.model.get("id")).and_then(Value::as_str).unwrap_or_default().to_string();
     let Some(ctx) = claude.context(&key) else { return Err(request_error("Claude Agent is unavailable at this location".into())) };
 
@@ -215,7 +241,35 @@ mod tests {
             json!({ "role": "user", "content": [{ "type": "text", "text": "First question" }] }),
         ];
         assert_eq!(utility(&prompt), "Summarize this conversation.\n\nUse one sentence.");
-        assert_eq!(utility(&[]), "You are a text generation helper. Return only the requested output.");
+        assert_eq!(utility(&[]), "");
+    }
+
+    /// sessions.test.ts "standalone generation uses only the caller's prompt and optional output tool" (2.6.7 #73127):
+    /// a `generate` without a session sends only the caller's system text (none at all as `[""]`), and still offers
+    /// the output tool; a branch of a chat keeps Claude Code's prompt.
+    #[test]
+    fn standalone_generation_uses_only_the_callers_prompt() {
+        let respond = json!({ "type": "function", "name": "respond", "inputSchema": { "type": "object" } });
+        let prompt = json!([
+            { "role": "system", "content": "You are a concise test assistant." },
+            { "role": "user", "content": [{ "type": "text", "text": "Save crashes." }] },
+        ]);
+        let headers = json!({ KIND_HEADER: "generate", "x-opencode-session": "attribution-only" });
+        let structured = routing(&json!({ "prompt": prompt, "tools": [respond], "headers": headers })).unwrap();
+        assert_eq!(structured.system, SystemPrompt::Text("You are a concise test assistant.".into()));
+        assert_eq!(structured.offered, vec![respond.clone()]);
+        assert_eq!((structured.session_id, structured.source_id), (None, None));
+        let plain = routing(&json!({ "prompt": [prompt[1]], "headers": headers })).unwrap();
+        assert_eq!(plain.system, SystemPrompt::Text(String::new()));
+        assert!(plain.offered.is_empty());
+
+        let branch = json!({ KIND_HEADER: "generate", SESSION_HEADER: "ses_chat" });
+        let routed = routing(&json!({ "prompt": prompt, "tools": [respond], "headers": branch })).unwrap();
+        assert_eq!(routed.system, system_prompt(None, None));
+        assert_eq!(routed.source_id.as_deref(), Some("ses_chat"));
+        let title = routing(&json!({ "prompt": prompt, "tools": [respond], "headers": { KIND_HEADER: "title", SESSION_HEADER: "ses_chat" } })).unwrap();
+        assert_eq!(title.system, SystemPrompt::Text("You are a concise test assistant.".into()));
+        assert!(title.offered.is_empty());
     }
 
     #[test]

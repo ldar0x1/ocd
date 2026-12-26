@@ -38,6 +38,43 @@ pub struct StdioOptions {
     pub cwd: PathBuf,
     /// Environment declared by the server config; the host environment is inherited.
     pub environment: IndexMap<String, String>,
+    /// Inherit only the SDK's default variables (`getDefaultEnvironment()`) under `environment`, not the whole host
+    /// environment: for a caller that passes a complete environment of its own.
+    pub isolated: bool,
+}
+
+/// `DEFAULT_INHERITED_ENV_VARS` of the MCP SDK's stdio transport.
+const DEFAULT_INHERITED: &[&str] = if cfg!(windows) {
+    &[
+        "APPDATA",
+        "COMSPEC",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LOCALAPPDATA",
+        "PATH",
+        "PATHEXT",
+        "PROCESSOR_ARCHITECTURE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "USERNAME",
+        "USERPROFILE",
+        "WINDIR",
+    ]
+} else {
+    &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
+};
+
+/// `getDefaultEnvironment()`: the host's default variables, skipping exported shell functions.
+fn default_environment() -> Vec<(String, String)> {
+    DEFAULT_INHERITED
+        .iter()
+        .filter_map(|key| std::env::var(key).ok().filter(|v| !v.starts_with("()")).map(|v| (key.to_string(), v)))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +156,11 @@ impl StdioTransport {
         )
         .map_err(|error| spawn_error(&self.options.command, &error))?;
         let mut command = Command::from(command);
+        if self.options.isolated {
+            command.env_clear();
+            command.envs(default_environment());
+            command.envs(&self.options.environment);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

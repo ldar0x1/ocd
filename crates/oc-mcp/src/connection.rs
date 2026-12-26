@@ -500,6 +500,7 @@ impl Connection {
                             args: args.clone(),
                             cwd: cwd.clone(),
                             environment: environment.clone(),
+                            isolated: false,
                         },
                         tx,
                     );

@@ -29,7 +29,18 @@ Scenario keys (all optional):
                                                         `tool_use_result`
                 {"init_servers": [...]}                 the system/init mcp_servers list
                 {"exit": n, "stderr": "..."}            exit now
-              A turn without a result step ends with a default success result.
+              A turn without a result step ends with a default success result. A tool call with "bare": true is
+              written with the name as given (no `mcp__opencode__`), as a model that drops the prefix does; hooks and
+              MCP get the name `initialize`'s `toolAliases` resolves it to.
+  "serveStarts": per start of `claude ... mcp serve` (in order, shared like "turns"): {"exit": n, "stderr": "..."}
+              exits on MCP `initialize`, {"hold": true} never answers it, {} starts normally
+
+`claude ... mcp serve` (the web search process) is an MCP stdio server whose only tool is WebSearch. Each
+`tools/call` takes the next turn of "turns" and answers with its first step that says how:
+  {"websearch": {...}}  the output as JSON text      {"error": "..."}  an `isError` result with this text
+  {"limit": {...}}      an `isError` plan limit       {"text": "..."}   a search that found only this note
+  {"hold": true}        never answers                 {"exit": n}       exits
+A step with "then_exit": true exits after answering.
 """
 import json
 import os
@@ -247,13 +258,11 @@ def base(extra):
     return dict(extra, session_id=SESSION)
 
 
-def next_turn():
-    """The next scripted turn, shared by every `claude` of the scenario."""
-    turns = SCENARIO.get("turns", [])
-    path = (LOG or "/dev/null") + ".state"
+def counter(name):
+    """Takes the next number of a counter shared by every `claude` of the scenario ("<log>.<name>")."""
     if not LOG:
-        return turns[0] if turns else [{"text": "OK"}]
-    with open(path, "a+") as f:
+        return 0
+    with open(LOG + "." + name, "a+") as f:
         lock(f)
         f.seek(0)
         index = int(f.read() or 0)
@@ -262,6 +271,13 @@ def next_turn():
         f.write(str(index + 1))
         f.flush()
         unlock(f)
+    return index
+
+
+def next_turn():
+    """The next scripted turn, shared by every `claude` of the scenario."""
+    turns = SCENARIO.get("turns", [])
+    index = counter("state")
     return turns[index] if index < len(turns) else [{"text": "OK"}]
 
 
@@ -323,11 +339,14 @@ def tools(calls):
     ids = []
     for i, call in enumerate(calls):
         tid = call.get("id") or f"toolu_{state['msg']}_{i}"
-        name = call["name"] if call["name"].startswith("mcp__") or call.get("native") else "mcp__opencode__" + call["name"]
+        bare = call["name"].startswith("mcp__") or call.get("native") or call.get("bare")
+        spoken = call["name"] if bare else "mcp__opencode__" + call["name"]
+        # Claude Code resolves an alias for hooks and MCP; the assistant message keeps the model's spelling.
+        name = ((state["initialize"] or {}).get("toolAliases") or {}).get(spoken, spoken)
         ids.append((tid, name, call.get("input", {})))
-        stream({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": tid, "name": name, "input": {}}}, mid)
+        stream({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": tid, "name": spoken, "input": {}}}, mid)
         stream({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": json.dumps(call.get("input", {}))}}, mid)
-        assistant(mid, [{"type": "tool_use", "id": tid, "name": name, "input": call.get("input", {})}])
+        assistant(mid, [{"type": "tool_use", "id": tid, "name": spoken, "input": call.get("input", {})}])
         if i == 0 and name.startswith("mcp__opencode__"):
             hook("PreToolUse", tid, name, call.get("input", {}))
         stream({"type": "content_block_stop", "index": i}, mid)
@@ -474,6 +493,79 @@ def run_turn(message):
         run_turn(message)
 
 
+MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+WEBSEARCH_TOOL = {"name": "WebSearch", "description": "Search the web",
+                  "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "mode": {"type": "string"}},
+                                  "required": ["query"]}}
+
+
+def mcp_result(rid, result):
+    write({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def mcp_search(message):
+    """Answers one WebSearch `tools/call` from the next turn."""
+    rid = message["id"]
+    params = message.get("params") or {}
+    if params.get("name") != "WebSearch":
+        mcp_result(rid, {"isError": True, "content": [{"type": "text", "text": "No such tool available: %s" % params.get("name")}]})
+        return
+    for step in next_turn():
+        if "hold" in step:
+            return
+        if "exit" in step:
+            finish(step["exit"], step.get("stderr"))
+        if "websearch" in step:
+            reply = {"content": [{"type": "text", "text": json.dumps(step["websearch"])}]}
+        elif "error" in step:
+            reply = {"isError": True, "content": [{"type": "text", "text": step["error"]}]}
+        elif "limit" in step:
+            reply = {"isError": True, "content": [{"type": "text", "text": "You've hit your weekly limit · resets Mon 12:00am"}]}
+        elif "text" in step:
+            reply = {"content": [{"type": "text", "text": json.dumps({"query": params.get("arguments", {}).get("query"), "results": [step["text"]]})}]}
+        else:
+            continue
+        mcp_result(rid, reply)
+        if step.get("then_exit"):
+            finish(0)
+        return
+    mcp_result(rid, {"content": [{"type": "text", "text": json.dumps({"results": []})}]})
+
+
+def serve():
+    """`claude mcp serve`: an MCP stdio server with WebSearch."""
+    starts = SCENARIO.get("serveStarts", [])
+    index = counter("serve")
+    plan = starts[index] if index < len(starts) else {}
+    while True:
+        message = inbox.get()
+        if message is None:
+            finish(0)
+        method = message.get("method")
+        if method is None or "id" not in message:
+            continue
+        rid = message["id"]
+        if method == "initialize":
+            if "exit" in plan:
+                finish(plan["exit"], plan.get("stderr"))
+            if plan.get("hold"):
+                continue
+            requested = (message.get("params") or {}).get("protocolVersion")
+            mcp_result(rid, {"protocolVersion": requested if requested in MCP_VERSIONS else MCP_VERSIONS[0],
+                             "capabilities": {"tools": {}},
+                             "serverInfo": {"name": "claude/tengu", "version": INIT.get("claude_code_version")}})
+        elif method == "ping":
+            mcp_result(rid, {})
+        elif method == "tools/list":
+            mcp_result(rid, {"tools": [WEBSEARCH_TOOL]})
+        elif method == "tools/call":
+            threading.Thread(target=mcp_search, args=(message,), daemon=True).start()
+        else:
+            write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}})
+
+
+if ARGS[-2:] == ["mcp", "serve"]:
+    serve()
 if not PROBE and flag("--resume"):
     load_parent()
 while True:

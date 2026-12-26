@@ -13,7 +13,7 @@ use tokio::sync::{Notify, watch};
 
 use super::convert;
 use super::probe::{self, ProbeResult};
-use super::process::{Delivered, Options, Query};
+use super::process::{Delivered, Options, Query, resolve_aliases, tool_aliases};
 
 struct Turn {
     messages: Mutex<VecDeque<Value>>,
@@ -67,12 +67,15 @@ pub struct ClaudeSession {
     ready: Shared<BoxFuture<'static, Result<ProbeResult, String>>>,
     stopping: Mutex<Option<Shared<BoxFuture<'static, ()>>>>,
     pump: Shared<BoxFuture<'static, ()>>,
+    /// `options.toolAliases`: bare tool names and the `mcp__opencode__` names they resolve to (2.6.7).
+    aliases: serde_json::Map<String, Value>,
 }
 
 impl ClaudeSession {
     /// `ClaudeSession.start(options)`.
     pub fn start(options: Options) -> Arc<ClaudeSession> {
         let id = options.resume.clone().or_else(|| options.session_id.clone()).unwrap_or_default();
+        let aliases = options.tools.as_ref().map(|server| tool_aliases(server.tools())).unwrap_or_default();
         let query = Query::start(options);
         let state = Arc::new(Mutex::new(State::default()));
         let ready = {
@@ -136,7 +139,7 @@ impl ClaudeSession {
             .shared()
         };
         tokio::spawn(pump.clone());
-        Arc::new(ClaudeSession { id, query, state, ready, stopping: Mutex::new(None), pump })
+        Arc::new(ClaudeSession { id, query, state, ready, stopping: Mutex::new(None), pump, aliases })
     }
 
     /// Resolves once `claude` answered `initialize` (and its version is new enough).
@@ -188,7 +191,7 @@ impl ClaudeSession {
         let mut called_tools = false;
         loop {
             let message = active.messages.lock().pop_front();
-            let Some(message) = message else {
+            let Some(mut message) = message else {
                 {
                     let s = self.state.lock();
                     if s.ended {
@@ -202,6 +205,8 @@ impl ClaudeSession {
                 notified.await;
                 continue;
             };
+            // Claude Code resolves aliases for hooks and MCP, but the assistant message keeps the model's spelling.
+            resolve_aliases(&mut message, &self.aliases);
             emit(&message)?;
             let kind = message.get("type").and_then(Value::as_str).unwrap_or_default();
             let top = message.get("parent_tool_use_id").is_none_or(Value::is_null);

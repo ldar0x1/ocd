@@ -169,6 +169,11 @@ impl ToolServer {
         Arc::new(ToolServer { tools, definitions, pending, cancelled: Mutex::new(HashSet::new()) })
     }
 
+    /// The offered tools.
+    pub fn tools(&self) -> &[Value] {
+        &self.tools
+    }
+
     /// The manifest the SDK captures before `initialize` (`initializeResult` and `toolsListResult`).
     pub fn manifest(&self) -> Value {
         json!({
@@ -259,27 +264,17 @@ pub struct Options {
     pub system: SystemPrompt,
     /// PreToolUse/PostToolUse hooks (every chat and side call has them; the probe does not).
     pub hooks: Option<Arc<PendingTools>>,
-    /// The `opencode` SDK MCP server, when tools are offered.
+    /// The `opencode` SDK MCP server, when tools are offered. Its tools also get bare-name aliases ([`tool_aliases`]).
     pub tools: Option<Arc<ToolServer>>,
-    /// The web search relay (`ClaudeWebSearch.search`, 2.4.1): thinking disabled, at most two turns, and Claude
-    /// Code's own WebSearch as its only tool.
-    pub web_search: bool,
 }
 
 /// The flags `ProcessTransport.initialize()` passes (`Be` forms), in order.
 pub fn args(options: &Options) -> Vec<String> {
     let mut args: Vec<String> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json"].map(String::from).to_vec();
-    if options.web_search {
-        args.push("--thinking=disabled".into());
-    } else {
-        args.push("--thinking=adaptive".into());
-        args.push("--thinking-display=summarized".into());
-    }
+    args.push("--thinking=adaptive".into());
+    args.push("--thinking-display=summarized".into());
     if let Some(effort) = &options.effort {
         args.push(format!("--effort={effort}"));
-    }
-    if options.web_search {
-        args.push("--max-turns=2".into());
     }
     if let Some(model) = &options.model {
         args.push(format!("--model={model}"));
@@ -287,13 +282,8 @@ pub fn args(options: &Options) -> Vec<String> {
     if let Some(resume) = &options.resume {
         args.push(format!("--resume={resume}"));
     }
-    if options.web_search {
-        args.push("--allowedTools=WebSearch".into());
-        args.push("--tools=WebSearch".into());
-    } else {
-        args.push("--allowedTools=mcp__opencode__*".into());
-        args.push("--tools=".into());
-    }
+    args.push("--allowedTools=mcp__opencode__*".into());
+    args.push("--tools=".into());
     args.push("--setting-sources=".into());
     args.push("--strict-mcp-config".into());
     args.push("--permission-mode=dontAsk".into());
@@ -335,6 +325,39 @@ pub fn is_script(path: &str) -> bool {
     [".js", ".mjs", ".tsx", ".ts", ".jsx"].iter().any(|e| path.ends_with(e))
 }
 
+/// The `toolAliases` option (`ClaudeQueryOptions.session`, 2.6.7 #73106): each offered tool's bare name resolves to
+/// its `mcp__opencode__` name, so a model that drops the prefix still reaches OpenCode. Claude Code resolves the alias
+/// for hooks and MCP, but the assistant message keeps the model's spelling ([`resolve_aliases`]).
+pub fn tool_aliases(tools: &[Value]) -> Map<String, Value> {
+    let mut aliases = Map::new();
+    for tool in tools {
+        let name = convert::short(convert::tool_name(tool));
+        if !name.starts_with(convert::PREFIX) {
+            aliases.insert(name.clone(), json!(format!("{}{name}", convert::PREFIX)));
+        }
+    }
+    aliases
+}
+
+/// Renames the aliased tool calls of a top-level assistant message to the names they resolve to (`session.ts`
+/// `readStep`), before anything reads the message.
+pub fn resolve_aliases(message: &mut Value, aliases: &Map<String, Value>) {
+    if aliases.is_empty()
+        || message.get("type").and_then(Value::as_str) != Some("assistant")
+        || !message.get("parent_tool_use_id").is_none_or(Value::is_null)
+    {
+        return;
+    }
+    let Some(content) = message.get_mut("message").and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) else { return };
+    for part in content {
+        if part.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let Some(resolved) = part.get("name").and_then(Value::as_str).and_then(|name| aliases.get(name)).cloned() else { continue };
+        part["name"] = resolved;
+    }
+}
+
 /// The `initialize` control request (`buildInitializeRequest`).
 pub fn initialize_request(options: &Options) -> Value {
     let mut request = Map::new();
@@ -360,6 +383,9 @@ pub fn initialize_request(options: &Options) -> Value {
             request.insert("appendSystemPrompt".into(), json!(append));
             request.insert("systemPromptSnapshot".into(), json!(false));
         }
+    }
+    if let Some(server) = &options.tools {
+        request.insert("toolAliases".into(), Value::Object(tool_aliases(server.tools())));
     }
     request.insert("skills".into(), json!([]));
     Value::Object(request)
