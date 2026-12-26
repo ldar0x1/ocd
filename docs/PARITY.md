@@ -290,16 +290,15 @@ test does.) Rerun against the 2.6.7 binary: `ai264` 3 of 3, `gateway264` 3 of 3,
 differences are only the system prompt and the question tool's description, which other batches port.
 
 **2.6.7 local agent CLI (batch S14 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official 2.6.7
-binary, the new `agentcli267` group differs only in the `question` tool's description that a chat offers the CLI
-(2.6.7's text comes with S5): a model calling `read` by its bare name (the `toolAliases` of `initialize`, the hooks
-and tool server on the resolved name, the call and result in the session), and three searches on one
-`claude --setting-sources= mcp serve` (arguments, cache folder, MCP handshake and `WebSearch` calls, results, a
-logged-out answer). Rerun against the 2.6.7 binary, `claude_websearch`, `claude_config_dir_default`,
-`claude_session_deleted`, `claude_renamed_models` and `claude_connect` are identical; `claude_config_dir`,
-`claude_accounts` (its search now on the pooled process), both `agentcli264` scenarios, `claude_text_turn` and
-`claude_fork` differ only in that `question` description; `claude_tool_turn`, `claude_unoffered_tool` and once
-`claude_compaction` also log the stand-in's answer to the chat's `get_context_usage` before the user message
-instead of after (a timing race between two lines in the stand-in's log; the messages are the same).
+binary, the new `agentcli267` group is **2 of 2 identical** (on top of S5): a model calling `read` by its bare name
+(the `toolAliases` of `initialize`, the hooks and tool server on the resolved name, the call and result in the
+session), and three searches on one `claude --setting-sources= mcp serve` (arguments, cache folder, MCP handshake and
+`WebSearch` calls, results, a logged-out answer). Rerun against the 2.6.7 binary, `claude_websearch` (now on the pooled
+process), `claude_config_dir_default`, `claude_session_deleted`, `claude_renamed_models`, `claude_connect`, `claude_text_turn` and
+`claude_tool_turn` are identical; `claude_accounts`, `agentcli264_windows` and, on some runs, the `claude` group's other
+chat scenarios log the stand-in's answer to a chat's `get_context_usage` before that chat's user message instead of
+after: a timing race between two lines of the stand-in's log (the same scenario comes out identical on another run,
+and the messages are the same).
 
 **2.6.7 LiteLLM (batch S12 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official 2.6.7 binary, the
 new `litellm267` group is **5 of 5 identical** on the first run: models filled in from the bundled models.dev catalog
