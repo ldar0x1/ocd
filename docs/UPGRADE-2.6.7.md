@@ -648,3 +648,138 @@ Batch entries are added here as they merge.
   - Left for later: nothing in S12's scope. The TUI's `/connect` shows a gateway's integration as any other (no TUI
     change upstream). The provider-settings inheritance of #74596 (`inheritedSettings`, the canonical lookup of
     `CONNECTION_SETTINGS`) in the same model-resolver diff is row 10, S11's ("settings isolation"), not ported here.
+- **S3** (done): the restart sweep on the durable doorbell (#67630, `session/execution/restart.ts` and `store.ts`),
+  built on S2's doorbell API.
+  - Storage: `Sessions::abandon_subtrees(marker, keep)` is upstream's `abandonSubtrees` SQL (one recursive CTE over
+    children of a deleted parent and, given the Code Mode marker key, every marked worker or `agent()` child; `keep`
+    as one JSON parameter): it clears claim, resume attempts and doorbell and deletes the running job rows the tree
+    owns or is, returning the sessions that had state or job rows. `release_orphaned_child_claims` is gone.
+    `codemode_agents::open_worker_ids` added.
+  - Sweep (`restart.rs`): cancelled unsettled subagent children (unless a newer running row supersedes them) are
+    abandoned for good, their Code Mode jobs' runs discarded and calls failed, their running calls not recovered and
+    their resumed scripts dropped. Phase 1 abandons orphaned subtrees before recovery (pending rows refiltered,
+    dropped running ones moved to the dead sweep). Code Mode recovery now runs first (jobs, then the suspended
+    sessions' calls), then upstream's adoption loop keeps a durable `agent()` child of a run this boot resumed (found
+    through dead sessions, orphaned workers, dead job owners and `list_ringing(include_muted)`) and recovers it as a
+    suspended session; Phase 1b abandons every other dead Code Mode subtree. Then children accounting with
+    `unaccounted`, the dead-pending sweep (a settled report owed to an abandoned parent is delivered quietly, `resume:
+    false`; 2.6.4 dropped it), `cleanupDeadWorker` for abandoned, dead and orphaned sessions (discard running execute
+    calls, stop running shell calls, stop Code Mode shells), closed markers, then shell/image/video jobs (after Code
+    Mode, as upstream orders them), shell settling, scripts, subagents (`quiet` for an abandoned parent), direct
+    resumes, children, held rehydration and rechecks. Notices ring in their own admission and poke only once pokes no
+    longer wait (`deferredPoke`); a reattached shell's later notice goes through them too. Phase 4 runs only when the
+    sweep completed: every unclaimed, unreverted ringing session not left unaccounted is `silence_idle`d or poked. The
+    exhausted-budget release still silences the doorbell (S2).
+  - `SubagentReport::recheck(session, Recheck { restart, poke })` replaces the `Wake` override: on a restart, pending
+    work in the held subtree keeps it held, and when some is the child's own its doorbell rings and it is poked when
+    `poke()` allows; a settled held report pokes its parent only when allowed (`deliver_report(poke)`).
+  - User-visible: after a crash, nothing under a deleted parent, a dead Code Mode worker, an unresumed `agent()` child
+    or a cancelled subagent child runs again (their pending prompts stay in the inbox, doorbells cleared); a dead
+    worker's settled reports now reach its inbox quietly; a restart sweep that fails part way no longer pokes anyone
+    (the doorbells drain at the next start); restart notices for Code Mode scripts now precede shell notices.
+  - Tests: new `restart_sweep.rs` (abandonSubtrees with `keep` and a long-finished child; the quiet report to an
+    abandoned parent; Phase 1b abandoning a ringing `agent()` child; a dead worker's report delivered quietly and the
+    worker closed; "abandons a cancelled suspended child on restart"; "leaves an admitted report's doorbell untouched
+    when the restart sweep fails afterward", with a trigger failing the root's restart notice, then the next boot
+    draining it; "a failed drain with remaining work re-arms the doorbell", checked to fail with the re-ring removed);
+    `codemode_join_restart.rs` gains upstream's "keeps an unclaimed ringing durable agent() child alive across
+    restart" (kept child drained) plus a dead `agent()` child abandoned; `subagent_join.rs` gains "wakes a held
+    subagent with a pending prompt" (rung while pokes wait, drained once allowed); `restart.rs`'s notice order follows
+    upstream (Code Mode before shell). Upstream's "drained [parent, parent]" and `resumeAttempts` drain counts come
+    from its mock drains that promote nothing; ocd's real runner already keeps the doorbell on a continued turn (S2)
+    and its "charges a suspended parent's restart attempt" case passes unchanged. The subagent-idle-e2e doorbell
+    assertion was S2's (`subagent_report.rs` wake cases). Full fenced suite (`CARGO_BUILD_JOBS=1`; the workspace run
+    hit the 2-hour timeout in `oc-mcp` after the one-job compile, so the remaining packages and the skipped doc-tests
+    were run next with the same fence): 5365 passed, 0 real failures, 15 ignored; `account_models`'
+    `the_chatgpt_accounts_own_list_replaces_the_models_dev_list_once_it_loads` failed once under load (the account's
+    list not yet loaded) and passes alone, outside S3's code.
+  - Side by side against the 2.6.7 binary: new `restart267` group 1 of 1 identical; `doorbell267` 4/4, `daemon231`
+    2/2, `join264` 3/3, `cmjoin264` 3/3, `session225_restart_recovery`, `image_tool_restart`,
+    `subagent_restart_child_in_flight`, `fcm246_restart_background_script` identical; `subagent` 5/6
+    (`subagent_run_waits_for_report`, S2's known `background_wait` position); `resume246` 1/4 and
+    `fcm246_restart_foreground_script` differ only in the documented `seq` one lower after a planned restart.
+  - Left for later: nothing in S3's scope. Docs: COMPATIBILITY.md's agent loop row and PARITY.md (`restart267` row,
+    group list, results paragraph) updated.
+- **S5** (done): stateless Code Mode `llm()` (#73209, opt-in `codemode_agents`), the 2.6.7 Code Mode agents guide and
+  skill texts, and the question-tool guidance revert (#73580). session-core rows 10 and 11 (note 5, batch E);
+  tools-codemode-plugins rows 13 and 14 (batch T4).
+  - `llm()`: built on a shared `generate::text_request` + `generate::text` (`Generate.text`, also used by the
+    `generate.text` operation). The request carries only the caller's system text (`[]` without one) and the prompt,
+    the forced `respond` tool only with a schema, a fresh `x-opencode-session`, no affinity or session-ID headers and
+    no cache policy or `prompt_cache_key`. Only the provider hooks run, through the new `plugin_request::provider`
+    (the client headers User-Agent, `x-opencode-project` and `x-opencode-client` are added after the request's own,
+    then the built-in and plugin `model.request` hooks, then the `http.*` middleware), scoped to the parent session
+    and its agent. The session prompt hooks (`generate`: identity, model-family prompts, verbosity, the local agent
+    CLI's shaping) no longer run. Retries are one-shot (`retryOneShot`); the `tool_choice: auto` fallback is kept;
+    usage is recorded on the parent as `generate`. `Engine::session_generate_stateless` and `prompt::stateless_parts`
+    are gone (`Engine::session_llm` replaces the first). Session requests now put the client headers after
+    `x-opencode-session` too, matching what 2.6.7's `model.request` hooks see.
+  - User-visible: with `codemode_agents` on, `llm()` requests no longer carry the identity/model-family system text or
+    the parent's session headers; a plugin's `generate` hook no longer touches them, but its `model.request` and
+    `http.*` hooks still do.
+  - Texts: the `core/codemode-agents` guide, the `llm()`-only guide, the "Code Mode agents" skill and its description
+    are 2.6.7's. The question tool's description, the Plan agent's selected text and trinity.txt (its own question
+    line back, no tool-guidance placeholder) are reverted; the system prompt's tool guidance has no question line.
+  - Tests: oc-core `tests/codemode_agents.rs` (the e2e "keeps provider routing and usage without running session
+    prompt hooks" port: system parts, fresh distinct session headers, no affinity headers, client headers, parent
+    usage; the schema case now expects only "Be brief."; "falls back to toolChoice auto when a provider rejects named
+    tool_choice" ported; the guide's worker-lifetime text); new oc-backend `tests/codemode_llm_2_6_7.rs` with the
+    `llm267-plugin` fixture (a real plugin in the Bun sidecar: `generate` hook text absent, `model.request` routing
+    and its scope/header names, `http.request` mark, usage on the parent); prompt.rs
+    `renders_the_default_tool_guidance` (replaces the question-guidance test and covers Trinity), question.rs
+    description test, `tests/plan_instructions.rs`.
+  - Side by side (debug build, 2026-12-26): new `cma267` group 1 of 1 identical against the 2.6.7 binary (every
+    request differs against 2.6.4). Rerun against 2.6.7: `cma245` 5/6 (`cma245_script_end` as before), `cma246` 3/3,
+    `cmjoin264` 3/3, `project264` 2/2, `instructions251` 3/3, `kimi264`, `s243_plan_instructions`, `loop_llm_request`,
+    `readonly_instructions`, `plugin_hooks` identical; `session225` 9/10. The session225 system prompt difference S2
+    saw was this revert (ocd still sent 2.6.4's "use the `question` tool instead of asking in plain text" line):
+    `session225_reasoning_switch` and `session225_reasoning_interrupted` are now identical; `session225_tool_misses`
+    still differs only in the order of a step's `session.usage.updated` against its shell's `experimental.job.updated`
+    (runner event order, not this batch).
+  - Left for later: S14 — the local agent CLI provider still falls back to "You are a text generation helper…" for a
+    non-primary request with no system text (#73127). The hook point: `llm()` sends the caller's system text exactly
+    as given with the `generate` kind header from `model_request`, and the provider's bridge `utility()` takes the
+    request's system messages as its prompt; S14 drops the fallback there (see the doc comment on
+    `generate::text_request`).
+  - Suite (fenced, CARGO_BUILD_JOBS=1, rebased on S4's rewritten tip f4a8787): `cargo test --workspace --no-fail-fast`
+    reached the 7200 s timeout while running oc-tui's lib tests, after 308 test binaries with 4,219 passed, 0 failed
+    and 9 ignored. The 15 test binaries it hadn't finished (oc-tui, oc-tunnel, oc-util, ocd) were then run directly
+    from the same build: 1,158 passed, 0 failed, 5 ignored. Those packages' doc-tests were not run.
+  - Commits: 1aa3237 (question-tool revert), a8224b9 (stateless `llm()`, texts, tests, cma267, docs).
+- **S8** (done): Code Mode `tools.shell` output up to 1 MiB (`full_codemode`, #74292), and the reattached-shell notice
+  test (#18 of the tools review).
+  - What changed: `ToolOutput.keepEnds` (oc-tools `tool_output::keep_ends`) and the shell capture
+    (`shell::result::capture`) take an optional line cap (`maxLines: null` bounds only the bytes; new
+    `snap_start`/`snap_end` as upstream's `snapStart`/`snapEnd`). `ShellService::result_with` takes
+    `Shell.ResultOptions` (wait, optional line cap, bytes); `shell::result::result_max_bytes` makes a requested size a
+    floor against the configured `tool_output.max_bytes`, capped at 64 MiB. The shell tool's `resolveOutput`: when a
+    Code Mode call's snapshot was cut (and its timeout didn't stop it), the structured output is re-read up to
+    `CODEMODE_MAX_BYTES` (1 MiB) with no line cap; content and metadata stay the snapshot (`toolResult(model, timeout,
+    structured)`). Applied on the foreground path and the automation path.
+  - User-visible: with `full_codemode`, a script reading `tools.shell` gets up to 1 MiB of a command's output whole
+    (no 2,000-line or 50 KB cut, no `fullOutputPath`); longer output is cut at 1 MiB, half at each end; a larger
+    `tool_output.max_bytes` raises the cap; the model's own copy keeps the limits. No prompt text changed.
+  - Tests: ported tool-output.test.ts "keepEnds without maxLines…"; tool-shell.test.ts "keeps a CodeMode shell
+    result's exit code and output path…" (the tool's part), "reports truncated on Code Mode shell results for short
+    and cut outputs", "returns up to 1 MiB untruncated in Code Mode while keeping model-facing content capped" and
+    "lets an explicit larger tool_output.max_bytes raise the Code Mode shell cap" (oc-tools `tests.rs`, unix-gated
+    like their neighbours); unit tests for `result_max_bytes` and an uncapped capture. #18 applies now that S2 is in
+    the base: new oc-core test `restart_shell_notify.rs` ports "ShellTool.notify persistent shells" through the
+    restart path (fake daemon): a reattached shell gives a reported subagent (its report prepared), a live subagent
+    and a main session a normal `<background-result kind="shell">` notice without the `persistent` marker that rings
+    the doorbell, marked persistent or not, and the background rows are completed. ocd already behaved so (no
+    suppression); this pins it.
+  - Side by side (debug build, official 2.6.7): new `fcm267` group 4 of 4 identical (99 KB whole, 1.26 MiB cut at 1
+    MiB with no line cap, tight `tool_output` limits, raised cap). Reruns: `fcm264` 6/6, `fcm231` 2/5, `fcm245` 2/3,
+    `fcm246` 3/6; every difference is a known one (job update before usage update, planned restart `seq`) or S5's
+    question-tool/Code Mode agents texts in `fcm231_tools`/`fcm231_all_flags`. Docs: COMPATIBILITY.md Code Mode row,
+    PARITY.md `fcm267` row and results paragraph, scenarios.py registration.
+  - Left: upstream's `retain` when `context.codemode` has no ocd counterpart (a finished command stays until 25 newer
+    ones exit, so the re-read finds it; an evicted one keeps the snapshot), and upstream's `reconnect` path (a direct
+    shell call resumed by its durable data) doesn't exist in ocd, whose Code Mode resume replays scripts (nothing for
+    a batch). The execute-level half of "keeps a CodeMode shell result's exit code…" (the runner's ToolOutput cut of
+    the execute result) is runner-level and not ported; the tool test checks what the script gets and that the model's
+    content is cut.
+  - Suite (fenced, CARGO_BUILD_JOBS=1): 5,389 passed, 0 failed, 15 ignored. The workspace run hit its 2-hour timeout
+    during oc-tui's unit tests (most of it was compiling), so oc-tui, oc-tunnel, oc-util and ocd were rerun on their
+    own, then the workspace doc-tests.
