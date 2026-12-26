@@ -265,8 +265,9 @@ pub fn effective_model(model: &ModelInfo, provider: Option<&ProviderInfo>) -> Mo
     if let Some(base) = provider.and_then(|p| p.compatibility.as_ref()) {
         value.compatibility = Some(base.merged(&model.compatibility.clone().unwrap_or_default()));
     }
+    // A Bedrock provider's AWS settings stay off its models on other packages (2.6.7, #74896).
     value.settings = merge_overlay(
-        model_settings(provider.and_then(|p| p.settings.as_ref())).as_ref(),
+        model_settings(super::inherit::inherited_settings(provider, model.package.as_deref()).as_ref()).as_ref(),
         model_settings(model.settings.as_ref()).as_ref(),
     );
     value.headers = merge_headers(provider.and_then(|p| p.headers.as_ref()), model.headers.as_ref());

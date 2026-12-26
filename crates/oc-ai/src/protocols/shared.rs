@@ -470,6 +470,8 @@ impl CacheControl {
 // ---------------------------------------------------------------------------------------------
 
 pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+/// Sent only when `thinking.display` is `"titles"` (organisations under HIPAA reject it).
+pub const THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeVersion {

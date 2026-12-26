@@ -1503,7 +1503,14 @@ fn normalize_at(input: &Object, today: &str, mut date_costs: Option<&mut Vec<Dat
         let ids: IndexSet<&str> = sources.iter().map(|(model, _)| model.id.as_str()).collect();
         let context = BuildContext { provider_id: &provider_id, defaults: &defaults, sources: &sources, ids: &ids, today };
         let models = build_models(&context, false, date_costs.as_deref_mut());
-        let speeds = build_models(&context, true, date_costs.as_deref_mut());
+        // `needsSpeeds` (2.6.7, #74836): the second list is built only for a provider with a model that has modes
+        // (they can add dated prices) or service tiers on a native package.
+        let needs_speeds = sources.iter().any(|(model, route)| {
+            route.package.is_some()
+                && (model.modes.iter().flatten().any(|(_, v)| d_mode(v).is_some())
+                    || (!is_aisdk(route.package.as_deref()) && model.service_tier.as_ref().is_some_and(|t| !t.is_empty())))
+        });
+        let speeds = if needs_speeds { build_models(&context, true, date_costs.as_deref_mut()) } else { vec![] };
         // Only providers with a model served at other speeds carry the second list.
         let speeds = speeds.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.speed.is_some())).then_some(speeds);
         let subscriptions = (provider_id == "openai" && !subscriptions.is_empty()).then(|| subscriptions.clone());
@@ -2245,7 +2252,7 @@ impl ModelsDev {
     async fn load_from_cache(&self) -> Option<Vec<Snapshot>> {
         enum Loaded {
             Snapshots(Vec<Snapshot>),
-            /// Another version's row, or one whose snapshots don't gunzip or decode.
+            /// Another version's row, or one whose snapshots don't gunzip or decode, or are an empty list.
             Stale,
             /// No catalog row at all (missing, not JSON, not a cache row).
             Invalid { present: bool },
@@ -2257,9 +2264,10 @@ impl ModelsDev {
             if row.version != version {
                 return Loaded::Stale;
             }
+            // An empty list is no catalog either (`isSnapshotArray`, 2.6.7 #74828).
             match gunzip_snapshots(&row.base) {
-                Ok(snapshots) => Loaded::Snapshots(apply_date_costs(snapshots, &row.date_costs, &utc_day())),
-                Err(_) => Loaded::Stale,
+                Ok(snapshots) if !snapshots.is_empty() => Loaded::Snapshots(apply_date_costs(snapshots, &row.date_costs, &utc_day())),
+                _ => Loaded::Stale,
             }
         })
         .await?;
@@ -2394,12 +2402,13 @@ impl ModelsDev {
         }
         let response = self.fetch_api(None).await?;
         let catalog = decode_off_worker(response.body.clone()).await?;
-        // 2.4.5 (#67387): an empty catalog is never cached.
-        if catalog.is_empty() {
-            return Ok(Arc::new(vec![]));
-        }
         let digest = body_digest(&response.body);
         let (snapshots, date_costs, base) = compile_off_worker(catalog).await?;
+        // 2.4.5 (#67387): an empty catalog is never cached; since 2.6.7 (#74828) neither is one with no usable
+        // providers, such as an error object.
+        if snapshots.is_empty() {
+            return Ok(Arc::new(vec![]));
+        }
         self.write_cache(base, &date_costs, response.etag.as_deref(), &digest).await;
         Ok(Arc::new(apply_date_costs(snapshots, &date_costs, &utc_day())))
     }
@@ -2532,11 +2541,12 @@ impl ModelsDev {
             }
             let (Some(response), Some(digest)) = (response, digest) else { return Ok(false) };
             let catalog = decode_off_worker(response.body.clone()).await?;
-            if catalog.is_empty() {
+            let (snapshots, date_costs, base) = compile_off_worker(catalog).await?;
+            // A nonempty response (an error object, say) can still have no usable providers (2.6.7, #74828).
+            if snapshots.is_empty() {
                 tracing::warn!("Ignored empty models.dev catalog");
                 return Ok(false);
             }
-            let (snapshots, date_costs, base) = compile_off_worker(catalog).await?;
             self.write_cache(base, &date_costs, response.etag.as_deref(), &digest).await;
             *self.pending.lock() = Some((snapshots, date_costs));
             self.invalidate();

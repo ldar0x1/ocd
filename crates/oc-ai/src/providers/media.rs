@@ -135,7 +135,18 @@ fn query_params(value: Option<Value>) -> Option<IndexMap<String, String>> {
     value.and_then(|q| q.as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()))
 }
 
-fn azure(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
+/// Azure OpenAI's `openai` settings (`providers/azure.ts`): the resource's `/openai/v1` (or a deployment's) base URL
+/// with `api-version`, or a proxy `baseURL` with only the `queryParams`; the key as `api-key`, the caller's
+/// `authorization` dropped. Shared by the image and decision entrypoints.
+struct AzureTarget {
+    base: String,
+    query: Option<IndexMap<String, String>>,
+    auth: std::sync::Arc<dyn crate::route::Auth>,
+    headers: Option<IndexMap<String, String>>,
+    body: Option<Object>,
+}
+
+fn azure_target(model_id: &str, s: &mut Settings) -> Result<AzureTarget> {
     let keyless = key_disabled(s);
     let api_key = s.string("apiKey");
     let api_version = s.string("apiVersion");
@@ -164,10 +175,15 @@ fn azure(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
         (format!("{root}/v1"), Some(full_query))
     };
     let credential = Credential::optional(api_key, "apiKey").or_else(Credential::env("AZURE_OPENAI_API_KEY"));
-    let key = if keyless { auth::none() } else { auth::header("api-key", credential) };
-    let auth = auth::and_then(auth::remove("authorization"), key);
-    let mut deployment = Deployment::new(auth, Some(target_base), headers, body);
-    deployment.http = HttpOptions::merge(&[deployment.http.as_ref(), target_query.map(|q| HttpOptions { query: Some(q), ..Default::default() }).as_ref()]);
+    // Without a key the caller's `authorization` header, such as a Microsoft Entra ID token, is the credential.
+    let auth = if keyless { auth::none() } else { auth::and_then(auth::remove("authorization"), auth::header("api-key", credential)) };
+    Ok(AzureTarget { base: target_base, query: target_query, auth, headers, body })
+}
+
+fn azure(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
+    let target = azure_target(model_id, s)?;
+    let mut deployment = Deployment::new(target.auth, Some(target.base), target.headers, target.body);
+    deployment.http = HttpOptions::merge(&[deployment.http.as_ref(), target.query.map(|q| HttpOptions { query: Some(q), ..Default::default() }).as_ref()]);
     Ok(image::openai::model(model_id, &deployment, Some("azure"), Some(take_rest(s)), None, None))
 }
 
@@ -498,6 +514,8 @@ pub fn decision_model(package: &str, model_id: &str, settings: &Object) -> Optio
         "cloudflare-ai-gateway/decisions" => cloudflare_gateway_decision(model_id, &mut s),
         "openai-compatible/decisions" => openai_compatible_decision(model_id, &mut s),
         "openai/decisions" => openai_decision(model_id, &mut s),
+        "azure/decisions" => azure_decision(model_id, &mut s),
+        "google-vertex/decisions" => vertex_decision(model_id, &mut s),
         _ => return None,
     })
 }
@@ -545,6 +563,58 @@ fn openai_decision(model_id: &str, s: &mut Settings) -> Result<DecisionModel> {
     if let Some(q) = query {
         route.endpoint.query = q;
     }
+    Ok(route.model(model_id, None, Some(take_rest(s))))
+}
+
+/// `Azure.decision(id)` (`providers/azure/decisions`, 2.6.7 #74378): OpenAI's `/decisions` on the resource's
+/// `openai.azure.com` host, with `api-version` and the key as `api-key`.
+fn azure_decision(model_id: &str, s: &mut Settings) -> Result<DecisionModel> {
+    let target = azure_target(model_id, s)?;
+    let mut route = openai_decisions::route()
+        .with_provider("azure", None)
+        .with_base_url(Some(target.base))
+        .with_auth(target.auth)
+        .with_headers(target.headers)
+        .with_http(http_body(target.body));
+    if let Some(q) = target.query {
+        route.endpoint.query = q;
+    }
+    Ok(route.model(model_id, None, Some(take_rest(s))))
+}
+
+/// `GoogleVertex.decision(id)` (`providers/google-vertex/decisions`, 2.6.7 #74378): Google's `/decisions` on the
+/// Interactions base URL (`v1beta1/projects/<p>/locations/<l>`, or the global host for an Express Mode key) with an
+/// `accessToken`, Application Default Credentials, an Express Mode key, or nothing for `apiKey: false`.
+fn vertex_decision(model_id: &str, s: &mut Settings) -> Result<DecisionModel> {
+    let access_token = s.string("accessToken");
+    let keyless = key_disabled(s);
+    let api_key = s.string("apiKey");
+    let base = s.string("baseURL");
+    let body = s.body();
+    let headers = s.headers();
+    let location = s.string("location");
+    let project = s.string("project");
+    if api_key.is_some() && access_token.is_some() {
+        return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex apiKey cannot be combined with accessToken or auth"));
+    }
+    let key = gemini::vertex_api_key(api_key.as_deref(), access_token.as_deref(), keyless, project.as_deref(), location.as_deref())?;
+    let location = gemini::vertex_location(location.as_deref());
+    let project = gemini::vertex_project(project.as_deref());
+    let base = match base {
+        Some(b) => b,
+        None => crate::protocols::google_interactions::vertex_base_url(&location, project.clone(), key.is_some())?,
+    };
+    let auth = match key {
+        Some(k) => auth::header("x-goog-api-key", Credential::value(k)),
+        None if keyless => auth::none(),
+        None => gemini::vertex_oauth(access_token.as_deref(), project),
+    };
+    let route = google_decisions::route()
+        .with_provider("google-vertex", Some("vertex"))
+        .with_base_url(Some(base))
+        .with_auth(auth)
+        .with_headers(headers)
+        .with_http(http_body(body));
     Ok(route.model(model_id, None, Some(take_rest(s))))
 }
 

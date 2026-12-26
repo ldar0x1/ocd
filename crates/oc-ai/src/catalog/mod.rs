@@ -26,6 +26,7 @@ pub mod bifrost;
 pub mod config;
 pub mod copilot;
 pub mod gateway;
+pub mod inherit;
 pub mod google_ai_plan;
 pub mod kong;
 pub mod litellm;

@@ -769,12 +769,54 @@ async fn refresh_ignores_an_empty_catalog_and_skips_if_none_match_without_a_dige
     assert_eq!(http.calls().len(), 1);
     assert_eq!(to_json(&service.get().await.unwrap()), fixture_snapshot());
 
+    // 2.6.7 (#74828): a nonempty answer with no usable providers, such as an error object, is ignored too.
+    let previous = cache.values.lock().clone();
+    *http.body.lock() = json!({"error": "unavailable"}).to_string();
+    assert!(!service.refresh(false).await);
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture_snapshot());
+    assert_eq!(*cache.values.lock(), previous);
+
     cache.set(META_KEY, json!({"updatedAt": 0, "version": "unknown", "etag": "W/\"orphan\""})).await.unwrap();
     http.calls.lock().clear();
     *http.body.lock() = fixture2().to_string();
     assert!(service.refresh(false).await);
     assert_eq!(http.calls().iter().map(|c| c.if_none_match.clone()).collect::<Vec<_>>(), [None]);
     assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
+}
+
+/// "builds variants once for providers without speeds" (2.6.7, #74836): a provider with no modes or service tiers
+/// gets no second list (upstream counts the `Variant.resolve` calls; here the result is what's observable).
+#[test]
+fn providers_without_speeds_get_no_second_list() {
+    let (snapshots, _) = decode_snapshot_for_compile(&fixture().to_string()).unwrap();
+    assert!(snapshots[0].speeds.is_none());
+    assert_eq!(to_json(&snapshots), fixture_snapshot());
+    assert_eq!(to_json(&oc_ai::catalog::models_dev::view(&snapshots, true, false)), fixture_snapshot());
+}
+
+/// "discards empty cached snapshots and does not cache an unusable response" (2.6.7, #74828)
+#[tokio::test]
+async fn discards_empty_cached_snapshots_and_does_not_cache_an_unusable_response() {
+    let cache = Arc::new(MemoryCache::default());
+    write_cache(&cache, &json!({"error": "unavailable"}), 0.0).await;
+    assert_eq!(cache.get(DEFAULT_CACHE_KEY).await.unwrap()["base"], json!(gzip_snapshots(&[]).unwrap()));
+    let http = MockHttp::new(&json!({"error": "unavailable"}), 200);
+    let service = ModelsDev::new(options(true, false), cache.clone(), http.clone());
+    assert!(service.get().await.unwrap().is_empty());
+    assert!(!http.calls().is_empty());
+    assert!(cache.values.lock().is_empty());
+}
+
+/// "refresh accepts a provider whose only model is deprecated" (2.6.7, #74828)
+#[tokio::test]
+async fn refresh_accepts_a_provider_whose_only_model_is_deprecated() {
+    let cache = Arc::new(MemoryCache::default());
+    let mut body = fixture();
+    body["acme"]["models"] = json!({"old": source_model("old", json!({"status": "deprecated"}))});
+    let service = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&body, 200));
+    assert!(service.refresh(true).await);
+    let ids: Vec<String> = service.get().await.unwrap().iter().map(|p| p.info.id.clone()).collect();
+    assert_eq!(ids, ["acme"]);
 }
 
 #[tokio::test]

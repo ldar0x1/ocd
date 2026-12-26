@@ -486,7 +486,19 @@ fn bedrock_credentials(value: Option<Value>) -> Option<bc::AwsCredentials> {
     })
 }
 
+/// `apiKey: false` on an Amazon Bedrock package, taken out of the settings.
+fn bedrock_keyless(s: &mut Settings) -> bool {
+    if s.peek("apiKey") == Some(&Value::Bool(false)) {
+        s.take("apiKey");
+        return true;
+    }
+    false
+}
+
 fn amazon_bedrock(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
+    // `apiKey: false` (2.6.7, #70736) sends no credential, no bearer token and no SigV4 signature, leaving
+    // `authorization` to the caller's headers (an identity's token, a gateway's bearer).
+    let keyless = bedrock_keyless(s);
     let api_key = s.string("apiKey");
     let mode = s.string("auth");
     let base = s.string("baseURL");
@@ -499,6 +511,9 @@ fn amazon_bedrock(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
     let body = s.body();
     // Every other setting is a provider option (thinking, effort, serviceTier, guardrail, ...).
     let po = std::mem::take(&mut s.rest);
+    if keyless && mode.is_some() {
+        return Err(ProviderConfigurationError::new("amazon-bedrock", "Amazon Bedrock auth cannot be combined with apiKey: false"));
+    }
     if mode.as_deref() == Some("bearer") && api_key.is_none() && std::env::var("AWS_BEARER_TOKEN_BEDROCK").is_err() {
         return Err(ProviderConfigurationError::new("amazon-bedrock", "Amazon Bedrock bearer auth requires apiKey"));
     }
@@ -507,7 +522,11 @@ fn amazon_bedrock(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
     }
     let cred_region = credentials_value.as_ref().and_then(|c| c.get("region")).and_then(Value::as_str).map(String::from);
     let resolved_region = bc::resolve_region(region.as_deref(), cred_region.as_deref());
-    let auth = bc::bedrock_auth(bc::BedrockAuthOptions { api_key, credentials, profile, mode, service: None, name: None }, &resolved_region);
+    let auth = if keyless {
+        auth::none()
+    } else {
+        bc::bedrock_auth(bc::BedrockAuthOptions { api_key, credentials, profile, mode, service: None, name: None }, &resolved_region)
+    };
     let d = Defaults {
         headers,
         body,
@@ -522,6 +541,7 @@ fn amazon_bedrock(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
 }
 
 fn mantle(model_id: &str, s: &mut Settings, kind: &str) -> Result<LanguageModel> {
+    let keyless = bedrock_keyless(s);
     let api_key = s.string("apiKey");
     let mode = s.string("auth");
     let base = s.string("baseURL");
@@ -532,6 +552,9 @@ fn mantle(model_id: &str, s: &mut Settings, kind: &str) -> Result<LanguageModel>
     let top_p = s.take("topP").and_then(|v| v.as_f64());
     let headers = s.headers();
     let body = s.body();
+    if keyless && mode.is_some() {
+        return Err(ProviderConfigurationError::new("amazon-bedrock", "Amazon Bedrock Mantle auth cannot be combined with apiKey: false"));
+    }
     if mode.as_deref() == Some("bearer") && api_key.is_none() && std::env::var("AWS_BEARER_TOKEN_BEDROCK").is_err() {
         return Err(ProviderConfigurationError::new("amazon-bedrock", "Amazon Bedrock Mantle bearer auth requires apiKey"));
     }
@@ -540,10 +563,14 @@ fn mantle(model_id: &str, s: &mut Settings, kind: &str) -> Result<LanguageModel>
     }
     let cred_region = credentials_value.as_ref().and_then(|c| c.get("region")).and_then(Value::as_str).map(String::from);
     let resolved_region = bc::resolve_region(region.as_deref(), cred_region.as_deref());
-    let auth = bc::bedrock_auth(
-        bc::BedrockAuthOptions { api_key, credentials, profile, mode, service: Some("bedrock-mantle".into()), name: Some("Bedrock Mantle".into()) },
-        &resolved_region,
-    );
+    let auth = if keyless {
+        auth::none()
+    } else {
+        bc::bedrock_auth(
+            bc::BedrockAuthOptions { api_key, credentials, profile, mode, service: Some("bedrock-mantle".into()), name: Some("Bedrock Mantle".into()) },
+            &resolved_region,
+        )
+    };
     let d = Defaults { headers, body, provider_options: std::mem::take(&mut s.rest), generation: top_p.map(|p| GenerationOptions { top_p: Some(p), ..Default::default() }) };
     let v1 = format!("https://bedrock-mantle.{resolved_region}.api.aws/v1");
     match kind {

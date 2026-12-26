@@ -5,7 +5,7 @@ use super::lifecycle::Lifecycle;
 use super::shared::{
     self, claude_version, fit_thinking_budget, flatten_tool_request, match_tool_choice, supports_thinking_block_binding,
     tool_file_media, tool_result_text, unsupported_content, wrapped_system_update, Breakpoints, ToolChoiceMode,
-    THINKING_BINDING_BETA,
+    THINKING_BINDING_BETA, THINKING_TITLES_BETA,
 };
 use super::tool_stream::{PendingTool, ToolStream};
 use super::{decode_json_frame, route_label, Protocol, Step, StreamParser};
@@ -967,8 +967,13 @@ pub fn required_betas(body: &Value) -> Vec<&'static str> {
         betas.push("fast-mode-2026-02-01");
     }
     if let Some(t) = body.get("thinking").and_then(Value::as_object) {
-        if !thinking_off_obj(t) && t.get("block_binding").is_some() {
-            betas.push(THINKING_BINDING_BETA);
+        if !thinking_off_obj(t) {
+            if t.get("block_binding").is_some() {
+                betas.push(THINKING_BINDING_BETA);
+            }
+            if t.get("display").and_then(Value::as_str) == Some("titles") {
+                betas.push(THINKING_TITLES_BETA);
+            }
         }
     }
     betas
@@ -1252,6 +1257,7 @@ fn map_finish_reason(reason: &str) -> FinishReason {
         "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
         "tool_use" => FinishReason::ToolCalls,
         "refusal" => FinishReason::ContentFilter,
+        "schema_enforcement_failed" => FinishReason::Error,
         _ => FinishReason::Unknown,
     }
 }
@@ -1645,9 +1651,15 @@ impl Parser {
                 } else {
                     return Err(self.invalid_event(event));
                 }
+                let d = delta.unwrap();
+                // The structured output broke its schema: fail retryably before finishing, leaving open tool calls
+                // unfinalized (2.6.7, #74842).
+                if d.get("stop_reason").and_then(Value::as_str) == Some("schema_enforcement_failed") {
+                    return Err(AIError::incomplete_stream(ADAPTER, "Anthropic Messages stopped with schema_enforcement_failed")
+                        .with_body(encode(event)));
+                }
                 let usage = map_usage(event.get("usage"), &self.key, Some(event));
                 self.usage = merge_usage(self.usage.take(), usage, &self.key);
-                let d = delta.unwrap();
                 if let Some(stop) = d.get("stop_reason").and_then(Value::as_str) {
                     let metadata = match d.get("stop_sequence").and_then(Value::as_str) {
                         Some(seq) => Some(pm(&self.key, json!({"stopSequence": seq}))),

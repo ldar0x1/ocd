@@ -16,7 +16,7 @@ use crate::route::{Endpoint, Route};
 use crate::types::*;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub const ADAPTER: &str = "openai-chat";
@@ -532,6 +532,8 @@ fn lower_messages(request: &LLMRequest, l: &mut Lowering, hook: Option<&Assistan
             Role::System => {
                 let part = wrapped_system_update(NAME, message)?;
                 let cc = l.cache(part.cache.as_ref());
+                // Sent as a user message, the update needs the same bridge after a tool result as a prompt (2.6.7).
+                bridge(&mut messages, require_assistant_after_tool);
                 if !pending.is_empty() {
                     let mut content = std::mem::take(&mut pending);
                     content.push(text_content(&part.text, cc));
@@ -580,7 +582,8 @@ fn lower_messages(request: &LLMRequest, l: &mut Lowering, hook: Option<&Assistan
             }
             Role::User => {
                 flush(&mut messages, &mut pending, require_assistant_after_tool);
-                messages.push(lower_user(message, l)?);
+                let lowered = lower_user(message, l)?;
+                push_user(&mut messages, lowered, require_assistant_after_tool);
             }
             Role::Assistant => {
                 flush(&mut messages, &mut pending, require_assistant_after_tool);
@@ -600,6 +603,31 @@ fn lower_messages(request: &LLMRequest, l: &mut Lowering, hook: Option<&Assistan
     flush_system(&mut messages, &mut pending, &mut pending_system, require_assistant_after_tool);
     flush(&mut messages, &mut pending, require_assistant_after_tool);
     Ok(messages)
+}
+
+/// `pushUser`: templates that need an assistant turn after a tool (Mistral's) also reject two user messages in a row,
+/// which a turn that failed before answering leaves behind, so those merge (2.6.7, #74387).
+fn push_user(messages: &mut Vec<Value>, next: Value, strict: bool) {
+    let is_user = |m: &Value| m.get("role").and_then(Value::as_str) == Some("user");
+    let previous = messages.last().filter(|m| is_user(m));
+    if !strict || previous.is_none() || !is_user(&next) {
+        messages.push(next);
+        return;
+    }
+    let parts = |content: &Value| -> Vec<Value> {
+        match content {
+            Value::String(text) => vec![text_content(text, None)],
+            Value::Array(items) => items.clone(),
+            _ => vec![],
+        }
+    };
+    let previous = messages.pop().unwrap();
+    let (before, after) = (previous.get("content").cloned().unwrap_or(Value::Null), next.get("content").cloned().unwrap_or(Value::Null));
+    let content = match (&before, &after) {
+        (Value::String(a), Value::String(b)) => Value::String(format!("{a}\n{b}")),
+        _ => Value::Array([parts(&before), parts(&after)].concat()),
+    };
+    messages.push(json!({"role": "user", "content": content}));
 }
 
 fn has_tool_history(messages: &[Message]) -> bool {
@@ -839,6 +867,8 @@ pub struct ChatParser {
     reasoning_emitted: bool,
     latest_tool_index: Option<i64>,
     next_tool_index: i64,
+    /// Where a wire `index` reused by a call with a new `id` now points, so its later chunks follow that call.
+    tool_index_aliases: HashMap<i64, i64>,
     require_finish_reason: bool,
     pub hooks: Box<dyn ChatStreamHooks>,
     pub error_issue_suffix: bool,
@@ -1014,6 +1044,7 @@ impl ChatParser {
             reasoning_emitted: false,
             latest_tool_index: None,
             next_tool_index: 0,
+            tool_index_aliases: HashMap::new(),
             require_finish_reason: compat.require_finish_reason.unwrap_or(true),
             hooks: Box::new(NoHooks),
             error_issue_suffix: false,
@@ -1176,10 +1207,23 @@ impl ChatParser {
             let matched = self.tool_index_by_id(tid);
             let fallback = if count > 1 { position as i64 } else { self.latest_tool_index.unwrap_or(position as i64) };
             let fallback_id = self.tool_at(fallback).map(|t| t.id.clone()).or_else(|| self.pending.get(&fallback).and_then(|p| p.id.clone()));
-            let index = tool.get("index").and_then(Value::as_i64).or(matched).unwrap_or_else(|| match (tid, &fallback_id) {
-                (Some(id), Some(fid)) if !fid.is_empty() && fid != id => self.next_tool_index,
-                _ => fallback,
+            // Some providers (Ollama) send every parallel call at the same `index`, each with a new `id`: that
+            // `index` then names the newest call (2.6.7, #74387).
+            let wire_index = tool.get("index").and_then(Value::as_i64);
+            let wire = wire_index.map(|i| self.tool_index_aliases.get(&i).copied().unwrap_or(i));
+            let occupant = wire.and_then(|w| {
+                self.tool_at(w).map(|t| t.id.clone()).or_else(|| self.pending.get(&w).and_then(|p| p.id.clone()))
             });
+            let reused = matches!((tid, occupant.as_deref()), (Some(id), Some(o)) if !o.is_empty() && o != id);
+            let index = (if reused { Some(matched.unwrap_or(self.next_tool_index)) } else { wire })
+                .or(matched)
+                .unwrap_or_else(|| match (tid, &fallback_id) {
+                    (Some(id), Some(fid)) if !fid.is_empty() && fid != id => self.next_tool_index,
+                    _ => fallback,
+                });
+            if let (true, Some(i)) = (reused, wire_index) {
+                self.tool_index_aliases.insert(i, index);
+            }
             let current = self.tool_at(index).cloned();
             let pending = self.pending.get(&index).cloned();
             let custom = tool.get("custom").filter(|c| c.is_object());

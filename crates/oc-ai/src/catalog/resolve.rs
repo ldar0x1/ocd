@@ -128,10 +128,9 @@ pub struct IdentityAuth {
 /// placeholder, which the sidecar's transport removes before the request leaves.
 pub const IDENTITY_KEY: &str = "opencode-identity-bearer";
 
-/// Packages whose auth isn't a plain key (request signing): an identity's token leaves it in place. Since 2.6.4
-/// (#70208) Google Vertex, like Azure, takes `apiKey: false` as "the caller's `authorization` header is the
-/// credential", so an identity's token replaces its default credentials.
-fn keeps_own_auth(package: Option<&str>) -> bool {
+/// Amazon Bedrock's packages build `apiKey: false` themselves (2.6.7, #70736): no bearer token and no SigV4 signature,
+/// and an error when `auth` names a mode, so the setting reaches their builder.
+fn builds_keyless(package: Option<&str>) -> bool {
     package_name(package.unwrap_or_default()).starts_with("@opencode/ai/providers/amazon-bedrock")
 }
 
@@ -276,21 +275,49 @@ fn unresolved(model: &ModelInfo, base_url: &str) -> Option<ResolveError> {
 /// model settings while `region` is a provider setting, so `${AWS_REGION}` takes a string `region` setting first.
 fn prepare_provider_settings(model: &ModelInfo, mut settings: Object, options: &ResolveOptions) -> Result<Object, ResolveError> {
     let Some(base_url) = settings.get("baseURL").and_then(Value::as_str).map(String::from) else { return Ok(settings) };
-    if !base_url.contains("${") {
-        return Ok(settings);
-    }
     let region = settings.get("region").and_then(Value::as_str).map(String::from);
+    let prepared = prepare_provider_url(model, &base_url, region.as_deref(), options)?;
+    if prepared != base_url {
+        settings.insert("baseURL".into(), Value::String(prepared));
+    }
+    Ok(settings)
+}
+
+/// `prepareProviderURL`: `${VAR}` in a base URL from the environment, `${AWS_REGION}` from `region` first.
+fn prepare_provider_url(model: &ModelInfo, base_url: &str, region: Option<&str>, options: &ResolveOptions) -> Result<String, ResolveError> {
+    if !base_url.contains("${") {
+        return Ok(base_url.to_string());
+    }
     let prepared = PLACEHOLDER
-        .replace_all(&base_url, |c: &regex::Captures<'_>| {
-            let value = if &c[1] == "AWS_REGION" && region.is_some() { region.clone() } else { options.env(&c[1]) };
+        .replace_all(base_url, |c: &regex::Captures<'_>| {
+            let value = if &c[1] == "AWS_REGION" && region.is_some() { region.map(String::from) } else { options.env(&c[1]) };
             value.unwrap_or_else(|| c[0].to_string())
         })
         .into_owned();
     if let Some(failure) = unresolved(model, &prepared) {
         return Err(failure);
     }
-    if prepared != base_url {
-        settings.insert("baseURL".into(), Value::String(prepared));
+    Ok(prepared)
+}
+
+/// `ModelResolver.prepare`'s settings: what the provider passes on to a model on the selected variant's package
+/// ([`super::inherit::inherited_settings`]) under the variant's own. A foreign endpoint can still use the provider's
+/// AWS `region` in its URL, so a `${AWS_REGION}` the model's settings leave unfilled takes it (2.6.7, #74896).
+fn prepared_settings(
+    provider: Option<&ProviderInfo>,
+    selected_variant: &ModelInfo,
+    options: &ResolveOptions,
+) -> Result<Option<Object>, ResolveError> {
+    let defaults = super::inherit::inherited_settings(provider, selected_variant.package.as_deref());
+    let mut settings = merge_overlay(defaults.as_ref(), model_settings(selected_variant.settings.as_ref()).as_ref());
+    let region = provider.and_then(|p| p.settings.as_ref()).and_then(|s| s.get("region")).and_then(Value::as_str);
+    if let (Some(region), Some(settings)) = (region, settings.as_mut()) {
+        if let Some(base_url) = settings.get("baseURL").and_then(Value::as_str).map(String::from) {
+            if !settings.contains_key("region") {
+                let prepared = prepare_provider_url(selected_variant, &base_url, Some(region), options)?;
+                settings.insert("baseURL".into(), Value::String(prepared));
+            }
+        }
     }
     Ok(settings)
 }
@@ -334,7 +361,8 @@ pub fn native_credential_settings(provider_id: &str, specifier: &str, credential
 
 /// `CONNECTION_SETTINGS`: settings a provider's plugin sets or reads for the whole provider, which only its own
 /// package paths take. Its models on other packages (Azure's Claude models on anthropic-compatible) would send them
-/// as provider options.
+/// as provider options. A provider declared with `canonical` copies its canonical provider's settings, so it takes
+/// the same exclusions (2.6.7, #74596).
 fn foreign_connection_keys(provider_id: &str, specifier: &str) -> &'static [&'static str] {
     let (package, keys): (&str, &'static [&'static str]) = match provider_id {
         "azure" => ("@opencode/ai/providers/azure", &["resourceName", "apiVersion", "useDeploymentBasedUrls"]),
@@ -409,7 +437,7 @@ pub fn from_catalog_model(
     // AI SDK-only settings, connection settings for another package of the provider, and credential keys never
     // reach the package (2.6.4, #68623 and #69891).
     let mut dropped: Vec<&str> = super::native_options::SDK_SETTINGS.to_vec();
-    dropped.extend_from_slice(foreign_connection_keys(&resolved.provider_id, &specifier));
+    dropped.extend_from_slice(foreign_connection_keys(resolved.canonical.as_deref().unwrap_or(&resolved.provider_id), &specifier));
     if credential.is_some() {
         dropped.extend_from_slice(&["accessToken", "apiKey", "authToken"]);
     }
@@ -721,7 +749,7 @@ pub fn from_catalog_media(
     // AI SDK-only settings, connection settings for another package of the provider, and credential keys never
     // reach the package (2.6.4, #68623 and #69891).
     let mut dropped: Vec<&str> = super::native_options::SDK_SETTINGS.to_vec();
-    dropped.extend_from_slice(foreign_connection_keys(&resolved.provider_id, &specifier));
+    dropped.extend_from_slice(foreign_connection_keys(resolved.canonical.as_deref().unwrap_or(&resolved.provider_id), &specifier));
     if credential.is_some() {
         dropped.extend_from_slice(&["accessToken", "apiKey", "authToken"]);
     }
@@ -818,10 +846,7 @@ pub fn resolve_media(
 ) -> Result<MediaModel, ResolveError> {
     let selected_variant = with_variant(selected, variant)?;
     let mut runtime_info = selected_variant.clone();
-    runtime_info.settings = merge_overlay(
-        provider.and_then(|p| p.settings.as_ref()),
-        model_settings(selected_variant.settings.as_ref()).as_ref(),
-    );
+    runtime_info.settings = prepared_settings(provider, &selected_variant, options)?;
     apply_identity(&mut runtime_info, options);
     // Same no-key rule as chat in `resolve_model`. A built image or decision model can't have its auth swapped like
     // chat, so the package gets `apiKey: false` up front and builds the model without auth.
@@ -846,7 +871,7 @@ pub fn request_base_url(
     options: &ResolveOptions,
 ) -> Result<Option<Value>, ResolveError> {
     let selected_variant = with_variant(selected, variant)?;
-    let settings = merge_overlay(provider.and_then(|p| p.settings.as_ref()), model_settings(selected_variant.settings.as_ref()).as_ref());
+    let settings = prepared_settings(provider, &selected_variant, options)?;
     let prepared = prepare_provider_settings(&selected_variant, settings.unwrap_or_default(), options)?;
     Ok(prepared.get("baseURL").cloned())
 }
@@ -860,17 +885,17 @@ pub fn resolve_model(
 ) -> Result<ResolvedModel, ResolveError> {
     let selected_variant = with_variant(selected, variant)?;
     let mut runtime_info = selected_variant.clone();
-    runtime_info.settings = merge_overlay(
-        provider.and_then(|p| p.settings.as_ref()),
-        model_settings(selected_variant.settings.as_ref()).as_ref(),
-    );
+    runtime_info.settings = prepared_settings(provider, &selected_variant, options)?;
     apply_identity(&mut runtime_info, options);
     // `apiKey: false` sends no key: a native chat package builds its route without one (`Auth.fromAuthentication`),
     // which here means building it keyless and sending no auth.
     let identity_keyless = runtime_info.settings.as_ref().and_then(|s| s.get("apiKey")) == Some(&Value::Bool(false))
         && !is_aisdk(runtime_info.package.as_deref());
     let mut built_info = runtime_info.clone();
-    if identity_keyless && let Some(settings) = built_info.settings.as_mut() {
+    if identity_keyless
+        && !builds_keyless(runtime_info.package.as_deref())
+        && let Some(settings) = built_info.settings.as_mut()
+    {
         settings.shift_remove("apiKey");
     }
     let model = from_catalog_model(&built_info, credential, options)?;
@@ -878,7 +903,7 @@ pub fn resolve_model(
         && credential.is_none()
         && !has_configured_auth(&runtime_info)
         && uses_api_key_auth(runtime_info.package.as_deref());
-    let keyless = keyless || (identity_keyless && !keeps_own_auth(runtime_info.package.as_deref()));
+    let keyless = keyless || identity_keyless;
     let language_model = if keyless { model.map_route(|route| route.auth(auth::none())) } else { model };
     Ok(ResolvedModel {
         language_model,

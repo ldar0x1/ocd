@@ -8,6 +8,7 @@ use super::lifecycle::Lifecycle;
 use super::shared::{
     self, fit_thinking_budget, flatten_tool_request, match_tool_choice, supports_thinking_block_binding, tool_file_media, tool_result_text,
     unsupported_content, wrapped_system_update, MistralIdNormalizer, ToolChoiceMode, THINKING_BINDING_BETA,
+    THINKING_TITLES_BETA,
 };
 use super::tool_stream::{PendingTool, ToolStream};
 use super::{route_label, Protocol, Step, StreamParser};
@@ -544,6 +545,7 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
             o.insert("top_k".into(), num(k));
         }
         let binding = thinking.as_ref().map(|t| t.contains_key("block_binding")).unwrap_or(false);
+        let titles = thinking.as_ref().and_then(|t| t.get("display")).and_then(Value::as_str) == Some("titles");
         if let Some(t) = thinking {
             o.insert("thinking".into(), Value::Object(t));
         }
@@ -551,9 +553,17 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
             let (key, value) = effort_fields(&request.model.id, effort);
             o.insert(key.into(), value);
         }
-        // Converse takes Anthropic betas in the body, and Bedrock rejects `block_binding` without this one.
+        // Converse takes Anthropic betas in the body (Bedrock rejects `block_binding` without its beta); the titles
+        // beta goes only when requested, as HIPAA organisations reject it.
+        let mut betas = Vec::new();
         if binding {
-            o.insert("anthropic_beta".into(), json!([THINKING_BINDING_BETA]));
+            betas.push(THINKING_BINDING_BETA);
+        }
+        if titles {
+            betas.push(THINKING_TITLES_BETA);
+        }
+        if !betas.is_empty() {
+            o.insert("anthropic_beta".into(), json!(betas));
         }
         if o.is_empty() { None } else { Some(Value::Object(o)) }
     };

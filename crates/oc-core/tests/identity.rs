@@ -886,6 +886,40 @@ async fn sends_the_identitys_token_to_azure_and_google_vertex_instead_of_their_o
     }
 }
 
+/// identity.test.ts (2.6.7, #70736): "sends the identity's token to Amazon Bedrock without AWS credentials". Bedrock
+/// takes the identity's `apiKey: false` as "no credential": no bearer token and no SigV4 signature, the identity's
+/// `authorization` header instead. Fixture AWS keys stand in for upstream's ambient ones (this binary's tests share
+/// the environment), and keep anything from being read if Bedrock ever signed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sends_the_identitys_token_to_amazon_bedrock_without_aws_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let (captured, origin) = gateway().await;
+    let models = models();
+    let config = document(json!({
+        "identities": {"corp": {"type": "command", "name": "Corp", "command": script(dir.path(), "corp", &runs, "corp-token", None, 0)}},
+        "providers": {"bedrock-gateway": {
+            "identity": "corp",
+            "package": "@opencode/ai/providers/amazon-bedrock",
+            "settings": {
+                "baseURL": format!("{origin}/bedrock"),
+                "region": "us-west-2",
+                "credentials": {"accessKeyId": "AKIAFIXTURE", "secretAccessKey": "fixture-secret"},
+            },
+            "models": {"chat": {"name": "Chat"}},
+        }},
+    }));
+    let catalog = configure(&models, &[config]).await;
+    send(&models, &catalog, "bedrock-gateway", "chat").await.unwrap();
+    let requests = captured.lock().unwrap().requests.clone();
+    assert_eq!(requests.len(), 1);
+    let (path, headers) = &requests[0];
+    assert_eq!(path, "/bedrock/model/chat/converse-stream");
+    assert_eq!(header(headers, "authorization").as_deref(), Some("Bearer corp-token"));
+    assert_eq!(header(headers, "x-amz-date"), None);
+    assert_eq!(header(headers, "x-amz-security-token"), None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keeps_connections_made_with_a_providers_own_methods_while_it_offers_only_the_identitys() {
     let (_idp, issuer) = identity_provider().await;
