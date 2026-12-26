@@ -1919,6 +1919,34 @@ impl Store {
         true
     }
 
+    /// The forms of a location-wide list (`form.list({location})`). Its global forms (MCP elicitations) replace
+    /// that location's, as 2.6.7's `form.sync("global")` does, so one answered elsewhere clears; a global form held
+    /// with no location counts as this location's. Session forms only join their session's list: the session read
+    /// replaces those (2.6.7 has no location-wide session read). Whether the store changed.
+    pub fn apply_location_forms(&mut self, dir: &str, list: Vec<FormInfo>) -> bool {
+        let (global, sessions): (Vec<FormInfo>, Vec<FormInfo>) = list.into_iter().partition(|f| f.session_id == "global");
+        let held = |store: &Store| -> Vec<(String, Option<String>)> {
+            store.forms.get("global").map(|v| v.iter().map(|(f, l)| (f.id.clone(), l.as_ref().map(|l| l.directory.clone()))).collect()).unwrap_or_default()
+        };
+        let before = held(self);
+        let location = LocationRef { directory: dir.to_string(), workspace_id: None };
+        let entry = self.forms.entry("global".to_string()).or_default();
+        entry.retain(|(_, l)| l.as_ref().is_some_and(|l| l.directory != dir));
+        entry.extend(global.into_iter().map(|f| (f, Some(location.clone()))));
+        if entry.is_empty() {
+            self.forms.remove("global");
+        }
+        let mut changed = held(self) != before;
+        for f in sessions {
+            let entry = self.forms.entry(f.session_id.clone()).or_default();
+            if !entry.iter().any(|(x, _)| x.id == f.id) {
+                entry.push((f, None));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Start a session's form list (`form.sync`): form events that arrive meanwhile are kept over its answer. The
     /// token the answer is handed back with ([`Store::form_read_end`]).
     pub fn form_read_begin(&mut self, sid: &str) -> u64 {

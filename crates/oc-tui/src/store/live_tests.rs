@@ -970,3 +970,26 @@ fn syncing_a_familys_permissions_and_forms_changes_only_sessions_with_something_
     assert_eq!(attention(&store), ["frm_waiting"]);
     assert_eq!(changes, 1);
 }
+
+// solid/data.ts `form.sync("global")` (2.6.7): the location's global forms are replaced by its list, other
+// locations' are kept, and a session's forms only join its list (the session read replaces those).
+#[test]
+fn a_location_wide_form_list_replaces_that_locations_global_forms() {
+    let global = |id: &str| FormInfo { id: id.into(), session_id: "global".into(), title: "Sign in".into(), ..Default::default() };
+    let mut store = Store::new("/project");
+    let elsewhere = LocationRef { directory: "/other".into(), workspace_id: None };
+    store.forms.insert("global".into(), vec![(global("frm_answered"), None), (global("frm_other"), Some(elsewhere.clone()))]);
+    store.forms.insert("ses_child".into(), vec![(form("frm_session"), None)]);
+
+    assert!(store.apply_location_forms("/project", vec![global("frm_new"), form("frm_more")]));
+    let held: Vec<(String, Option<String>)> =
+        store.global_forms().into_iter().map(|(f, l)| (f.id.clone(), l.map(|l| l.directory.clone()))).collect();
+    assert_eq!(held, [("frm_other".to_string(), Some("/other".to_string())), ("frm_new".to_string(), Some("/project".to_string()))]);
+    assert_eq!(form_ids(&store), ["frm_session", "frm_more"]);
+
+    // The same list again changes nothing; an empty one clears the location's global forms only.
+    assert!(!store.apply_location_forms("/project", vec![global("frm_new")]));
+    assert!(store.apply_location_forms("/project", vec![]));
+    assert_eq!(store.global_forms().len(), 1);
+    assert_eq!(form_ids(&store), ["frm_session", "frm_more"]);
+}

@@ -1310,17 +1310,16 @@ impl App {
         });
         let c = self.client.clone();
         let d2 = dir.clone();
-        self.spawn(async move { c.forms(Some(&d2)).await }, |app, r| {
-            if let Ok(list) = r {
-                for f in list {
-                    let entry = app.store.forms.entry(f.session_id.clone()).or_default();
-                    if !entry.iter().any(|(x, _)| x.id == f.id) {
-                        entry.push((f, None));
-                    }
-                }
+        let d3 = dir.clone();
+        self.spawn(async move { c.forms(Some(&d2)).await }, move |app, r| {
+            if let Ok(list) = r
+                && app.store.apply_location_forms(&d3, list)
+            {
                 app.dirty = true;
             }
         });
+        // The location's pending permissions join their sessions' lists (ocd's own boot read; 2.6.7 reads them per
+        // session, and that read replaces the list, #72910).
         let c = self.client.clone();
         self.spawn(async move { c.permissions(Some(&dir)).await }, |app, r| {
             if let Ok(list) = r {
