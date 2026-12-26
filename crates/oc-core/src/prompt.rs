@@ -6,14 +6,16 @@ use oc_ai::types::{ContentPart, Message, ToolContent, ToolResultValue};
 pub const SYSTEM: &str = include_str!("../../../assets/prompt/system/default.txt");
 const GPT: &str = include_str!("../../../assets/prompt/system/gpt.txt");
 const ASTRA: &str = include_str!("../../../assets/prompt/system/gpt-astra.txt");
+const ASTRA_6_3: &str = include_str!("../../../assets/prompt/system/gpt-astra-6.3.txt");
 const GPT_6_2: &str = include_str!("../../../assets/prompt/system/gpt-6.2.txt");
 const META: &str = include_str!("../../../assets/prompt/system/meta.txt");
+const META_EMBER: &str = include_str!("../../../assets/prompt/system/meta-ember.txt");
 const TRINITY: &str = include_str!("../../../assets/prompt/system/trinity.txt");
 const ANTHROPIC: &str = include_str!("../../../assets/prompt/system/anthropic.txt");
 const KIMI: &str = include_str!("../../../assets/prompt/system/kimi.txt");
 
 /// Model ids that take the GPT-6.2 prompt (`GPT_6_2` in `plugin/optimize.ts`), matched anywhere in the id.
-const GPT_6_2_IDS: &[&str] = &["gpt-6.2", "gpt-6-2", "gpt-62", "gpt-latest", "gpt-sol-latest", "gpt-astra-latest", "gpt-terra-latest"];
+const GPT_6_2_IDS: &[&str] = &["gpt-6.2", "gpt-6-2", "gpt-62", "gpt-latest", "gpt-sol-latest", "gpt-terra-latest"];
 
 /// `SessionSystemPrompt.render`: replaces the first `${OPENCODE_TOOL_GUIDANCE}`.
 pub fn render(prompt: &str, tools: &[&str]) -> String {
@@ -88,31 +90,72 @@ fn is_kimi(model: &ModelIdentity) -> bool {
     }
 }
 
-/// The model-family hooks (`OptimizePlugin`): each matching family's template overrides or is appended to `base`.
+/// `opencode.prompt.openai`: GPT-6.2's prompt (derived from Codex's, where GPT-6.2 Sol and Astra share the same core
+/// instructions), Astra's (6.3 and later, or `gpt-astra-latest`, take the 6.3 one, #70836), else GPT's.
+fn openai_prompt(id: &str) -> Option<&'static str> {
+    if id.contains("gpt-astra-latest") {
+        return Some(ASTRA_6_3);
+    }
+    if GPT_6_2_IDS.iter().any(|prefix| id.contains(prefix)) {
+        return Some(GPT_6_2);
+    }
+    if !id.contains("gpt") {
+        return None;
+    }
+    if !id.contains("astra") {
+        return Some(GPT);
+    }
+    // `/gpt-(\d)(?:[.-]?(\d+))?-astra\b/`
+    static ASTRA_VERSION: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"gpt-([0-9])(?:[.-]?([0-9]+))?-astra\b").unwrap());
+    let Some(caps) = ASTRA_VERSION.captures(id) else { return Some(ASTRA) };
+    let major: u64 = caps[1].parse().unwrap_or(0);
+    let minor: u64 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+    Some(if major > 6 || (major == 6 && minor >= 3) { ASTRA_6_3 } else { ASTRA })
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Override,
+    Append,
+    /// After the base's opening line (`after-first-line`).
+    AfterFirstLine,
+}
+
+/// `combine` in `plugin/optimize.ts`.
+fn combine(text: String, rendered: &str, mode: Mode) -> String {
+    match mode {
+        Mode::Override => rendered.to_string(),
+        Mode::Append => format!("{text}\n\n{rendered}"),
+        Mode::AfterFirstLine => {
+            let Some(newline) = text.find('\n') else { return format!("{text}\n\n{rendered}") };
+            let head = &text[..newline];
+            let tail = text[newline + 1..].trim_start_matches('\n');
+            if tail.is_empty() {
+                format!("{head}\n\n{rendered}")
+            } else {
+                format!("{head}\n\n{}\n\n{tail}", rendered.trim_end())
+            }
+        }
+    }
+}
+
+/// The model-family hooks (`OptimizePlugin`): each matching family's template overrides `base`, is appended to it, or
+/// (Muse Ember's, #70347) goes after its opening line.
 fn family(mut base: String, tools: &[&str], model: &ModelIdentity) -> String {
     let id = model.id.to_lowercase();
-    // Derived from Codex's prompts, where GPT-6.2 Sol and Astra share the same core instructions.
-    let gpt_6_2 = GPT_6_2_IDS.iter().any(|prefix| id.contains(prefix));
-    let gpt = if gpt_6_2 {
-        GPT_6_2
-    } else if id.contains("astra") {
-        ASTRA
-    } else {
-        GPT
-    };
-    let hooks: [(bool, &str, bool); 5] = [
-        (gpt_6_2 || id.contains("gpt"), gpt, false),
-        (id.contains("claude"), ANTHROPIC, true),
-        (id.contains("trinity"), TRINITY, false),
-        (id.contains("muse"), META, true),
-        (is_kimi(model), KIMI, true),
+    let rules: [(Option<&str>, Mode); 6] = [
+        (openai_prompt(&id), Mode::Override),
+        (id.contains("claude").then_some(ANTHROPIC), Mode::Append),
+        (id.contains("trinity").then_some(TRINITY), Mode::Override),
+        (id.contains("muse-ember").then_some(META_EMBER), Mode::AfterFirstLine),
+        (id.contains("muse").then_some(META), Mode::Append),
+        (is_kimi(model).then_some(KIMI), Mode::Append),
     ];
-    for (matched, template, append) in hooks {
-        if !matched {
-            continue;
+    for (template, mode) in rules {
+        if let Some(template) = template {
+            base = combine(base, &render(template, tools), mode);
         }
-        let rendered = render(template, tools);
-        base = if append { format!("{base}\n\n{rendered}") } else { rendered };
     }
     base
 }
@@ -1000,6 +1043,19 @@ mod tests {
             ("gpt-6-2-sol", render(GPT_6_2, tools)),
             ("openai-gpt-62-sol", render(GPT_6_2, tools)),
             ("gpt-6.2-astra", render(GPT_6_2, tools)),
+            // 2.6.4 (#70836): Astra 6.3 and later, and `gpt-astra-latest`, take the 6.3 prompt.
+            ("gpt-5-astra", render(ASTRA, tools)),
+            ("gpt-6.1-astra", render(ASTRA, tools)),
+            ("gpt-astra-latest", render(ASTRA_6_3, tools)),
+            ("~openai/gpt-astra-latest", render(ASTRA_6_3, tools)),
+            ("gpt-6.3-astra", render(ASTRA_6_3, tools)),
+            ("gpt-6.4-astra", render(ASTRA_6_3, tools)),
+            ("gpt-7-astra", render(ASTRA_6_3, tools)),
+            ("openai/gpt-6-3-astra-fast", render(ASTRA_6_3, tools)),
+            ("gateway-gpt-63-astra", render(ASTRA_6_3, tools)),
+            ("gpt-5-codex", render(GPT, tools)),
+            ("gpt-6", render(GPT, tools)),
+            ("o3", fallback.clone()),
             ("gpt-sol-latest", render(GPT_6_2, tools)),
             ("gpt-latest", render(GPT_6_2, tools)),
             ("gpt-6.3-sol", render(GPT, tools)),
@@ -1013,12 +1069,34 @@ mod tests {
             ("orca/orcacyber-k3.1-pro", fallback.clone()),
             ("trinity", render(TRINITY, tools)),
             ("meta/muse-spark-1.1", format!("{fallback}\n\n{}", render(META, tools))),
-            ("muse-ember-1.0", format!("{fallback}\n\n{}", render(META, tools))),
             ("llama-3.3", fallback.clone()),
         ];
         for (id, expected) in cases {
             assert_eq!(&base(id), expected, "{id}");
         }
         assert!(!META.contains("{{MODEL_NAME}}"));
+    }
+
+    /// optimize.test.ts (2.6.4, #70347) "inserts the Muse Ember prompt after the opening line alongside the Meta
+    /// prompt".
+    #[test]
+    fn inserts_the_muse_ember_prompt_after_the_opening_line_alongside_the_meta_prompt() {
+        let tools: &[&str] = &["shell", "read", "grep", "glob", "edit", "write", "patch"];
+        let model = |id| ModelIdentity { id, name: "", provider_id: "test", family: None };
+        let fallback = render(SYSTEM, tools);
+        let newline = fallback.find('\n').unwrap();
+        let (opening, rest) = (&fallback[..newline], fallback[newline + 1..].trim_start_matches('\n'));
+        for id in ["muse-ember-1.1", "meta/muse-ember-1.1", "muse-ember-1.0", "muse-ember-1-1", "muse-ember-1.1-free"] {
+            let expected = format!("{opening}\n\n{}\n\n{rest}\n\n{}", META_EMBER.trim_end(), render(META, tools));
+            assert_eq!(system_parts(None, tools, &model(id), "").remove(0), expected, "{id}");
+        }
+        // A single-line base still separates with a blank line.
+        let single = "You are an AI agent.";
+        assert_eq!(family(single.to_string(), tools, &model("muse-ember-1.1")), format!("{single}\n\n{META_EMBER}\n\n{}", render(META, tools)));
+        // Other Muse models get only meta.txt; models outside Muse (ember IDs included) are untouched.
+        for id in ["muse-spark-1.3", "fireworks/ember-1", "ember-1", "gemini-2.5-pro"] {
+            let expected = if id.contains("muse") { format!("{fallback}\n\n{}", render(META, tools)) } else { fallback.clone() };
+            assert_eq!(system_parts(None, tools, &model(id), "").remove(0), expected, "{id}");
+        }
     }
 }
