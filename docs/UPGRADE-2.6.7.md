@@ -466,3 +466,185 @@ Batch entries are added here as they merge.
     load average about 12) and pass alone.
   - Left for later: nothing in S7's scope. S10 owns Persistent on the provider/variant layer (the subagent change here
     only drops the openai gate).
+- **S2** (done): the durable session doorbell (#67630, upstream 8a931cdba3).
+  - Storage: migration 79 `20261218030000_session_doorbell` (listed before `20261220221803_clear_env_secret`; 80
+    migrations) adds `session_v2.doorbell` and its partial index, backfills it from `session_inbox.wake_on_restart`
+    and zeroes the marks, keeping the column. `schema.sql` and the schema fixture are now the 2.6.7 binary's own dump
+    (`schema-2.6.7.txt`). A committed revert clears the doorbell (projector).
+  - `oc_core::doorbell`: `ring`, `peek` (a reverted session is muted), `take`, `claim_and_take`, `silence`, `abandon`,
+    `list_ringing`, `silence_idle`, `transfer_wake_on_restart`, and `Durable`, the coordinator's SQLite doorbell.
+  - Coordinator rewritten as 2.6.7's run-coordinator: `Doorbell` trait (in-memory one for tests), `wake` = ring +
+    poke, `poke`, a `started` hook that can take the doorbell itself or silence the start (no drain, no settled hook,
+    joiners run again), the drain loop taking the doorbell after each drain, settlement rechecking through `recheck`
+    and an interrupt epoch, `silence_idle` after a failed exit, teardown leaving the bell, a synchronous `interrupt`,
+    no drain scope (always `input`).
+  - Execution driver: `claimOnCommit` in the started commit (continued keeps the bell; a start a stop overtook takes
+    nothing; unforced with nothing to take is silenced), a failed drain re-rings when the boundary head moved and work
+    is drainable unless interrupted, `silenceIdle`. `App::interrupt_execution(resume)`: silence, re-ring only for
+    control-boundary work, interrupt, all in one transaction, then poke; `stop_execution` silences even when idle.
+  - Admissions ring in their own commit: `inbox::admit(wake)`, `Sessions::prompt` unless `resume: false`,
+    `Sessions::synthetic(wake)`, compaction (including a coalesced request), steer via `PATCH .../inbox/{id}`, move;
+    callers then poke (prompt/synthetic routes, goal, video, Code Mode jobs and agents, cross-session messages, host,
+    Console watches, home memory, subagent reports, automation notices). `resume: false` and restart-recovery notices
+    ring nothing. Revert clear pokes. Automation: `Prompter::poke`, a coalesced timer prompt rings in a transaction
+    then pokes, `rewake` only pokes unclaimed unreverted sessions. `complete_background_waking`, `retire_wakes`,
+    `marked_wakes`, `mark_wake_on_restart`, `should_wake_synthetic` and `release_through` are gone;
+    `Sessions::release` leaves the doorbell alone; `Sessions::pokeable` replaces the wake checks.
+  - Restart (bridge for S3): `resume_suspended` runs `transfer_wake_on_restart` first at every boot (older ocd 0.6.x
+    and opencode < 2.6.7 may share the database); the deferred list is `list_ringing` minus suspended sessions, each
+    `silence_idle`d or poked once recovery is done; the exhausted-budget branch releases and silences; dead and
+    cancelled children and dead workers are abandoned (claim and doorbell).
+  - S15's `ocd run` grace premise holds: an item admitted with `resume: false` never rings, so nothing starts it.
+  - User-visible: a user stop now keeps queued work from reviving on its own (also across restarts); an interrupt with
+    resume drains queued prompts after the steered work in the same busy period; a reverted session's pending work
+    waits until the revert clears; marks an older binary leaves are drained at the next managed-service start.
+  - Tests: `coordinator.rs` (26, run-coordinator suite incl. silenced start and silence-after-failure), new
+    `session_doorbell.rs` (lifecycle with coalesced wake, `resume: false`, idle stop silencing, restart pokes ringing
+    but not reverted until clear, `wake_on_restart` transfer, stale doorbell silenced, resume with input, resume with
+    only queued work), `stored.rs` migration backfill test and the 2.6.7 schema test, automation rewake-without-ring,
+    automation_event doorbell assertion, subagent_report wake cases on the doorbell; every other test moved to the new
+    APIs; the v1 import fixture gained the `doorbell` column. Full fenced suite: 5,353 passed, 3 failed, 15 ignored;
+    `v1_import` was real (fixed, passes alone), `automation_event`'s watch-expiry test and the TUI's
+    `perf_frame_cost_independent_of_transcript_length` pass alone (load flakes).
+  - Side by side: new `doorbell267` 4 of 4 identical against 2.6.7; reruns `join264` 3/3, `run267` 1/1, `daemon231`
+    2/2, `goal` 6/6, `subagent` 5/6, `stop` 5/8, `session225` 7/10, the differences all ephemeral delta splitting,
+    event order or 2.6.7's system prompt, none in the inbox or doorbell.
+  - Left for S3: Phase 4 as upstream (poke `listRinging` minus `unaccounted`, only when Phases 1-3 complete normally,
+    so a failed sweep leaves an admitted report's doorbell untouched; ocd still pokes the deferred list after a failed
+    sweep), `abandonSubtrees` (and the `listRinging(includeMuted)` candidates of the dead sweep), `recheck{restart,
+    poke}` (ocd's `recheck(wake)` rings and pokes a held child with its own pending prompts), and the restart tests
+    that change ("drained [parent, parent]", "leaves an admitted report's doorbell untouched when the restart sweep
+    fails afterward", the `resumeAttempts` drained counts, "wakes a held subagent with a pending prompt",
+    subagent-join-restart). The failed-drain re-arm has no ocd test yet (needs a drain that fails after promoting).
+- **S4** (done): runner and server fixes.
+  - Empty stop responses (#73539): the stream publisher records `has_visible_output` (a text delta or end with
+    non-whitespace text, by JavaScript's `trim`, or any tool started), and a step that finishes `stop` without it ends
+    with the new `Outcome::EmptyResponse`. The runner then commits the synthetic "Your previous response had no
+    visible output. Continue and produce a visible response." and runs the step again in a fresh assistant message.
+    When the newest three user/assistant messages since the latest compaction are all empty `stop` responses, the turn
+    fails with `empty-response` "Response remained empty after two continuations" instead. So a third empty response
+    in a row fails after two nudges, new input starts a new streak, and resuming without input fails again at once.
+  - First streamed delta at once (#72486): a text or reasoning chunk that finds no batch timer running is published at
+    once, and the chunks after it batch every 100 ms as before. After a quiet interval the next chunk leads again.
+  - ID order (#74399): all three generators (oc-schema `id.rs`, oc-server `ids.rs`, oc-tui `util`) keep 2.6.7's
+    `lastTime`. When one millisecond mints more than 4,095 IDs, the encoded millisecond runs ahead instead of the
+    counter spilling into the timestamp bits. An explicit earlier timestamp is encoded as given.
+  - Permission list (#72908): `GET /api/session/{id}/permission` answers `{"data": []}` for a session whose location
+    isn't live, without booting it. This is the same guard as the form list. An unknown session is still a 404.
+  - Prompt racing a delete (#73163): the inbox admission projection (`InboxEnqueued`) checks that the session row
+    exists and aborts the commit with `ProjectError::SessionNotFound`. `SessionError`'s conversion from `anyhow` turns
+    that into `SessionError::NotFound`, and the backend's `defect_chain` maps it to 404 `SessionNotFoundError`. So a
+    prompt, synthetic message or compaction that loses the race answers 404, not a 500 storage failure. Subagent
+    report delivery already treated a missing parent as acknowledged work, so it needed no change.
+  - Config null delete (#73160, `hasConfigPath`): `edit_config_json` leaves the text alone when it would delete a path
+    the document doesn't have. A config PATCH deleting `shell` or `experimental.mcp_apps` from a file without them no
+    longer adds an empty `experimental` block.
+  - Tests:
+    - oc-core `tests/empty_response.rs` ports both session-runner.test.ts scenarios: the reasoning, empty and
+      whitespace kinds, and the cap that resets on new input, plus a resume without input.
+    - `tests/publisher.rs` ports the batching test from session-runner-tool-events.test.ts, adds a quiet-interval
+      case, and adds a `has_visible_output` test (reasoning and whitespace aren't visible; text and a tool are).
+    - `tests/prompt_remove.rs` removes the session inside the prompt's preparation hook, which makes the race
+      deterministic, and also ports session-remove.test.ts's race loop.
+    - oc-backend `tests/runner_server_2_6_7.rs` ports session-permission-list.test.ts (deleted folder: 200 `[]`, not
+      booted) and runs a delete/prompt race loop over HTTP (200 or 404, never 500).
+    - oc-config ports "ignores null deletions for missing keys when updating an empty config" (2.6.7's `mcp_apps`
+      version), plus the deletion that used to add `experimental: {}`.
+    - identifier.test.ts is ported to all three generators, on states of their own.
+    - session-step.test.ts's `EmptyResponse` outcome case is covered by the runner and publisher tests rather than by
+      a separate `step::attempt` harness.
+  - Side by side: the new `runner267` group (`scripts/parity/runner267.py`, 5 scenarios, 603 in all) is **5 of 5
+    identical** against the official 2.6.7 binary. It covers empty stop nudges and the cap, deltas `"Hel"` then `"lo
+    there."`, the permission list for a deleted folder that was never booted, 404s for a deleted session, and the
+    config null delete. PARITY.md (row, count, results) and COMPATIBILITY.md (Agent loop, Permissions and forms,
+    Clients and API) are updated.
+  - Full fenced suite (`cargo test --workspace --no-fail-fast`, CARGO_BUILD_JOBS=1): 5,344 passed, 0 failed, 15
+    ignored (339 result lines).
+  - Left for later:
+    - S2: keep the `session_v2` existence check in the `InboxEnqueued` projection when admission rings the doorbell in
+      the same commit. The 404 mapping lives in `SessionError::from` and `defect_chain`, outside the admission code.
+    - S18: parity groups whose mock answers with reasoning only or with an empty `stop` now make one more request (the
+      nudge), as 2.6.7 does. Re-baseline them with the version mask.
+- **S6** (done): 2.6.7's failed-tool text (#72674) and the machine-reason decision (D2).
+  - A failed tool call is stored and sent to the model with its resolved failure (`toSessionError`): the cause's
+    message, or the tool's own when the cause has none, cut to the tool output limits (runner.rs `failed_run`). This
+    reverses S28's 2.6.4 rule (the tool's own message, only the type from the cause). Examples: webfetch shows the
+    HTTP client's message ("StatusCode: non 2xx status code (404 GET …)", "Transport error (GET …)", "URL must not
+    include credentials"), the shell shows why its working directory can't be used, an MCP skill that fails to load
+    shows why.
+  - The repair note survives: `ToolError::with_note` (`ToolFailureWithNote`) puts the note before the resolved message
+    and keeps that resolved type, the cause and the metadata (`ToolError.resolved` overrides `to_session_error`).
+  - Cause texts audited against upstream's: the file system's `Environment.Failed`/`NotFound`/`WrongKind` and
+    `Session.NotFoundError` have no message, so read, write, edit, glob, grep, the image and video reference reads and
+    the subagent and session tools now carry an empty cause and keep the tool's message, type `tool.execution`
+    ("Unable to read locked.txt", "Subagent session not found: …"); a ripgrep spawn that fails reads "ripgrep
+    execution failed". Webfetch, MCP, skill and shell causes already matched.
+  - D2: a machine failure shows the reason alone ("gpu is offline, command not sent", `No machine named "nowhere".`),
+    type `tool.execution` for a machine's own failure (offline, lost, removed), as `machineMessage` does; S30's
+    `with_reason` prefix is gone and the Machines row of COMPATIBILITY.md no longer records a difference. A working
+    directory missing or not a directory on a machine shows that reason (type `unknown`, a plain Error upstream).
+  - Tests: runner.rs `failed_tool_tests` ports session-step.test.ts's "reports the cause even when its text also
+    appears in the command" and the cause version of "cuts a failed tool's message to the tool output limits", and
+    tool-input-repair-integration.test.ts's note/resolved-message/metadata assertions; output_limit.rs's locked file
+    now expects `("tool.execution", "Unable to read locked.txt")`; machine_tools.rs and file_access.rs assert the
+    reason alone.
+  - Side by side against 2.6.7: new group `errors267` (3 scenarios: file tools on locked files and folders, glob/grep
+    and the shell, webfetch/skill/subagent/MCP resource), 3 of 3 identical. The 79 existing scenarios that record a
+    failed tool call (from the 2.6.4 full run's dumps) plus errors267: 51 of 82 identical before, 58 of 82 after
+    (fixed: tools22_webfetch_redirects, tools227_webfetch, optmcp245_skills, optmcp245_skills_tampered and the three
+    errors267; image_tool_edit and stop_shell_keeps_output move with timing, identical alone). Every remaining
+    difference has the same failure messages as 2.6.7: the rest are other lanes' texts (question tool, Plan prompt,
+    `read.limit` `exclusiveMinimum`, execute description: S7) or event ordering (loop_tool_error's parallel failure
+    order, already different in the 2.6.4 run).
+  - Left: the start a machine's worker refuses keeps its own text as a plain cause (upstream wraps it in a
+    PlatformError; not observable without machines in the harness).
+  - Full fenced suite (CARGO_BUILD_JOBS=1): 5,331 passed, 3 failed, 15 ignored; the three (`catalog_models_dev`
+    serves_the_bundled_catalog…, `automation_event` moves_an_open_watchs_expiry…, oc-tui
+    `perf_frame_cost_independent_of_transcript_length`) pass alone: load, not this batch.
+- **S12** (done): LiteLLM's 2.6.7 changes and the opt-in `litellm_gateways` (#74424 #69752 #71623).
+  - models.dev enrichment (#74424): discovery reads each deployment's `model`, `base_model`, `litellm_params.model`,
+    `litellm_params.base_model` and `model_info.base_model` (and the plain list's `model`/`base_model`) as targets;
+    the provider transform finds the model on models.dev by the upstream model, then the targets, then the exposed
+    name (`catalog_model`), and takes its name, family, limits, release date, status, tools, temperature and inputs
+    (text and images on the OpenAI-compatible package, PDFs only when LiteLLM reports them), never its prices.
+    LiteLLM's own metadata wins, then config; a models.dev non-chat model is skipped unless config lists it.
+  - Reasoning levels (#69752): `reasoning_effort_levels` and `default_reasoning_effort` are decoded; across a name's
+    deployments the efforts are the intersection in the first deployment's order without `default` (`[]` when only
+    some declare theirs), the default only when all agree and it is offered. Declared efforts win over models.dev's
+    and imply reasoning; the default becomes `settings.reasoningEffort` when it names an offered variant (a configured
+    one wins). A debug log names models whose deployments only partly declare.
+  - Sign-in bound to its proxy (default-on part of #71623; user-visible, in COMPATIBILITY.md): `accepts_token` (oc-ai
+    flows/litellm.rs). Discovery checks the root it would use against the sign-in's saved `baseURL` and on a mismatch,
+    or metadata that doesn't decode, marks the connection `needs_auth` "Sign in to <id> for its configured LiteLLM
+    proxy." and lists nothing (no request to the proxy). `Models::prepare` resolves the model's `baseURL` with its
+    `${VAR}` placeholders filled (`resolve::request_base_url`) and fails with `ModelError::Authorization` (session
+    error `provider.auth`) on a mismatch. Keys are unaffected. The discovery cache key includes the gateway ID.
+  - `litellm_gateways` (opt-in): `litellm::gateway_ids` reads, on every catalog build, the providers config declares
+    with `canonical: "litellm"` (a later document naming another canonical removes one). Each gateway gets its own
+    integration (name = ID, the browser sign-in and LiteLLM key, no env method; the env variables' URL is the built-in
+    one's alone), its own discovery (`litellm::Gateways`, one refresher per gateway; `Load::integration_id` now
+    borrows), and its own catalog transform (canonical/integration/package forced, name = ID). A gateway config no
+    longer declares closes: its methods and integration go and its discovery stops; with the flag off config's key
+    method comes back.
+  - Tests: oc-ai unit tests (`groups_litellm_reasoning_efforts_and_targets`, the plain list's targets, `accepts_token`
+    both upstream cases, the env URL only for the built-in sign-in); oc-core/tests/litellm.rs gains 15 (enrichment by
+    ID and target, upstream target first, LiteLLM metadata and prices ahead, non-chat skipped unless configured,
+    explicit overrides first, exact efforts and default, efforts across deployments, configured effort wins, declared
+    and partial against models.dev, fails closed without metadata, a moved proxy, named gateways independent (sign-in,
+    models, renewal, revoke), reload reconciliation, a `${VAR}` baseURL, flag off/on/off and `gateway_ids`); new
+    binary oc-core/tests/litellm_gateway_env.rs (the env only for the built-in gateway). models.dev is the bundled
+    2.6.7 catalog (`gpt-6-astra`, `claude-sonnet-4-6` stand in for upstream's slice).
+  - Suite (fenced, CARGO_BUILD_JOBS=1, four other batches' suites on the machine): the 7200 s timeout hit during
+    oc-core's last integration tests; the rest (oc-core thinking_signature..wellknown_config, then ocd, oc-git,
+    oc-latex, oc-machine, oc-mcp, oc-merman, oc-persistent-pty, oc-plugin, oc-schema, oc-server, oc-storage, oc-tools,
+    oc-tui, oc-tunnel, oc-util) ran as a second fenced command. Together: 5356 passed, 3 failed, 14 ignored over 333
+    binaries. The 3 (oc-backend local_providers `discovered_providers_are_listed_and_announced`, oc-core automation
+    `a_run_that_never_ends_holds_only_its_own_automation`, automation_event
+    `moves_an_open_watchs_expiry_when_it_is_updated_without_reopening_its_stream`) pass rerun alone: load, none in
+    LiteLLM code.
+  - Side by side (debug build, against the official 2.6.7 binary): new group `litellm267` (5 scenarios) 5/5 identical
+    on the first run; `litellm251` 4/4 and `gateway264` 3/3 rerun against 2.6.7, identical. `## Scenarios (614)`
+    matches `python3 scripts/parity.py --list`.
+  - Left for later: nothing in S12's scope. The TUI's `/connect` shows a gateway's integration as any other (no TUI
+    change upstream). The provider-settings inheritance of #74596 (`inheritedSettings`, the canonical lookup of
+    `CONNECTION_SETTINGS`) in the same model-resolver diff is row 10, S11's ("settings isolation"), not ported here.
