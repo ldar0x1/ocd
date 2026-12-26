@@ -138,9 +138,9 @@ async fn plan_mode_is_sent_as_agent_instructions() {
     let prompt = system(&first);
     assert!(prompt.contains(&format!("</env>\n\nPrefer {} over generic", app.global.tmp.display())), "{prompt}");
     assert!(prompt.contains(&format!("approved for external access.\n\n{selected}")), "{prompt}");
-    // plan.test.ts (2.6.4, #71301)
-    assert!(selected.contains("use the `question` tool when available"));
-    assert!(!selected.contains("directly in the conversation"));
+    // plan.test.ts (2.6.7): the question-tool wording of 2.6.4 (#71301) is reverted (#73580).
+    assert!(selected.starts_with("You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not"));
+    assert!(!selected.contains("`question` tool"));
     assert_eq!(conversation(&first), [("user".to_string(), "First".to_string())]);
 
     // "adds instructions before the next prompt when switching in, keeping the system prompt"

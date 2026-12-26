@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::host::{FormField, FormOption, FormRequest, FormResponse};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 
-pub const DESCRIPTION: &str = "Use this tool when you genuinely need a decision or clarification from the user, whether before starting, while working, or at the end of a turn. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation or plan choices\n4. Offer choices to the user about what direction or next step to take.\n\nUsage notes:\n- Only ask when the answer cannot be resolved from the codebase or context\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label";
+pub const DESCRIPTION: &str = "Use this tool when you need to ask the user questions during execution. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation choices as you work\n4. Offer choices to the user about what direction to take.\n\nUsage notes:\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label";
 
 #[derive(Deserialize, Clone)]
 pub struct QuestionOption {
@@ -124,11 +124,11 @@ mod tests {
         assert_eq!(answer_list(Some(&json!(true))), vec!["true"]);
     }
 
-    // tool-question.test.ts (2.6.4, #71301)
+    // tool-question.test.ts (2.6.7): 2.6.4's end-of-turn wording (#71301) is reverted (#73580).
     #[test]
-    fn the_description_covers_the_end_of_a_turn() {
-        assert!(DESCRIPTION.contains("at the end of a turn"));
-        assert!(!DESCRIPTION.contains("during execution"));
-        assert!(DESCRIPTION.contains("\n- Only ask when the answer cannot be resolved from the codebase or context\n"));
+    fn the_description_is_the_pre_2_6_4_text() {
+        assert!(DESCRIPTION.starts_with("Use this tool when you need to ask the user questions during execution."));
+        assert!(!DESCRIPTION.contains("at the end of a turn"));
+        assert!(!DESCRIPTION.contains("Only ask when the answer cannot be resolved"));
     }
 }
