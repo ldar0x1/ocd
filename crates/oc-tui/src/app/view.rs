@@ -121,6 +121,16 @@ impl App {
         self.last_frame = Some(last);
         self.draw_selection(buf);
         if let Some((x, y)) = cursor {
+            // A terminal that colors its cursor from the cell under it (Konsole and its relatives, which take no
+            // OSC 12) draws nothing on a cell whose foreground is its background, which is what `fill` leaves after
+            // the last character. OpenTUI's blank cells are white on the box's background, so its cursor shows
+            // there; this cell gets the cursor's own color, which also shows on a light theme.
+            if let Some((_, color)) = self.cursor_look
+                && let Some(cell) = buf.cell_mut((x, y))
+                && cell.fg == cell.bg
+            {
+                cell.set_fg(color.tui());
+            }
             f.set_cursor_position((x, y));
         }
         self.frame_cursor = cursor;

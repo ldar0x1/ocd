@@ -158,6 +158,40 @@ fn the_cursor_takes_the_configured_style_and_the_focused_input_color() {
     assert_eq!(a.cursor_look.map(|l| l.0), Some(1));
 }
 
+/// A terminal that colors its cursor from the cell under it has nothing to draw with on a cell whose foreground is
+/// its background, so the blank cell after the last character carries the cursor's color.
+#[test]
+fn the_blank_cell_under_the_cursor_carries_the_cursor_color() {
+    let mut a = app();
+    let t = a.theme().clone();
+    a.editor.insert("Hello");
+    a.after_edit();
+    let buf = super::tests::render_buf(&mut a, 100, 30);
+    let (x, y) = a.frame_cursor.expect("the prompt's cursor");
+    assert_eq!(buf[(x - 1, y)].symbol(), "o");
+    assert_eq!(buf[(x, y)].symbol(), " ");
+    assert_eq!(buf[(x, y)].fg, t.text.base.tui());
+    assert_ne!(buf[(x, y)].fg, buf[(x, y)].bg);
+    // Only that cell: the next one keeps the fill's colors.
+    assert_eq!(buf[(x + 1, y)].fg, buf[(x + 1, y)].bg);
+    // Moving the cursor into the text leaves the character's own color under it and gives the old cell back.
+    a.editor.cursor = 2;
+    let buf = super::tests::render_buf(&mut a, 100, 30);
+    let (cx, cy) = a.frame_cursor.expect("the prompt's cursor");
+    assert_eq!((buf[(cx, cy)].symbol(), cy), ("l", y));
+    assert_eq!(buf[(x, y)].fg, buf[(x, y)].bg);
+    // An empty prompt and a dialog's input: never a foreground equal to the background.
+    a.editor.clear();
+    a.after_edit();
+    let buf = super::tests::render_buf(&mut a, 100, 30);
+    let (x, y) = a.frame_cursor.expect("the prompt's cursor");
+    assert_ne!(buf[(x, y)].fg, buf[(x, y)].bg);
+    a.run_command("command.palette.show", None);
+    let buf = super::tests::render_buf(&mut a, 100, 30);
+    let (x, y) = a.frame_cursor.expect("the dialog's cursor");
+    assert_ne!(buf[(x, y)].fg, buf[(x, y)].bg);
+}
+
 #[test]
 fn cursor_sequences_are_sent_only_when_they_change() {
     let mut sent = CursorSent::default();
