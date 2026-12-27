@@ -56,8 +56,20 @@ impl Stroke {
         if cs.next().is_some() {
             return if self.name == "space" { Some(' ') } else { None };
         }
-        Some(if self.shift { c.to_ascii_uppercase() } else { c })
+        Some(if self.shift { shifted(c) } else { c })
     }
+}
+
+/// The one-letter result of a case mapping, or None when it maps to several letters (`ß` → `SS`).
+fn single_case<I: Iterator<Item = char>>(c: char, map: impl Fn(char) -> I) -> Option<char> {
+    let mut it = map(c);
+    let first = it.next()?;
+    it.next().is_none().then_some(first)
+}
+
+/// A letter typed with shift: its capital in any script, kept as is when the capital isn't one letter.
+pub fn shifted(c: char) -> char {
+    single_case(c, char::to_uppercase).unwrap_or(c)
 }
 
 pub type Sequence = Vec<Stroke>;
@@ -271,15 +283,17 @@ pub fn stroke_from_event(ev: &KeyEvent) -> Option<Stroke> {
         KeyCode::F(n) => format!("f{n}"),
         KeyCode::Char(' ') => "space".into(),
         KeyCode::Char(c) => {
-            if c.is_ascii_uppercase() {
+            // Any script's capital (Latin, Cyrillic, Greek …) is its lowercase key with shift, so bindings match
+            // and `is_char` gives the capital back. A capital without a one-letter lowercase (rare) stays as typed.
+            if let Some(lower) = single_case(c, char::to_lowercase).filter(|l| *l != c && single_case(*l, char::to_uppercase) == Some(c)) {
                 s.shift = true;
-                c.to_ascii_lowercase().to_string()
+                lower.to_string()
             } else {
                 // Shift is implied by the produced symbol for non-letters.
-                if !c.is_ascii_alphanumeric() && !s.ctrl && !s.meta {
+                if !c.is_alphanumeric() && !s.ctrl && !s.meta {
                     s.shift = false;
                 }
-                c.to_lowercase().to_string()
+                c.to_string()
             }
         }
         _ => return None,
@@ -538,6 +552,26 @@ mod tests {
         let kb = Keybinds::new(Some(&over), 2000, false);
         assert_eq!(kb.get("session.sidebar.toggle").len(), 0);
         assert_eq!(kb.shortcut_all("session.timeline"), "ctrl+b");
+    }
+
+    /// Capitals in other scripts come back as capitals, whether the terminal sends the capital itself (Caps Lock,
+    /// or plain text under the kitty protocol) or the lowercase key with shift (issue #9).
+    #[test]
+    fn capitals_in_any_script_are_typed_as_capitals() {
+        let typed = |c: char, m: KeyModifiers| stroke_from_event(&KeyEvent::new(KeyCode::Char(c), m)).unwrap().is_char();
+        for (lower, upper) in [('a', 'A'), ('б', 'Б'), ('я', 'Я'), ('ё', 'Ё'), ('ω', 'Ω'), ('é', 'É')] {
+            assert_eq!(typed(upper, KeyModifiers::NONE), Some(upper), "{upper} as sent");
+            assert_eq!(typed(upper, KeyModifiers::SHIFT), Some(upper), "{upper} with shift");
+            assert_eq!(typed(lower, KeyModifiers::SHIFT), Some(upper), "{lower} with shift");
+            assert_eq!(typed(lower, KeyModifiers::NONE), Some(lower), "{lower}");
+        }
+        // A capital is its lowercase key with shift, so bindings name the lowercase key.
+        let s = stroke_from_event(&KeyEvent::new(KeyCode::Char('Б'), KeyModifiers::NONE)).unwrap();
+        assert_eq!((s.name.as_str(), s.shift), ("б", true));
+        // Symbols imply their shift; a letter whose capital is two letters stays as typed.
+        assert_eq!(typed('?', KeyModifiers::SHIFT), Some('?'));
+        assert_eq!(typed('ß', KeyModifiers::SHIFT), Some('ß'));
+        assert_eq!(typed('7', KeyModifiers::NONE), Some('7'));
     }
 
     #[test]

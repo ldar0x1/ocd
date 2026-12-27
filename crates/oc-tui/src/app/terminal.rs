@@ -175,7 +175,7 @@ pub fn encode_key(s: &Stroke) -> Option<Vec<u8>> {
                 }
                 return Some(out);
             }
-            let c = if s.shift { c.to_ascii_uppercase() } else { c };
+            let c = if s.shift { crate::keymap::shifted(c) } else { c };
             let mut buf = [0u8; 4];
             out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
             return Some(out);
