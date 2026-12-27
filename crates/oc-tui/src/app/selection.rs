@@ -83,7 +83,11 @@ impl App {
         } else if self.selection_in_prompt() {
             text = crate::state::expand_pasted_text_placeholders(&text, &self.editor.info().pasted);
         }
-        let ok = crate::clipboard::write_to(&text, selections);
+        self.copy_text_to(&text, selections)
+    }
+
+    fn copy_text_to(&mut self, text: &str, selections: &[crate::clipboard::Selection]) -> bool {
+        let ok = crate::clipboard::write_to(text, selections);
         if !selections.contains(&crate::clipboard::Selection::Clipboard) {
             return true;
         }
@@ -180,8 +184,11 @@ impl App {
         }
     }
 
-    /// Left button down: start a new (empty) selection.
+    /// Left button down: start a new (empty) selection, which replaces the prompt's keyboard selection.
     pub fn selection_down(&mut self, x: u16, y: u16) {
+        if self.editor.clear_selection() {
+            self.dirty = true;
+        }
         self.selection = Some(Selection { anchor: (x, y), focus: (x, y), dragged: false, active: true });
     }
 
@@ -224,7 +231,7 @@ impl App {
     /// `handleSelectionKey`: keys while a selection exists. Returns true when consumed.
     pub fn text_selection_key(&mut self, s: &Stroke) -> bool {
         if self.selection.is_none() {
-            return false;
+            return self.prompt_selection_key(s);
         }
         if s.ctrl && s.name == "c" {
             if self.copy_on_select() {
@@ -241,6 +248,28 @@ impl App {
             return self.clear_selection();
         }
         self.clear_selection();
+        false
+    }
+
+    /// `handleSelectionKey` while the focused prompt holds the selection (`editing`): Ctrl+C copies it even with
+    /// copy on select (no drag release copied it), Esc dismisses it, and every other key goes to the prompt.
+    fn prompt_selection_key(&mut self, s: &Stroke) -> bool {
+        if !self.prompt_active() {
+            return false;
+        }
+        let Some(text) = self.editor.selected_text() else { return false };
+        if s.ctrl && s.name == "c" {
+            if text.is_empty() {
+                self.editor.clear_selection();
+                return false;
+            }
+            self.copy_text_to(&text, &[crate::clipboard::Selection::Clipboard]);
+            return true;
+        }
+        if s.name == "escape" && !s.ctrl {
+            self.editor.clear_selection();
+            return !text.is_empty();
+        }
         false
     }
 

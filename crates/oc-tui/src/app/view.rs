@@ -295,7 +295,10 @@ impl App {
             out.push(SLine::new(line).with_bg(Some(bg)));
             cursor = Some(((1 + padx) as u16, top));
         } else {
-            let rows = self.editor.render(inner, fg(text_c), &chip_style);
+            // The keyboard selection in the selection colors (`renderer.setSelectionColors(background.selection,
+            // text.selection)`, as a mouse selection).
+            let selected = ratatui::style::Style::default().bg(t.background.selection.tui()).fg(t.text.selection.tui());
+            let rows = self.editor.render(inner, fg(text_c), &chip_style, selected);
             let (crow, ccol) = self.editor.cursor_pos(inner);
             let start = (crow + 1).saturating_sub(max_h).min(rows.len().saturating_sub(1));
             for (i, r) in rows.iter().enumerate().skip(start).take(max_h) {

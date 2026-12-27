@@ -42,6 +42,9 @@ pub struct Editor {
     redo: Vec<Snapshot>,
     /// Preferred visual column for up/down.
     goal: Option<usize>,
+    /// The keyboard selection's fixed end (byte offset); the cursor is its moving end. Shift with a movement
+    /// key extends it (OpenTUI's textarea `{ select: true }` moves), any other movement or edit ends it.
+    pub anchor: Option<usize>,
 }
 
 fn prev_boundary(s: &str, i: usize) -> usize {
@@ -73,6 +76,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
+        self.anchor = None;
         if let Some(s) = self.undo.pop() {
             self.redo.push(Snapshot { text: self.text.clone(), cursor: self.cursor, chips: self.chips.clone() });
             self.text = s.text;
@@ -82,6 +86,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self) {
+        self.anchor = None;
         if let Some(s) = self.redo.pop() {
             self.undo.push(Snapshot { text: self.text.clone(), cursor: self.cursor, chips: self.chips.clone() });
             self.text = s.text;
@@ -102,6 +107,67 @@ impl Editor {
         self.cursor = 0;
         self.chips.clear();
         self.goal = None;
+        self.anchor = None;
+    }
+
+    /// The selected byte range, ordered; `None` when nothing is selected.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        if a == self.cursor || a > self.text.len() || !self.text.is_char_boundary(a) || self.cursor > self.text.len() {
+            return None;
+        }
+        Some((a.min(self.cursor), a.max(self.cursor)))
+    }
+
+    /// The selected text with pasted chips expanded (the prompt's `getClipboardText`).
+    pub fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection()?;
+        Some(self.expand_tracked(a, b))
+    }
+
+    /// Ends the selection, leaving the cursor where it is. True when there was one.
+    pub fn clear_selection(&mut self) -> bool {
+        let had = self.selection().is_some();
+        self.anchor = None;
+        had
+    }
+
+    /// Runs a movement that extends the selection from its anchor (the cursor when none is active).
+    pub fn select_with(&mut self, step: impl FnOnce(&mut Editor)) {
+        let anchor = self.selection().map(|_| self.anchor.unwrap_or(self.cursor)).unwrap_or(self.cursor);
+        step(self);
+        self.anchor = Some(anchor);
+    }
+
+    /// `selectAll`: the whole buffer, the cursor at its end.
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.text.len();
+        self.goal = None;
+    }
+
+    /// `collapseSelectionToEdge`: a plain movement with a selection active moves the cursor to the selection's
+    /// start or end and ends it, instead of moving. False (and nothing moved) when nothing is selected.
+    pub fn collapse_selection(&mut self, to_start: bool) -> bool {
+        let Some((a, b)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.cursor = if to_start { a } else { b };
+        self.anchor = None;
+        self.goal = None;
+        true
+    }
+
+    /// Deletes the selection as one edit. False when nothing is selected.
+    fn delete_selection(&mut self) -> bool {
+        let Some((a, b)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.anchor = None;
+        self.delete_range(a, b);
+        true
     }
 
     fn chip_at(&self, pos: usize) -> Option<&Chip> {
@@ -120,9 +186,37 @@ impl Editor {
         }
     }
 
+    /// Types `s` at the cursor, replacing the selection.
     pub fn insert(&mut self, s: &str) {
         self.snapshot();
+        self.take_selection_raw();
         self.insert_raw(s);
+    }
+
+    /// Removes the selection without an undo step of its own (the caller took one), expanding to whole chips.
+    fn take_selection_raw(&mut self) {
+        let Some((a, b)) = self.selection() else {
+            self.anchor = None;
+            return;
+        };
+        self.anchor = None;
+        let (s, e) = self.chip_span(a, b);
+        self.text.replace_range(s..e, "");
+        self.shift(s, e - s, 0);
+        self.cursor = s;
+        self.goal = None;
+    }
+
+    /// `start..end` widened to cover every chip it touches.
+    fn chip_span(&self, start: usize, end: usize) -> (usize, usize) {
+        let (mut s, mut e) = (start, end);
+        for c in &self.chips {
+            if c.start < e && c.end > s {
+                s = s.min(c.start);
+                e = e.max(c.end);
+            }
+        }
+        (s, e)
     }
 
     fn insert_raw(&mut self, s: &str) {
@@ -139,6 +233,7 @@ impl Editor {
     /// Insert a chip with its text at the cursor plus one trailing space.
     pub fn insert_chip(&mut self, text: &str, kind: ChipKind, data: Value, trailing_space: bool) {
         self.snapshot();
+        self.take_selection_raw();
         if let Some(c) = self.chip_at(self.cursor) {
             self.cursor = c.end;
         }
@@ -154,6 +249,7 @@ impl Editor {
     /// Replace `start..end` (bytes) with `text`.
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) {
         self.snapshot();
+        self.anchor = None;
         let end = end.min(self.text.len());
         let start = start.min(end);
         self.text.replace_range(start..end, text);
@@ -166,14 +262,8 @@ impl Editor {
             return;
         }
         // Expand to include chips partially covered.
-        let mut s = start;
-        let mut e = end;
-        for c in &self.chips {
-            if c.start < e && c.end > s {
-                s = s.min(c.start);
-                e = e.max(c.end);
-            }
-        }
+        let (s, e) = self.chip_span(start, end);
+        self.anchor = None;
         self.snapshot();
         self.text.replace_range(s..e, "");
         self.shift(s, e - s, 0);
@@ -182,6 +272,9 @@ impl Editor {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -194,6 +287,9 @@ impl Editor {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor >= self.text.len() {
             return;
         }
@@ -206,6 +302,7 @@ impl Editor {
     }
 
     pub fn left(&mut self) {
+        self.anchor = None;
         if self.cursor == 0 {
             return;
         }
@@ -217,6 +314,7 @@ impl Editor {
     }
 
     pub fn right(&mut self) {
+        self.anchor = None;
         if self.cursor >= self.text.len() {
             return;
         }
@@ -234,18 +332,24 @@ impl Editor {
         self.text[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.text.len())
     }
     pub fn home(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_start();
         self.goal = None;
     }
     pub fn end(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_end();
         self.goal = None;
     }
     pub fn buffer_home(&mut self) {
+        self.anchor = None;
         self.cursor = 0;
+        self.goal = None;
     }
     pub fn buffer_end(&mut self) {
+        self.anchor = None;
         self.cursor = self.text.len();
+        self.goal = None;
     }
 
     fn is_word(c: char) -> bool {
@@ -279,27 +383,36 @@ impl Editor {
     }
 
     pub fn word_left(&mut self) {
+        self.anchor = None;
         self.cursor = self.word_left_pos();
         if let Some(c) = self.chip_at(self.cursor) {
             self.cursor = c.start;
         }
     }
     pub fn word_right(&mut self) {
+        self.anchor = None;
         self.cursor = self.word_right_pos();
         if let Some(c) = self.chip_at(self.cursor) {
             self.cursor = c.end;
         }
     }
     pub fn delete_word_back(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let p = self.word_left_pos();
         self.delete_range(p, self.cursor);
     }
     pub fn delete_word_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let p = self.word_right_pos();
         let c = self.cursor;
         self.delete_range(c, p);
     }
     pub fn delete_to_line_end(&mut self) {
+        self.anchor = None;
         let e = self.line_end();
         let c = self.cursor;
         if e == c && c < self.text.len() {
@@ -309,11 +422,13 @@ impl Editor {
         }
     }
     pub fn delete_to_line_start(&mut self) {
+        self.anchor = None;
         let s = self.line_start();
         let c = self.cursor;
         self.delete_range(s, c);
     }
     pub fn delete_line(&mut self) {
+        self.anchor = None;
         let s = self.line_start();
         let e = self.line_end();
         let e = if e < self.text.len() { e + 1 } else { e };
@@ -401,6 +516,7 @@ impl Editor {
 
     /// Move one visual line up; returns false at the first row.
     pub fn up(&mut self, w: usize) -> bool {
+        self.anchor = None;
         let (row, col) = self.cursor_pos(w);
         if row == 0 {
             return false;
@@ -414,6 +530,7 @@ impl Editor {
     }
 
     pub fn down(&mut self, w: usize) -> bool {
+        self.anchor = None;
         let (row, col) = self.cursor_pos(w);
         if row + 1 >= self.layout(w).len() {
             return false;
@@ -446,9 +563,10 @@ impl Editor {
         self.text.len()
     }
 
-    /// Styled segments per visual line, with chip styles.
-    pub fn render(&self, w: usize, base: Style, chip_style: &dyn Fn(ChipKind) -> Style) -> Vec<Vec<Seg>> {
+    /// Styled segments per visual line, with chip styles; the selection, if any, takes `selected` over them.
+    pub fn render(&self, w: usize, base: Style, chip_style: &dyn Fn(ChipKind) -> Style, selected: Style) -> Vec<Vec<Seg>> {
         let lay = self.layout(w);
+        let sel = self.selection();
         lay.iter()
             .map(|(s, e)| {
                 let mut segs: Vec<Seg> = Vec::new();
@@ -456,13 +574,21 @@ impl Editor {
                 let slice_end = *e;
                 while pos < slice_end {
                     let chip = self.chips.iter().find(|c| pos >= c.start && pos < c.end);
-                    let (end, style) = match chip {
+                    let (mut end, mut style) = match chip {
                         Some(c) => (c.end.min(slice_end), chip_style(c.kind)),
                         None => {
                             let next = self.chips.iter().filter(|c| c.start > pos).map(|c| c.start).min().unwrap_or(slice_end).min(slice_end);
                             (next, base)
                         }
                     };
+                    if let Some((a, b)) = sel {
+                        if pos >= a && pos < b {
+                            style = style.patch(selected);
+                            end = end.min(b);
+                        } else if pos < a {
+                            end = end.min(a);
+                        }
+                    }
                     let t = self.text[pos..end].trim_end_matches('\n');
                     if !t.is_empty() {
                         segs.push(Seg::new(t.to_string(), style));
@@ -552,6 +678,7 @@ impl Editor {
     /// Restore from `PromptInfo`; chips are rebuilt from mention ranges.
     pub fn set(&mut self, p: &PromptInfo) {
         self.snapshot();
+        self.anchor = None;
         self.text = p.text.clone();
         self.chips.clear();
         self.shell = p.mode.as_deref() == Some("shell");
@@ -638,11 +765,14 @@ impl Editor {
         let trimmed = text.trim();
         let lines = trimmed.matches('\n').count() + 1;
         if compact && (lines >= 3 || trimmed.chars().count() > 150) {
-            // Expand an identical paste chip right before the cursor.
+            // Expand an identical paste chip right before the cursor (a selection is replaced instead).
             if let Some(c) = self
-                .chips
+                .selection()
+                .is_none()
+                .then_some(())
+                .and_then(|_| self.chips
                 .iter()
-                .find(|c| c.kind == ChipKind::Paste && (c.end == self.cursor || c.end + 1 == self.cursor) && c.data.get("text").and_then(|t| t.as_str()) == Some(text.as_str()))
+                .find(|c| c.kind == ChipKind::Paste && (c.end == self.cursor || c.end + 1 == self.cursor) && c.data.get("text").and_then(|t| t.as_str()) == Some(text.as_str())))
                 .cloned()
             {
                 self.chips.retain(|x| *x != c);
@@ -747,6 +877,30 @@ mod tests {
         assert_eq!(&e.text[..e.cursor], "x\nhello");
         e.delete_word_back();
         assert_eq!(e.text, "x\n world foo");
+    }
+
+    #[test]
+    fn selection_extends_from_its_anchor_and_edits_replace_it() {
+        let mut e = Editor::new();
+        e.insert("abc def");
+        e.select_with(|e| e.word_left());
+        assert_eq!(e.selection(), Some((4, 7)));
+        e.select_with(|e| e.left());
+        assert_eq!(e.selection(), Some((3, 7)));
+        // A plain move ends the selection; the next one starts from the cursor.
+        e.right();
+        assert_eq!(e.selection(), None);
+        e.select_all();
+        assert_eq!(e.selected_text().as_deref(), Some("abc def"));
+        e.insert("z");
+        assert_eq!((e.text.as_str(), e.cursor), ("z", 1));
+        e.undo();
+        assert_eq!(e.text, "abc def");
+        assert_eq!(e.selection(), None);
+        e.select_with(|e| e.home());
+        assert!(e.collapse_selection(true));
+        assert_eq!(e.cursor, 0);
+        assert!(!e.collapse_selection(true));
     }
 
     #[test]

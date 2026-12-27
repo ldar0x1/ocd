@@ -1944,6 +1944,8 @@ mod catchup264_signin_tests;
 #[cfg(test)]
 mod catchup267_tests;
 #[cfg(test)]
+mod prompt_selection_tests;
+#[cfg(test)]
 mod opentui094_tests;
 #[cfg(test)]
 mod new_designs_tests;

@@ -131,6 +131,19 @@ const INPUT: &[&str] = &[
     "input.word.backward",
     "input.delete.word.forward",
     "input.delete.word.backward",
+    "input.select.left",
+    "input.select.right",
+    "input.select.up",
+    "input.select.down",
+    "input.select.line.home",
+    "input.select.line.end",
+    "input.select.visual.line.home",
+    "input.select.visual.line.end",
+    "input.select.buffer.home",
+    "input.select.buffer.end",
+    "input.select.word.forward",
+    "input.select.word.backward",
+    "input.select.all",
 ];
 
 impl App {
@@ -417,19 +430,76 @@ impl App {
                     self.submit("steer");
                     return true;
                 }
-                "input.newline" => self.editor.insert("\n"),
-                "input.move.left" => self.editor.left(),
-                "input.move.right" => self.editor.right(),
+                // `newLine` ends a selection without replacing it.
+                "input.newline" => {
+                    self.editor.clear_selection();
+                    self.editor.insert("\n")
+                }
+                // A plain move with a selection lands on the selection's edge instead of moving
+                // (`collapseSelectionToEdge`); up and down end it and move.
+                "input.move.left" => {
+                    if !self.editor.collapse_selection(true) {
+                        self.editor.left()
+                    }
+                }
+                "input.move.right" => {
+                    if !self.editor.collapse_selection(false) {
+                        self.editor.right()
+                    }
+                }
                 "input.move.up" => {
                     self.editor.up(w);
                 }
                 "input.move.down" => {
                     self.editor.down(w);
                 }
-                "input.line.home" | "input.visual.line.home" => self.editor.home(),
-                "input.line.end" | "input.visual.line.end" => self.editor.end(),
-                "input.buffer.home" => self.editor.buffer_home(),
-                "input.buffer.end" => self.editor.buffer_end(),
+                "input.line.home" | "input.visual.line.home" => {
+                    if !self.editor.collapse_selection(true) {
+                        self.editor.home()
+                    }
+                }
+                "input.line.end" | "input.visual.line.end" => {
+                    if !self.editor.collapse_selection(false) {
+                        self.editor.end()
+                    }
+                }
+                "input.buffer.home" => {
+                    if !self.editor.collapse_selection(true) {
+                        self.editor.buffer_home()
+                    }
+                }
+                "input.buffer.end" => {
+                    if !self.editor.collapse_selection(false) {
+                        self.editor.buffer_end()
+                    }
+                }
+                "input.select.left" | "input.select.right" | "input.select.up" | "input.select.down" | "input.select.line.home"
+                | "input.select.line.end" | "input.select.visual.line.home" | "input.select.visual.line.end"
+                | "input.select.buffer.home" | "input.select.buffer.end" | "input.select.word.forward"
+                | "input.select.word.backward" | "input.select.all" => {
+                    // The textarea's selection is the renderer's one selection: it replaces a mouse selection.
+                    if self.selection.take().is_some() {
+                        self.dirty = true;
+                    }
+                    let e = &mut self.editor;
+                    match id {
+                        "input.select.left" => e.select_with(|e| e.left()),
+                        "input.select.right" => e.select_with(|e| e.right()),
+                        "input.select.up" => e.select_with(|e| {
+                            e.up(w);
+                        }),
+                        "input.select.down" => e.select_with(|e| {
+                            e.down(w);
+                        }),
+                        "input.select.line.home" | "input.select.visual.line.home" => e.select_with(|e| e.home()),
+                        "input.select.line.end" | "input.select.visual.line.end" => e.select_with(|e| e.end()),
+                        "input.select.buffer.home" => e.select_with(|e| e.buffer_home()),
+                        "input.select.buffer.end" => e.select_with(|e| e.buffer_end()),
+                        "input.select.word.forward" => e.select_with(|e| e.word_right()),
+                        "input.select.word.backward" => e.select_with(|e| e.word_left()),
+                        _ => e.select_all(),
+                    }
+                }
                 "input.delete.line" => self.editor.delete_line(),
                 "input.delete.to.line.end" => self.editor.delete_to_line_end(),
                 "input.delete.to.line.start" => self.editor.delete_to_line_start(),
@@ -437,8 +507,16 @@ impl App {
                 "input.delete" => self.editor.delete(),
                 "input.undo" => self.editor.undo(),
                 "input.redo" => self.editor.redo(),
-                "input.word.forward" => self.editor.word_right(),
-                "input.word.backward" => self.editor.word_left(),
+                "input.word.forward" => {
+                    if !self.editor.collapse_selection(false) {
+                        self.editor.word_right()
+                    }
+                }
+                "input.word.backward" => {
+                    if !self.editor.collapse_selection(true) {
+                        self.editor.word_left()
+                    }
+                }
                 "input.delete.word.forward" => self.editor.delete_word_forward(),
                 "input.delete.word.backward" => self.editor.delete_word_back(),
                 _ => return false,
