@@ -861,7 +861,7 @@ impl Engine {
         // children wait for Code Mode recovery, where the kept ones are known.
         let keep: HashSet<String> = active.iter().cloned().chain(crate::codemode_agents::open_worker_ids()).collect();
         let abandoned: HashSet<String> =
-            self.app.db.transaction(|c| Ok(crate::session::Sessions::abandon_subtrees(c, None, &keep)?))?.into_iter().collect();
+            self.app.db.immediate(|c| Ok(crate::session::Sessions::abandon_subtrees(c, None, &keep)?))?.into_iter().collect();
         if !abandoned.is_empty() {
             self.drop_abandoned_rows(&mut pending, &mut dead_pending);
         }
@@ -1030,7 +1030,7 @@ impl Engine {
         // children. Kept children and active trees are left alone.
         let keep: HashSet<String> = s.keep.iter().cloned().chain(kept.iter().cloned()).collect();
         let marker = crate::codemode_agents::METADATA_KEY;
-        s.abandoned.extend(self.app.db.transaction(|c| Ok(crate::session::Sessions::abandon_subtrees(c, Some(marker), &keep)?))?);
+        s.abandoned.extend(self.app.db.immediate(|c| Ok(crate::session::Sessions::abandon_subtrees(c, Some(marker), &keep)?))?);
         // Every session whose Code Mode job this sweep classified, before the rows are filtered again.
         let mut codemode_sessions: Vec<String> = Vec::new();
         for bg in &s.pending {
