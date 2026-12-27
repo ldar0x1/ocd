@@ -8,6 +8,7 @@
 - [Upgrading](#upgrading)
 - [Update checks in the TUI](#update-checks-in-the-tui)
 - [Versions](#versions)
+- [Uninstalling](#uninstalling)
 
 ## Install script
 
@@ -114,3 +115,20 @@ ocd v0.2.2+1a2b3c4 (opencode 2.2.5)
 `0.2.2` is the release tag and `1a2b3c4` the commit. Providers, plugins and the background service see opencode
 2.2.5 on the `latest` channel, so they treat ocd like upstream. Local builds are described in
 [BUILDING.md](BUILDING.md#version-numbers).
+
+## Uninstalling
+
+ocd is a single binary, so uninstalling means stopping it and deleting the file:
+
+1. Stop the background service if you use it: `ocd service stop`.
+2. Delete the binary: `~/.local/bin/ocd` from the install script (or the `--dir` you gave it), or wherever you put
+   `ocd` / `ocd.exe` in a manual install.
+3. If the install script added its folder to your `PATH`, remove the lines under `# ocd` in your shell's startup
+   file, unless other programs in that folder need it.
+
+`ocd uninstall` is upstream's command and only knows upstream's install methods, so for an ocd install it stops the
+service and clears the cache but leaves the binary and the `PATH` line to you.
+
+Everything ocd stores (sessions, credentials, config, caches) lives in opencode's folders
+(`~/.local/share/opencode`, `~/.config/opencode`, `~/.local/state/opencode`, `~/.cache/opencode`). Leave them if you
+use opencode; delete them only to remove opencode's data as well.

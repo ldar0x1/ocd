@@ -91,7 +91,7 @@ Web UI, version stamping, tests and releases: **[docs/BUILDING.md](docs/BUILDING
 
 | Guide | What's in it |
 |---|---|
-| [Install and upgrade](docs/INSTALL.md) | Installer options, release files, manual install, `ocd upgrade` and update checks |
+| [Install and upgrade](docs/INSTALL.md) | Installer options, release files, manual install, `ocd upgrade`, update checks and uninstalling |
 | [Using ocd](docs/USAGE.md) | Commands, the background service, sandbox, environment variables, certificates, troubleshooting |
 | [Compatibility](docs/COMPATIBILITY.md) | What matches upstream, what differs and what's missing, and how it's compared |
 | [Building and contributing](docs/BUILDING.md) | Building, web UI, testing, releases, repository layout |
