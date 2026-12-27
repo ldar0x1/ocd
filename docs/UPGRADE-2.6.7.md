@@ -871,3 +871,48 @@ Batch entries are added here as they merge.
     a results paragraph.
   - Left for later: nothing in this lane. S18's re-baseline should count `agentcli267` (2) and may see the stand-in
     log race above in chat scenarios.
+- **S18** (done): the release batch. ocd reports opencode 2.6.7 (workspace version, `--version`'s `(opencode 2.6.7)`,
+  the server's version and user agent, the CLI golden and e2e tests, releases.rs); both release workflows already pin
+  `e78283a` and release.yml's comment says `v2.6.7`; the harness already masked versions up to 2.6.7. The plugin
+  helper rebuilt from the pin with bun 1.4.4 reproduces the committed bundle (SHA-256 `70190880…992161da1`), so it is
+  unchanged. The web UI archive packed with `scripts/build-web-ui.sh` (`OPENCODE_WEB_DIR`) from the files of the 2.6.7
+  release's own embedded archive (286 files, 61 MB unpacked, 20.5 MB packed) is byte-identical to the release's
+  (SHA-256 `d182f832…`); BUILDING.md and the ocd README describe it.
+  - Side by side against the official 2.6.7 binary: three loaded shards with a release build (614 of 642), then every
+    difference rerun alone with a debug build carrying the fixes: **617 of 642 identical**. `ai251` and `providers246`
+    (S11's 7/8 and 2/4) are identical: S5's question-tool revert landed and the prompt files match 2.6.7's.
+    Re-baselined: `ai264_reasoning_only_reply` for S4's nudge (the only scenario whose requests it changed; a third
+    scripted answer for the second prompt), `catalog251`'s docstring (`v10`). Loaded-run timing only:
+    `codemode230_fetch_stream`, `fcm264_shell_timeout`, `fcm246_restart_background_script`. Left (25), the same causes
+    as against 2.6.4 (`run227_archived` is identical now): job/usage order (13), restart `seq` (4), parallel
+    completion order (3), `cma245_script_end`, `stop_retry_exhausted`, `readonly_fs`, `cli_help`, `push243_devices`.
+  - Fixed: the Muse Ember prompt after the base prompt's first line (#70347) and the GPT-6.3 Astra prompt for Astra
+    6.3+ and `gpt-astra-latest` (#70836), both 2.6.4 changes the 2.6.4 catch-up missed (prompt.rs ports optimize.ts's
+    override/append/after-first-line combine; upstream's optimize tests ported). The TUI's location sync (S16's note):
+    2.6.7 has no location-wide permission read and reads location-wide forms only for global forms, which replace that
+    location's (`form.sync("global")`); ocd now does the same for global forms (`Store::apply_location_forms`, test
+    `a_location_wide_form_list_replaces_that_locations_global_forms`), and its own boot read of the location's
+    permissions and session forms still only adds (the session reads replace them, #72910). The
+    `lmstudio_keeps_sending…` race: a location registry being prepared creates the integration's ref before its env
+    method, so a discovery request in between went out without the key; until the registry has the integration's
+    methods the key still comes from models.dev. The identity_status comment in oc-tui's integration_tests.rs names
+    the graduation.
+  - Docs: README (2.6.7, `e78283a`, 214 endpoints, opt-ins to 2.6.7, 617 of 642, `--version`; the speed table is left
+    for the lead), crate READMEs (oc-server 214/628 and 208 trait methods, oc-ai user agent, oc-plugin pin, ocd),
+    BUILDING (`--version` rows, archive), COMPATIBILITY (target, version, 642 scenarios and the 2.6.7 groups, result,
+    214 endpoints, system prompt row, `plugin.gui` files no longer "not acted on"), PARITY (the run, its differences,
+    the cma267 row moved into the table and the duplicate Results heading dropped), STATE.
+  - Left as documented gaps: S6's patch I/O wording and machine refusal text, S11's missing error `code` field.
+  - Full fenced suite (`timeout 9000 cargo test --workspace --no-fail-fast`, CARGO_BUILD_JOBS=2, beside the lead's
+    suite): 5,440 passed, 0 failed, 15 ignored (doc-tests included).
+  - Commits on wt/267-s18 (from S14's tip 28a4bc6): c14b8f2 Report opencode 2.6.7; d698a16 the Muse Ember and GPT-6.3
+    Astra prompts; 26df9e0 a location's global forms replaced by its form list; cef9c8a LM Studio's env key while a
+    registry is prepared; adfee36 Follow 2.6.7 where the side-by-side run differed; 8fd10e4 Document the 2.6.7
+    release.
+- **Lead fixes** (after S14 and during S18): `a_saved_script_resumes_by_replay_after_a_restart` failed with "database
+  is locked" on macOS CI and about one run in five alone. In WAL mode a deferred transaction that reads before it
+  writes fails at once (without waiting out `busy_timeout`) when another connection commits in between. 392f333 begins
+  the doorbell's read-then-write transactions IMMEDIATE (the `wake_on_restart` transfer, silencing an idle doorbell,
+  the coordinator's take, an interrupt's silence-and-ring, the automation ring); 841787e does the same for both of the
+  restart sweep's `abandon_subtrees` passes, the call that failed. Afterwards 0 of 40 runs failed, and the full suite
+  passed: 5,440 passed, 0 failed.
