@@ -25,6 +25,9 @@ The script installs the latest release for your system as `~/.local/bin/ocd` (no
 the release checksums and adds `~/.local/bin` to your `PATH` if it isn't there. Run it again to update; if ocd was
 already installed, it also restarts the background service.
 
+To remove it again: `curl -fsSL https://raw.githubusercontent.com/sphinxid/ocd/main/scripts/uninstall.sh | bash`
+(your sessions and settings stay). [Details](docs/INSTALL.md#uninstalling).
+
 | Platform | Supported |
 |---|---|
 | Linux x86_64 and ARM64 | glibc 2.17 or newer: RHEL/CentOS 7+, Ubuntu 14.04+, Debian 8+ (not Alpine/musl) |

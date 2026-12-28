@@ -118,16 +118,38 @@ ocd v0.2.2+1a2b3c4 (opencode 2.2.5)
 
 ## Uninstalling
 
-ocd is a single binary, so uninstalling means stopping it and deleting the file:
+```sh
+curl -fsSL https://raw.githubusercontent.com/sphinxid/ocd/main/scripts/uninstall.sh | bash
+# or
+wget -qO- https://raw.githubusercontent.com/sphinxid/ocd/main/scripts/uninstall.sh | bash
+```
 
-1. Stop the background service if you use it: `ocd service stop`.
-2. Delete the binary: `~/.local/bin/ocd` from the install script (or the `--dir` you gave it), or wherever you put
-   `ocd` / `ocd.exe` in a manual install.
-3. If the install script added its folder to your `PATH`, remove the lines under `# ocd` in your shell's startup
-   file, unless other programs in that folder need it.
+[`scripts/uninstall.sh`](../scripts/uninstall.sh) undoes the install script, as your user. It:
+
+1. **Stops the background service** if it is running (`ocd service stop`).
+2. **Deletes `~/.local/bin/ocd`**, after checking that the file is ocd, and anything an interrupted install or
+   upgrade left next to it.
+3. **Takes the `PATH` lines back out** of your shell's startup files: the `# ocd` line and the line under it that
+   the install script added. If other programs are in that folder, the lines stay and the script says where they
+   are.
+
+It leaves your data alone (see below), and it removes no `ocd` outside that folder: if another copy is on your
+`PATH`, it tells you where.
+
+| Option | Variable | Effect |
+|---|---|---|
+| `--dir <dir>` | `OCD_INSTALL_DIR` | Remove ocd from `<dir>` instead of `~/.local/bin` |
+| `--no-modify-path` | `OCD_NO_MODIFY_PATH=1` | Leave shell startup files alone |
+| `--no-stop` | `OCD_NO_STOP=1` | Don't stop the background service |
+| `--dry-run` | `OCD_DRY_RUN=1` | Say what would be removed and change nothing |
+
+Options go after `bash -s --`, like the install script's. If you installed with `--dir`, give the same `--dir` here.
+
+By hand (a manual install, or Windows), it is the same three steps: `ocd service stop`, delete `ocd` / `ocd.exe`
+from where you put it, and remove the folder from your `PATH` if you added it only for ocd.
 
 `ocd uninstall` is upstream's command and only knows upstream's install methods, so for an ocd install it stops the
-service and clears the cache but leaves the binary and the `PATH` line to you.
+service and clears the cache but leaves the binary and the `PATH` line. Use the script instead.
 
 Everything ocd stores (sessions, credentials, config, caches) lives in opencode's folders
 (`~/.local/share/opencode`, `~/.config/opencode`, `~/.local/state/opencode`, `~/.cache/opencode`). Leave them if you
