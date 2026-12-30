@@ -1,0 +1,45 @@
+# Builds just the ocd binary (with the TUI) for Linux ARM64 and uploads it as an artifact.
+# No web UI archive is built or embedded, so the binary's `ocd serve` web pages answer 404.
+name: TUI only
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.99.0"
+  CARGO_TERM_COLOR: never
+  NO_COLOR: "1"
+
+jobs:
+  build:
+    name: build (linux-arm64)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default "$RUST_VERSION"
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p ocd --target aarch64-unknown-linux-gnu
+      - name: Package
+        shell: bash
+        run: |
+          name="ocd-tui-linux-arm64"
+          bin="target/aarch64-unknown-linux-gnu/release/ocd"
+          "$bin" --version
+          mkdir -p "dist/$name"
+          cp "$bin" LICENSE LICENSE-opencode README.md "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          rm -rf "dist/$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ocd-tui-linux-arm64
+          path: dist/*
+          retention-days: 7
