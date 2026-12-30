@@ -173,10 +173,13 @@ impl Engine {
         models.set_lock_root(app.global.locks());
         app.plugins.add_websearch(services.websearch.clone());
         let automations = crate::automation::Automations::new(&app);
+        // Anonymous Zen free requests ride the Bun sidecar (Zen's free gate only accepts a
+        // genuine Bun transport); the resolver starts it lazily on the first such request.
+        let zen_sidecar = crate::zen_sidecar::ZenSidecar::new(app.global.clone());
         Arc::new_cyclic(|me| Engine {
             app,
             models,
-            client: Client::new(),
+            client: Client::new().with_zen_proxy_resolver(zen_sidecar),
             registry,
             shell: services.shell.clone(),
             locations: Mutex::new(HashMap::new()),
