@@ -196,11 +196,28 @@ impl StreamDriver {
     }
 }
 
+/// Resolves the Bun sidecar base URL for anonymous Zen free requests: Zen only serves free
+/// models to a genuine OpenCode (Bun) transport, so the server (which owns the Bun binary it
+/// already downloads for plugins) offers a loopback sidecar and the client rewrites those
+/// requests to it at send time (see `route::transport::zen_proxy_rewrite`). Asked once per
+/// Zen request (the implementation caches the live process itself); a `None` resolution is
+/// remembered and keeps the direct connection thereafter.
+#[async_trait::async_trait]
+pub trait ZenProxyResolver: Send + Sync {
+    async fn zen_proxy_url(&self) -> Option<String>;
+}
+
 /// The LLM client.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     middleware: Vec<Arc<dyn HttpMiddleware>>,
+    zen_resolver: Option<Arc<dyn ZenProxyResolver>>,
+    /// A failed sidecar resolution, remembered for this client's lifetime (not retried: a
+    /// missing Bun would otherwise be re-probed on every request). A successful resolution is
+    /// not cached here: the resolver re-asks its (cheap) liveness check per Zen request and
+    /// respawns a dead sidecar on a fresh port, which a cached URL would miss.
+    zen_url: Arc<parking_lot::Mutex<Option<Option<String>>>>,
 }
 
 impl Default for Client {
@@ -212,11 +229,37 @@ impl Default for Client {
 impl Client {
     pub fn new() -> Self {
         let http = oc_util::http::client();
-        Self { http, middleware: vec![] }
+        Self { http, middleware: vec![], zen_resolver: None, zen_url: Default::default() }
     }
 
     pub fn with_http_client(http: reqwest::Client) -> Self {
-        Self { http, middleware: vec![] }
+        Self { http, middleware: vec![], zen_resolver: None, zen_url: Default::default() }
+    }
+
+    /// Send anonymous Zen free requests through the sidecar `resolver` offers (lazily, on the
+    /// first such request; every other request is untouched).
+    pub fn with_zen_proxy_resolver(mut self, resolver: Arc<dyn ZenProxyResolver>) -> Self {
+        self.zen_resolver = Some(resolver);
+        self
+    }
+
+    /// The sidecar base URL for a prepared anonymous Zen request, resolving (once) on first use.
+    async fn zen_proxy_for(&self, prepared: &PreparedRequest) -> Option<String> {
+        let resolver = self.zen_resolver.as_ref()?;
+        if !transport::is_zen_public(&prepared.url, &prepared.headers) {
+            return None;
+        }
+        if matches!(self.zen_url.lock().clone(), Some(None)) {
+            return None;
+        }
+        let url = resolver.zen_proxy_url().await;
+        if let Some(url) = &url {
+            tracing::info!(proxy = %url, "zen free requests go through the bun sidecar");
+        } else {
+            tracing::warn!("bun sidecar unavailable; zen free requests go direct");
+            *self.zen_url.lock() = Some(None);
+        }
+        url
     }
 
     /// Add an HTTP middleware applied to every prepared request (in insertion order).
@@ -238,6 +281,9 @@ impl Client {
         let mut prepared = transport::prepare_json(&resolved, body.clone()).await?;
         for m in &self.middleware {
             m.on_request(&resolved, &mut prepared).await?;
+        }
+        if let Some(proxy) = self.zen_proxy_for(&prepared).await {
+            prepared.proxy = Some(proxy);
         }
         Ok(Compiled { request: resolved, body, prepared })
     }
@@ -282,6 +328,9 @@ impl Client {
             prepared.encoding = resolved.http.as_ref().and_then(|h| h.encoding);
             for m in &self.middleware {
                 m.on_request(&resolved, &mut prepared).await?;
+            }
+            if let Some(proxy) = self.zen_proxy_for(&prepared).await {
+                prepared.proxy = Some(proxy);
             }
             let compiled = Compiled { request: resolved, body, prepared };
             if channel.offers(&parts.url) {
@@ -560,6 +609,9 @@ impl Client {
         let mut prepared = transport::prepare_json(request, body).await?;
         for m in &self.middleware {
             m.on_request(request, &mut prepared).await?;
+        }
+        if let Some(proxy) = self.zen_proxy_for(&prepared).await {
+            prepared.proxy = Some(proxy);
         }
         Ok(prepared)
     }

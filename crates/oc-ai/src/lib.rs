@@ -20,7 +20,7 @@ pub mod audio;
 pub mod speech;
 pub mod transcription;
 
-pub use client::{Client, Compiled, LLMStream, StreamDriver, StreamOptions};
+pub use client::{Client, Compiled, LLMStream, StreamDriver, StreamOptions, ZenProxyResolver};
 pub use error::{AIError, ErrorKind, HttpContext, ProviderConfigurationError, ProviderError};
 pub use media::{MediaAsset, MediaSource};
 pub use response::{LLMResponse, ResponseState};
