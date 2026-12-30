@@ -282,7 +282,9 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<i32> {
 
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut term = Terminal::new(backend)?;
-    term.clear()?;
+    // Not fatal: clear() first queries the cursor position (ESC[6n), which some
+    // terminals never answer; the alternate screen entered above is already blank.
+    let _ = term.clear();
 
     // Event stream.
     let client = app.client.clone();
