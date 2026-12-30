@@ -30,6 +30,7 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
+use ratatui::backend::Backend as _;
 use ratatui::backend::CrosstermBackend;
 use std::io::Write;
 
@@ -283,7 +284,11 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<i32> {
 
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut term = Terminal::new(backend)?;
-    term.clear()?;
+    // Backend clear, not term.clear(): the latter first saves the cursor with an
+    // ESC[6n query that polls stdin for up to 2s, which terminals that never
+    // answer CPR would stall (and formerly abort) startup on. Nothing is drawn
+    // yet, so preserving the cursor is pointless; this emits the same clear.
+    let _ = term.backend_mut().clear();
 
     // Event stream.
     let client = app.client.clone();
