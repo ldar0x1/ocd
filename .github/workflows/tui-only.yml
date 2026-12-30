@@ -19,6 +19,42 @@ jobs:
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 120
     steps:
+      # Same pattern as the kernel workflow (~/kernel/github-actions-kernel-build build.yml):
+      # free the hosted runner's disk, then add swap for the fat-LTO link, which is the
+      # memory peak of this build (a previous run lost its runner during the link).
+      - name: Clean up disk space
+        shell: bash
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc /usr/local/share/ghc /opt/hostedtoolcache/CodeQL \
+            "$AGENT_TOOLSDIRECTORY"/Android* \
+            /usr/share/swift /usr/share/miniconda /usr/local/share/chromium \
+            /usr/local/share/powershell /usr/local/julia \
+            /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle \
+            /usr/local/lib/node_modules
+          sudo docker image prune -af || true
+          df -h .
+
+      - name: Setup swap for LTO link
+        shell: bash
+        run: |
+          avail_gb=$(df --output=avail -BG /mnt | tail -n1 | tr -d ' ')
+          size_gb=$((avail_gb - 5))
+          [ "$size_gb" -gt 32 ] && size_gb=32
+          if [ "$size_gb" -lt 8 ]; then
+            echo "::warning::only ${avail_gb}G available on /mnt; skipping swap"
+            exit 0
+          fi
+          echo "Creating ${size_gb}G swapfile on /mnt (${avail_gb}G available)"
+          sudo fallocate -l "${size_gb}G" /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=$((size_gb * 1024)) status=none
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          swapon --show
+          free -h
+          df -h /mnt
+
       - uses: actions/checkout@v7
       - name: Install Rust
         shell: bash
@@ -27,7 +63,7 @@ jobs:
           rustup default "$RUST_VERSION"
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p ocd --target aarch64-unknown-linux-gnu
+        run: cargo build --release --locked -p ocd --target aarch64-unknown-linux-gnu -j "$(nproc --all)"
       - name: Package
         shell: bash
         run: |
