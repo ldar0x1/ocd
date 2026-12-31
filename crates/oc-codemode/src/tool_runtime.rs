@@ -848,7 +848,9 @@ pub async fn run_search(rt: &Rt, args: Vec<Value>, site: Site) -> JsResult<Value
             }
         }
     };
-    let value = rt.runner.block_on(rt, tool_work(rt, ToolTarget::Search, host_args))??;
+    let value = rt.runner.block_on(rt, tool_work(rt, ToolTarget::Search, host_args));
+    crate::stdlib::abort::after_block(rt);
+    let value = value??;
     Ok(crate::interp::promises::promise_like(rt, from_json(rt, value.as_ref())))
 }
 
@@ -922,7 +924,13 @@ pub fn host_to_json(value: &HostValue) -> Result<Option<Json>, Thrown> {
             object_fields(fields, &mut out)?;
             Json::Object(crate::data::js_ordered(out))
         }
-        HostValue::Live(_) => Json::Object(Map::new()),
+        // 2.7.0: a DOMException as an error, and an AbortSignal as the empty object JSON makes of it.
+        HostValue::DomException { name, message, fields } => {
+            let mut out = vec![("name".to_string(), Json::String(name.clone())), ("message".to_string(), Json::String(message.clone()))];
+            object_fields(fields, &mut out)?;
+            Json::Object(crate::data::js_ordered(out))
+        }
+        HostValue::Live(_) | HostValue::Signal(_) => Json::Object(Map::new()),
     }))
 }
 

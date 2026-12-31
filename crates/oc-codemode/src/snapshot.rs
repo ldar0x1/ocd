@@ -41,11 +41,13 @@ use crate::value::{JsStr, PropKey, Sym, Value};
 /// holds changes: a record's fields, how a value is written, or what restoring one depends on (the interpreter's
 /// built-ins and how a cell's source is parsed). `tests/repl_snapshot.rs` pins the encoder's shape to this revision.
 /// Revision 3 (2.6.4) adds TypeScript sources, the session's global object and every typed array kind, so the
-/// snapshots of revision 2 (2.5.1) are refused, as 2.6.4 resets every 2.5.1 REPL row.
-const FORMAT: u32 = 3;
+/// snapshots of revision 2 (2.5.1) are refused, as 2.6.4 resets every 2.5.1 REPL row. Revision 4 (2.7.0) adds
+/// `DOMException`, `AbortController` and `AbortSignal` with the clock of `AbortSignal.timeout`; psychoscript 0.22.0
+/// moved its own format on for them (5 to 6), so 2.7.0 reads no older saved session either.
+const FORMAT: u32 = 4;
 /// Like psychoscript's build id it leaves out the crate version, so a release that changes none of the above reads
 /// the last one's snapshots.
-const BUILD: &str = concat!("ocd-codemode session-", "3");
+const BUILD: &str = concat!("ocd-codemode session-", "4");
 
 /// The build snapshots are tagged with: a snapshot or island another build wrote is refused, so a host keeping
 /// saved sessions can discard those whose build differs. It names the snapshot format, not the ocd release.
@@ -814,6 +816,40 @@ impl<'a> Enc<'a> {
                 let buffer = self.obj(&d.buffer);
                 json!({ "k": "dv", "buf": buffer, "mem": self.mem(&d.memory), "off": d.offset, "len": d.length })
             }
+            // 2.7.0: a signal with its listeners and what it follows; the host's side of it is not carried over.
+            ObjKind::AbortSignal(s) => {
+                let saved = s.saved();
+                let reason = self.value(&saved.reason);
+                let onabort = self.value(&saved.onabort);
+                let listeners: Vec<Json> = saved
+                    .listeners
+                    .iter()
+                    .map(|l| {
+                        let listener = self.value(&l.listener.borrow().clone());
+                        let tied = l.signal.as_ref().map(|t| self.obj(t)).unwrap_or(Json::Null);
+                        let bits = (l.once as u8) | ((l.capture as u8) << 1) | ((l.onabort as u8) << 2);
+                        json!([l.id, listener, bits, tied])
+                    })
+                    .collect();
+                let sources: Vec<Json> = saved.sources.iter().map(|o| self.obj(o)).collect();
+                let dependents: Vec<Json> = saved.dependents.iter().map(|o| self.obj(o)).collect();
+                let removals: Vec<Json> = saved.removals.iter().map(|(o, id)| json!([self.obj(o), id])).collect();
+                json!({
+                    "k": "As",
+                    "ab": saved.aborted,
+                    "r": reason,
+                    "on": onabort,
+                    "ls": listeners,
+                    "nl": saved.next_listener,
+                    "src": sources,
+                    "dep": dependents,
+                    "rm": removals,
+                    "at": saved.timeout_at.map(Self::number),
+                    "rt": saved.ready_turn,
+                    "ct": saved.cell_tag,
+                })
+            }
+            ObjKind::AbortController(signal) => json!({ "k": "Ac", "s": self.obj(signal) }),
         };
         if let (Json::Object(out), Json::Object(kind)) = (&mut out, kind) {
             out.extend(kind);
@@ -1193,6 +1229,12 @@ impl<'a> Dec<'a> {
                     }),
                 )
             }
+            "As" => crate::stdlib::abort::blank_signal(),
+            "Ac" => {
+                let signal = self.obj(&json["s"])?;
+                crate::stdlib::abort::signal_data(&signal)?;
+                Obj::new(None, ObjKind::AbortController(signal))
+            }
             _ => return None,
         };
         self.objs[i] = Some(obj.clone());
@@ -1369,6 +1411,52 @@ impl<'a> Dec<'a> {
                     w.borrow_mut().entries.insert(k.addr(), (Rc::downgrade(&k.0), v));
                 }
             }
+            ObjKind::AbortSignal(state) => {
+                let signal = |dec: &mut Self, r: &Json| -> Option<Obj> {
+                    let o = dec.obj(r)?;
+                    crate::stdlib::abort::signal_data(&o)?;
+                    Some(o)
+                };
+                let mut listeners = Vec::new();
+                for l in json["ls"].as_array()? {
+                    let bits = l[2].as_u64()?;
+                    listeners.push(Rc::new(crate::stdlib::abort::Listener {
+                        id: l[0].as_u64()?,
+                        listener: RefCell::new(self.value(&l[1])?),
+                        once: bits & 1 != 0,
+                        capture: bits & 2 != 0,
+                        onabort: bits & 4 != 0,
+                        removed: Cell::new(false),
+                        signal: if l[3].is_null() { None } else { Some(signal(self, &l[3])?) },
+                    }));
+                }
+                let mut sources = Vec::new();
+                for r in json["src"].as_array()? {
+                    sources.push(signal(self, r)?);
+                }
+                let mut dependents = Vec::new();
+                for r in json["dep"].as_array()? {
+                    dependents.push(signal(self, r)?);
+                }
+                let mut removals = Vec::new();
+                for r in json["rm"].as_array()? {
+                    removals.push((signal(self, &r[0])?, r[1].as_u64()?));
+                }
+                let saved = crate::stdlib::abort::SavedSignal {
+                    aborted: json["ab"].as_bool()?,
+                    reason: self.value(&json["r"])?,
+                    onabort: self.value(&json["on"])?,
+                    listeners,
+                    next_listener: json["nl"].as_u64()?,
+                    sources,
+                    dependents,
+                    removals,
+                    timeout_at: if json["at"].is_null() { None } else { Some(number(&json["at"])).filter(|at| at.is_finite()) },
+                    ready_turn: json["rt"].as_u64()?,
+                    cell_tag: json["ct"].as_u64()? as u32,
+                };
+                state.restore(self.rt, saved);
+            }
             _ => {}
         }
         Some(())
@@ -1470,6 +1558,8 @@ pub(crate) fn save(d: &mut Driver, max_bytes: Option<usize>) -> Result<SavedSess
         "islands": std::mem::take(&mut enc.island_json),
         "changed": changed,
         "console": d.rt.console.borrow().snapshot(),
+        // 2.7.0: the clock of `AbortSignal.timeout`: its turn and the time the latest one saw.
+        "clock": [d.rt.timers.turn.get(), Enc::number(d.rt.timers.now.get())],
         "heap": heap,
     });
     let bytes =
@@ -1501,6 +1591,8 @@ pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<bool, Sessio
         let source = CellSource { id, text: code.encode_utf16().collect(), code, program: Rc::new(program) };
         shared.sources.borrow_mut().insert(id, Rc::new(source));
     }
+    rt.timers.turn.set(doc["clock"][0].as_u64().unwrap_or(0));
+    rt.timers.now.set(Some(number(&doc["clock"][1])).filter(|now| now.is_finite() && *now >= 0.0).unwrap_or(0.0));
     let heap = &doc["heap"];
     let mut dec = Dec::new(&rt, &shared, Some(&d.baseline), Vec::new(), heap);
     dec.build()?;

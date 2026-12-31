@@ -1745,8 +1745,14 @@ impl Frame {
             return false;
         }
         let Value::String(name) = object::peek(o, &PropKey::str("name")) else { return false };
-        let Some(t) = ErrorType::from_name(&name.to_rust()) else { return false };
-        matches!(object::peek(self.rt.builtins.error(t), &PropKey::str("constructor")), Value::Object(c) if Obj::ptr_eq(&c, o))
+        let name = name.to_rust();
+        // 2.7.0: DOMException can be extended as the Error types can.
+        let prototype = match ErrorType::from_name(&name) {
+            Some(t) => self.rt.builtins.error(t),
+            None if name == "DOMException" => &self.rt.builtins.dom_exception,
+            None => return false,
+        };
+        matches!(object::peek(prototype, &PropKey::str("constructor")), Value::Object(c) if Obj::ptr_eq(&c, o))
     }
 
     /// Defines one field on `target` (an instance, or the class for a static field): its initializer runs as a
@@ -2800,7 +2806,30 @@ impl Frame {
         for e in &quasi.expressions {
             args.push(self.eval(env, e).await?);
         }
-        self.call(callable, this, args, Some(node), Some(tag)).await
+        // 2.7.0 (psychoscript 0.22.0): a template or a tagged template as the tag means a backtick closed the
+        // template early, and the failure says so, at the template that follows.
+        let callable_tag = match &callable {
+            Value::Tool(_) => true,
+            Value::Object(o) => o.is_callable(),
+            _ => false,
+        };
+        if !callable_tag {
+            let message = match tag {
+                Expr::Template(_) => Some(
+                    "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+                ),
+                Expr::TaggedTemplate { .. } => Some(
+                    "The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \\` for a literal backtick).",
+                ),
+                _ => None,
+            };
+            if let Some(message) = message {
+                super::stack::mark(node);
+                return Err(located(type_error(message), Some(quasi.loc)));
+            }
+        }
+        // The failure for another tag that is no function does not name it, as a call's does.
+        self.call(callable, this, args, Some(node), None).await
     }
 
     /// `whole` shows the member expression itself, rather than its key, as the caller's line of a `toString` the

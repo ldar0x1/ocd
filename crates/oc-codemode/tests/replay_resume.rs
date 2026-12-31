@@ -92,7 +92,7 @@ async fn replay_takes_settlements_in_the_recorded_order() {
 async fn replay_goes_on_live_after_its_recording() {
     // The recording stops after the first call (a run saved while `after` was running): the replay answers `fast`
     // from the journal and runs the rest live.
-    let trace = Trace { draws: Vec::new(), order: vec![0] };
+    let trace = Trace { draws: Vec::new(), order: vec![0], ..Default::default() };
     let answers = HashMap::from([(0, Some(json!("fast#0")))]);
     let host = Arc::new(Journal { replay: Mutex::new(Some(answers)), ..Default::default() });
     let recorder = Recorder::replaying(trace);
@@ -106,7 +106,7 @@ async fn replay_goes_on_live_after_its_recording() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replay_that_cannot_follow_its_recording_diverges() {
     // The recording took host work 3 first, which this program never starts.
-    let trace = Trace { draws: Vec::new(), order: vec![3] };
+    let trace = Trace { draws: Vec::new(), order: vec![3], ..Default::default() };
     let host = Arc::new(Journal { replay: Mutex::new(Some(HashMap::new())), ..Default::default() });
     let recorder = Recorder::replaying(trace);
     let runtime = CodeMode::new(tools(), host, Vec::new(), ExecutionLimits::default()).unwrap().with_recorder(recorder.clone());
@@ -119,7 +119,7 @@ async fn a_replay_that_cannot_follow_its_recording_diverges() {
     assert!(recorder.diverged().is_some());
 
     // A draw of another kind diverges too.
-    let trace = Trace { draws: vec![oc_codemode::replay::Draw::Random { value: 0.5 }], order: Vec::new() };
+    let trace = Trace { draws: vec![oc_codemode::replay::Draw::Random { value: 0.5 }], order: Vec::new(), ..Default::default() };
     let recorder = Recorder::replaying(trace);
     let runtime = CodeMode::new(tools(), Arc::new(Journal::default()), Vec::new(), ExecutionLimits::default()).unwrap().with_recorder(recorder.clone());
     let _ = runtime.execute("return Date.now()").await;

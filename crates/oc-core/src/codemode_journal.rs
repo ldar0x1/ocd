@@ -339,8 +339,16 @@ pub fn encode(value: &HostValue) -> Option<Value> {
             "cause": match cause { Some(cause) => encode(cause)?, None => json!({ "$": "none" }) },
             "fields": fields.iter().map(|(k, v)| Some(json!([k, encode(v)?]))).collect::<Option<Vec<_>>>()?,
         }),
+        // 2.7.0: a DOMException keeps its name and its own fields.
+        HostValue::DomException { name, message, fields } => json!({
+            "$": "domexception",
+            "name": name,
+            "message": message,
+            "fields": fields.iter().map(|(k, v)| Some(json!([k, encode(v)?]))).collect::<Option<Vec<_>>>()?,
+        }),
         HostValue::Unrepresentable(d) => json!({ "$": "unrepresentable", "v": d }),
-        HostValue::Function(_) | HostValue::Live(_) => return None,
+        // The host's side of a program AbortSignal follows the program's signal, which the re-run makes again.
+        HostValue::Function(_) | HostValue::Live(_) | HostValue::Signal(_) => return None,
     })
 }
 
@@ -404,6 +412,11 @@ pub fn decode(value: &Value) -> HostValue {
                     name: o.get("name").and_then(Value::as_str).unwrap_or_default().into(),
                     message: o.get("message").and_then(Value::as_str).unwrap_or_default().into(),
                     cause: o.get("cause").filter(|c| c.get("$").and_then(Value::as_str) != Some("none")).map(|c| Box::new(decode(c))),
+                    fields: fields("fields"),
+                },
+                "domexception" => HostValue::DomException {
+                    name: o.get("name").and_then(Value::as_str).unwrap_or_default().into(),
+                    message: o.get("message").and_then(Value::as_str).unwrap_or_default().into(),
                     fields: fields("fields"),
                 },
                 "unrepresentable" => HostValue::Unrepresentable(o.get("v").and_then(Value::as_str).unwrap_or_default().into()),
@@ -576,6 +589,9 @@ impl HttpClient for JournalClient {
     fn send_streaming(&self, request: HttpRequest) -> BoxFuture<'static, Result<HttpStreamingResponse, String>> {
         let name = format!("{} {}", request.method.to_uppercase(), request.url);
         let token = match self.journal.begin("http", &name, &request_digest(&request), safe_method(&request.method)) {
+            // The program gave the request up before any answer came (it aborted the call's signal, 2.7.0): the
+            // re-run doesn't send it again, and waits as the run did until its signal aborts.
+            Begin::Replay(recorded) if recorded.get("abandoned") == Some(&Value::Bool(true)) => return Box::pin(std::future::pending()),
             Begin::Replay(recorded) => return Box::pin(async move { replayed(recorded) }),
             Begin::Frozen | Begin::Diverged => return Box::pin(std::future::pending()),
             Begin::Live(token) => token,
@@ -584,8 +600,11 @@ impl HttpClient for JournalClient {
         let url = request.url.clone();
         let journal = self.journal.clone();
         let sent = self.inner.send_streaming(request);
+        let mut pending = Abandoned(Some(token));
         Box::pin(async move {
-            match sent.await {
+            let sent = sent.await;
+            let Some(token) = pending.0.take() else { return Err("The request was given up.".into()) };
+            match sent {
                 Err(message) => {
                     token.finish(json!({ "error": message }));
                     Err(message)
@@ -613,7 +632,22 @@ impl HttpClient for JournalClient {
     }
 }
 
-/// A response as the journal recorded it: its body is the chunks the program read, then how it ended.
+/// An exchange still waiting for its answer. Dropped there while the run goes on, the program gave the request up:
+/// the journal keeps that, so a re-run doesn't send the request a second time. (A run that was saved first keeps
+/// nothing, and a request that is safe to repeat is sent again when it resumes.)
+struct Abandoned(Option<Token>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.finish(json!({ "abandoned": true }));
+        }
+    }
+}
+
+/// A response as the journal recorded it: its body is the chunks the program read, then how it ended. A body the
+/// program gave up before its end (it cancelled it, or aborted the call's signal) delivers nothing after them, as
+/// then: it does not end.
 fn replayed(recorded: Value) -> Result<HttpStreamingResponse, String> {
     if let Some(message) = recorded.get("error").and_then(Value::as_str) {
         return Err(message.to_string());
@@ -630,13 +664,17 @@ fn replayed(recorded: Value) -> Result<HttpStreamingResponse, String> {
     if let Some(message) = recorded["end"].get("error").and_then(Value::as_str) {
         chunks.push(Err(message.to_string()));
     }
+    let given_up = recorded["end"] == json!("dropped");
+    let chunks = futures::stream::iter(chunks);
+    let body: BodyStream =
+        if given_up { Box::pin(futures::StreamExt::chain(chunks, futures::stream::pending())) } else { Box::pin(chunks) };
     Ok(HttpStreamingResponse {
         url: recorded["url"].as_str().unwrap_or_default().to_string(),
         status: recorded["status"].as_u64().unwrap_or(200) as u16,
         status_text: recorded["statusText"].as_str().unwrap_or_default().to_string(),
         redirected: recorded["redirected"].as_bool().unwrap_or(false),
         headers: strings(&recorded["headers"]),
-        body: Box::pin(futures::stream::iter(chunks)),
+        body,
     })
 }
 

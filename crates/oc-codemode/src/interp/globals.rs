@@ -486,6 +486,9 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "URL",
     "URLSearchParams",
     "Headers",
+    // 2.7.0 (psychoscript 0.22.0).
+    "AbortSignal",
+    "AbortController",
     "ArrayBuffer",
     "DataView",
     "Uint8Array",
@@ -520,6 +523,8 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "EvalError",
     "URIError",
     "AggregateError",
+    // 2.7.0 (psychoscript 0.22.0).
+    "DOMException",
 ];
 
 // Since 2.3.1 `search` is a host function made from core's `searchCall(args, call)`, whose name and length it shows.
@@ -591,6 +596,9 @@ pub fn globals(rt: &Rt) -> Vec<(&'static str, Value)> {
             "URL" => stdlib::url::url_global(rt),
             "URLSearchParams" => stdlib::url::url_search_params_global(rt),
             "Headers" => stdlib::headers::headers_global(rt),
+            "AbortSignal" => stdlib::abort::abort_signal_global(rt),
+            "AbortController" => stdlib::abort::abort_controller_global(rt),
+            "DOMException" => stdlib::abort::dom_exception_global(rt),
             "ArrayBuffer" => stdlib::typed_array::array_buffer_global(rt),
             "DataView" => stdlib::typed_array::data_view_global(rt),
             "Uint8Array" => stdlib::bytes::uint8_array_global(rt),

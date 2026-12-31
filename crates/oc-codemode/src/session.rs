@@ -648,6 +648,8 @@ fn object_tag(o: &crate::object::Obj) -> &'static str {
         ObjKind::Bytes(b) => b.kind.name(),
         ObjKind::ArrayBuffer(_) => "ArrayBuffer",
         ObjKind::DataView(_) => "DataView",
+        ObjKind::AbortSignal(_) => "AbortSignal",
+        ObjKind::AbortController(_) => "AbortController",
     }
 }
 
@@ -804,6 +806,8 @@ struct Ctx {
     run_id: Option<Rc<str>>,
     deadline: Option<Instant>,
     cancelled: Arc<AtomicBool>,
+    /// The steps the cell has taken (see `Interrupt::counter`).
+    steps: u64,
     bindings: Vec<(Rc<str>, Value)>,
     shadowed: Vec<(Rc<str>, Option<Binding>)>,
 }
@@ -956,6 +960,7 @@ impl Driver {
         rt.runner.teardown();
         rt.hosted.borrow_mut().clear();
         rt.bound.borrow_mut().clear();
+        rt.timers.clear();
         self.cells.clear();
         self.shared.bindings.borrow_mut().clear();
         self.shared.orphans.borrow_mut().clear();
@@ -979,6 +984,9 @@ impl Driver {
             }
             if let Some((t, job)) = self.rt.runner.next_job() {
                 self.run_job(t, job);
+                continue;
+            }
+            if self.recorded_turns() {
                 continue;
             }
             if let Some((t, job)) = self.rt.runner.next_settlement(&self.rt) {
@@ -1021,7 +1029,17 @@ impl Driver {
             }
             if self.rt.runner.host_busy() {
                 let limit = self.cells.values().filter_map(|c| c.deadline).min();
-                self.rt.runner.wait(limit);
+                self.rt.runner.wait_for_timers(&self.rt, limit, true);
+                crate::stdlib::abort::woke(&self.rt);
+                continue;
+            }
+            // Nothing is running, but a timeout signal has a listener: its cell waits for its time (2.7.0), unless a
+            // cell still replays a recording, which then went another way.
+            let replaying = self.rt.recorders.borrow().values().any(|recorder| recorder.replaying_now());
+            if !replaying && self.rt.timers.observable(&self.rt) {
+                let limit = self.cells.values().filter_map(|c| c.deadline).min();
+                self.rt.runner.wait_for_timers(&self.rt, limit, false);
+                crate::stdlib::abort::woke(&self.rt);
                 continue;
             }
             // Every running cell waits on what nothing can settle.
@@ -1092,6 +1110,7 @@ impl Driver {
         ctx.run_id = rt.tools.run_id.borrow_mut().take();
         ctx.deadline = rt.interrupt.deadline.get();
         ctx.cancelled = rt.interrupt.cancelled.borrow().clone();
+        ctx.steps = rt.interrupt.counter.get();
         for (name, previous) in ctx.shadowed.drain(..).rev() {
             let mut vars = self.global.vars.borrow_mut();
             match previous {
@@ -1120,6 +1139,7 @@ impl Driver {
         *rt.tools.run_id.borrow_mut() = ctx.run_id.clone();
         rt.interrupt.deadline.set(ctx.deadline);
         *rt.interrupt.cancelled.borrow_mut() = ctx.cancelled.clone();
+        rt.interrupt.counter.set(ctx.steps);
         rt.interrupt.fired.set(false);
         let mut shadowed = Vec::new();
         for (name, value) in &ctx.bindings {
@@ -1148,11 +1168,32 @@ impl Driver {
     fn run_job(&mut self, t: u32, job: crate::interp::runner::Job) {
         set_tag(t);
         self.activate(t);
+        // The turns of the clock the cell's recording has here came before this job.
+        crate::stdlib::abort::between_jobs(&self.rt, t);
+        crate::stdlib::abort::job_started(&self.rt);
         job();
+        self.publish_steps(t);
         if self.rt.interrupt.fired.replace(false) {
             self.interrupted(self.active);
         }
         set_tag(0);
+    }
+
+    /// Tells cell `t`'s recording how many steps the cell has taken, now that it stops.
+    fn publish_steps(&self, t: u32) {
+        if let Some(recorder) = self.rt.recorders.borrow().get(&t) {
+            recorder.publish(self.rt.interrupt.counter.get());
+        }
+    }
+
+    /// The turns of the clock the recordings of the running cells have between their jobs where they are.
+    fn recorded_turns(&mut self) -> bool {
+        let tags: Vec<u32> = self.cells.keys().copied().collect();
+        let mut taken = false;
+        for t in tags {
+            taken |= crate::stdlib::abort::between_jobs(&self.rt, t);
+        }
+        taken
     }
 
     /// Cell `t` was interrupted (timeout or abort): it ends with nothing more of it run.
@@ -1277,6 +1318,9 @@ impl Driver {
             options.bindings.iter().map(|(name, json)| (Rc::from(name.as_str()), crate::data::from_json_value(&self.rt, json))).collect();
         let exit: CellExit = Rc::new(RefCell::new(None));
         if let Some(recorder) = &options.recorder {
+            if recorder.has_turns() {
+                self.rt.interrupt.timers.set(true);
+            }
             self.rt.recorders.borrow_mut().insert(n, recorder.clone());
         }
         let ctx = Ctx {
@@ -1290,6 +1334,12 @@ impl Driver {
         self.shared.live.borrow_mut().insert(n);
         set_tag(n);
         self.activate(n);
+        // The clock turns as a cell starts (upstream fires its timers when a driver starts on an idle VM), so a
+        // timeout signal an earlier cell left in a binding has aborted by now if its time passed; a replayed cell
+        // takes the turns its recording has here instead.
+        if !crate::stdlib::abort::between_jobs(&self.rt, n) {
+            crate::stdlib::abort::woke(&self.rt);
+        }
         let rt = self.rt.clone();
         let main = Box::pin(async move {
             let frame = Frame::new(rt.clone(), 0, Site::default());
@@ -1300,6 +1350,7 @@ impl Driver {
             *exit.borrow_mut() = Some(result);
         });
         self.rt.runner.spawn(main);
+        self.publish_steps(n);
         if self.rt.interrupt.fired.replace(false) {
             self.interrupted(n);
         }
@@ -1481,6 +1532,7 @@ impl Driver {
         let mut live = self.cells.remove(&t).unwrap();
         self.shared.live.borrow_mut().remove(&t);
         rt.recorders.borrow_mut().remove(&t);
+        rt.timers.cancel_tag(t);
         rt.runner.cancel_hosts(Some(t));
         if self.cells.is_empty() {
             rt.runner.cancel_hosts(None);

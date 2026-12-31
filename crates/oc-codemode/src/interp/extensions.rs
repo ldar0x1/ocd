@@ -101,7 +101,14 @@ fn to_host_with(
             seen.remove(&o.addr());
             return copied;
         }
-        Value::Object(o) if !o.is_opaque() => o.clone(),
+        // 2.7.0: an AbortSignal crosses as the host's side of it, which aborts when it does.
+        Value::Object(o) if matches!(o.kind(), ObjKind::AbortSignal(_)) => {
+            return Ok(Some(match super::current_rt() {
+                Some(rt) => HostValue::Signal(crate::stdlib::abort::host_signal(&rt, o)),
+                None => HostValue::Undefined,
+            }));
+        }
+        Value::Object(o) if !o.is_opaque() && !matches!(o.kind(), ObjKind::AbortController(_)) => o.clone(),
         other => {
             return Err(type_error(format!(
                 "{label} contains {}, which cannot be passed to the host.",
@@ -119,6 +126,8 @@ fn to_host_with(
                     Value::Undefined => String::new(),
                     m => coerce_to_string(&m).to_rust(),
                 };
+                // 2.7.0: a DOMException crosses as one, its name kept apart from its fields.
+                let dom = super::current_rt().is_some_and(|rt| crate::stdlib::abort::is_dom_exception(&rt, &o));
                 let mut cause = None;
                 let mut fields = Vec::new();
                 let mut names: Vec<String> = vec!["cause".into()];
@@ -132,6 +141,7 @@ fn to_host_with(
                     // A setter-only property is left out (2.4.1).
                     if UNCROSSED.contains(&key.as_str())
                         || key == "message"
+                        || (dom && key == "name")
                         || !has(&o, &PropKey::str(&key))
                         || crate::object::lookup(&o, &PropKey::str(&key)).is_some_and(|s| s.is_setter_only())
                     {
@@ -142,13 +152,13 @@ fn to_host_with(
                         Ok(None) | Err(Thrown::Pending(_)) => continue,
                         Err(e) => return Err(e),
                     };
-                    if key == "cause" {
+                    if key == "cause" && !dom {
                         cause = Some(Box::new(item));
-                    } else {
+                    } else if key != "cause" {
                         fields.push((key, item));
                     }
                 }
-                HostValue::Error { name, message, cause, fields }
+                if dom { HostValue::DomException { name, message, fields } } else { HostValue::Error { name, message, cause, fields } }
             }
             ObjKind::Array(_) => {
                 let items: Vec<HostValue> = o
@@ -293,6 +303,24 @@ fn from_host_with(rt: &Rt, value: &HostValue, label: &str, depth: usize, install
                 }
             }
             Value::Object(copied)
+        }
+        // 2.7.0: a host DOMException is a program DOMException with that name; `name` and `code` are not copied.
+        HostValue::DomException { name, message, fields } => {
+            let copied = crate::stdlib::abort::create_dom_exception(&b.dom_exception, message, name, String::new());
+            for (k, v) in fields {
+                if UNCROSSED.contains(&k.as_str()) || k == "name" || k == "code" || matches!(v, HostValue::Function(_)) {
+                    continue;
+                }
+                match next(v, &format!("{label}.{k}")) {
+                    Ok(v) => define_data(&copied, k.as_str(), v),
+                    Err(Thrown::Pending(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Value::Object(copied)
+        }
+        HostValue::Signal(_) => {
+            return Err(type_error(format!("{label} produced an AbortSignal, which the program cannot hold.")));
         }
         HostValue::Url(href) => crate::stdlib::url::url_value(rt, href)?,
         HostValue::SearchParams(pairs) => crate::stdlib::url::search_params_value(rt, pairs.clone()),
@@ -478,6 +506,7 @@ fn call_host(
         // A value now, or host work the job waits for (#64363).
         ready => {
             let settled = rt.runner.block_on(rt, hooked.settle(ready));
+            crate::stdlib::abort::after_block(rt);
             NResult::Ready(match settled {
                 Err(e) => Err(e),
                 Ok(Ok(v)) => from_host(rt, &v, &label, 0),

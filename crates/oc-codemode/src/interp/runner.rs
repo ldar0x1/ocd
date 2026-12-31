@@ -252,6 +252,8 @@ pub struct Runner {
     next_id: Cell<u64>,
     /// Rejections nothing handled yet, described when they happened so reporting them at the end is cheap.
     unhandled: RefCell<BTreeMap<u64, (u32, Diagnostic)>>,
+    /// What `abort` listeners threw (2.7.0): each is a warning of its cell, after the unhandled rejections.
+    reported: RefCell<Vec<(u32, Diagnostic)>>,
     /// Bodies suspended at an `await` and the promise each waits on, so a stall can point at the one that is stuck.
     parked: RefCell<IndexMap<TaskId, Parked>>,
     /// The call-stack entries of suspended tasks (`interp::stack`).
@@ -277,6 +279,7 @@ impl Default for Runner {
             pending: Cell::new(0),
             next_id: Cell::new(0),
             unhandled: RefCell::new(BTreeMap::new()),
+            reported: RefCell::new(Vec::new()),
             parked: RefCell::new(IndexMap::new()),
             stacks: RefCell::new(HashMap::new()),
             intrinsic_then: RefCell::new(None),
@@ -368,6 +371,16 @@ impl Runner {
 
     pub fn enqueue(&self, job: impl FnOnce() + 'static) {
         self.queue.borrow_mut().push_back((tag(), Box::new(job)));
+    }
+
+    /// Queues a job of cell `tag` (a timeout signal's listeners run in the cell that made it).
+    pub fn enqueue_for(&self, tag: u32, job: impl FnOnce() + 'static) {
+        self.queue.borrow_mut().push_back((tag, Box::new(job)));
+    }
+
+    /// A failure that ends nothing (an `abort` listener threw): a warning of the running cell.
+    pub fn report(&self, diagnostic: Diagnostic) {
+        self.reported.borrow_mut().push((tag(), diagnostic));
     }
 
     fn enqueue_reaction(&self, reaction: Rc<Reaction>, settled: Exit) {
@@ -492,11 +505,26 @@ impl Runner {
         }
     }
 
-    /// The rejections of cell `tag` no handler observed, in creation order; they are reported once.
+    /// The rejections of cell `tag` no handler observed, in creation order, then what its `abort` listeners threw;
+    /// they are reported once.
     pub fn take_unhandled(&self, tag: u32) -> Vec<Diagnostic> {
         let mut unhandled = self.unhandled.borrow_mut();
         let ids: Vec<u64> = unhandled.iter().filter(|(_, (t, _))| *t == tag).map(|(id, _)| *id).collect();
-        ids.into_iter().filter_map(|id| unhandled.remove(&id)).map(|(_, d)| d).collect()
+        let mut out: Vec<Diagnostic> = ids.into_iter().filter_map(|id| unhandled.remove(&id)).map(|(_, d)| d).collect();
+        let reported = std::mem::take(&mut *self.reported.borrow_mut());
+        let (taken, kept): (Vec<_>, Vec<_>) = reported.into_iter().partition(|(t, _)| *t == tag);
+        *self.reported.borrow_mut() = kept;
+        out.extend(taken.into_iter().map(|(_, d)| d));
+        out
+    }
+
+    /// When a waiting program must look again: its deadline, or its next timer's.
+    fn wake_limit(&self, rt: &Rt, host_active: bool) -> Option<Instant> {
+        let timer = rt.timers.next_deadline(rt, host_active);
+        match (rt.interrupt.deadline.get(), timer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     // --- Host work ---
@@ -735,7 +763,9 @@ impl Runner {
                 None => break,
             }
         }
-        self.unhandled.borrow().values().map(|(_, d)| d.clone()).collect()
+        let mut out: Vec<Diagnostic> = self.unhandled.borrow().values().map(|(_, d)| d.clone()).collect();
+        out.extend(self.reported.borrow().iter().map(|(_, d)| d.clone()));
+        out
     }
 
     /// Stops host work still running: later completions settle nothing.
@@ -865,12 +895,18 @@ impl Runner {
             if steps.is_multiple_of(64) && stop_requested(rt) {
                 return Outcome::Stopped;
             }
+            // The turns of the clock a replayed recording has here came before the job that followed them.
+            if crate::stdlib::abort::between_jobs(rt, 0) {
+                continue;
+            }
             let job = self.queue.borrow_mut().pop_front();
             if let Some((_, job)) = job {
+                crate::stdlib::abort::job_started(rt);
                 job();
                 continue;
             }
             if let Some((_, settle)) = self.next_settlement(rt) {
+                crate::stdlib::abort::job_started(rt);
                 settle();
                 continue;
             }
@@ -878,7 +914,8 @@ impl Runner {
                 if stop_requested(rt) {
                     return Outcome::Stopped;
                 }
-                self.wait_host(rt.interrupt.deadline.get());
+                self.wait_host(self.wake_limit(rt, true));
+                crate::stdlib::abort::woke(rt);
                 continue;
             }
             // A replay that can't take the settlement its recording names next, or that stalls before its recording
@@ -891,8 +928,27 @@ impl Runner {
                     Vec::new(),
                 )));
             }
+            // Nothing is running, but a timeout signal has a listener: the program waits for its time (2.7.0).
+            if rt.timers.observable(rt) {
+                if stop_requested(rt) {
+                    return Outcome::Stopped;
+                }
+                self.wait_host(self.wake_limit(rt, false));
+                crate::stdlib::abort::woke(rt);
+                continue;
+            }
             return Outcome::Done(Err(self.stalled(None)));
         }
+    }
+
+    /// Waits for host work (or a wake-up) until the earlier of `limit` and the next timer.
+    pub fn wait_for_timers(&self, rt: &Rt, limit: Option<Instant>, host_active: bool) {
+        let timer = rt.timers.next_deadline(rt, host_active);
+        let limit = match (limit, timer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.wait_host(limit);
     }
 }
 

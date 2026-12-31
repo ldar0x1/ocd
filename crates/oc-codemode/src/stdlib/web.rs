@@ -182,7 +182,14 @@ impl Cloner<'_> {
                     _ => ErrorType::Error,
                 };
                 let message = if message.is_undefined() { None } else { Some(coerce_to_string(&message).to_rust()) };
-                let copy = self.remember(o, create_error_value(b.error(error_type), message.as_deref()));
+                // 2.7.0: a DOMException stays one, and keeps its name.
+                let dom = crate::stdlib::abort::is_dom_exception(self.rt, o);
+                let proto = if dom { &b.dom_exception } else { b.error(error_type) };
+                let copy = self.remember(o, create_error_value(proto, message.as_deref()));
+                if dom {
+                    let name = if name.is_undefined() { Value::str("Error") } else { Value::String(coerce_to_string(&name)) };
+                    define(&copy, "name", name, HIDDEN);
+                }
                 let stack = get_own(o, &PropKey::str("stack"))?;
                 if let Value::String(_) = stack {
                     define(&copy, "stack", stack, HIDDEN);

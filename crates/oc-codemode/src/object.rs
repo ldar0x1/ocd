@@ -474,6 +474,10 @@ pub enum ObjKind {
     /// An `ArrayBuffer` (2.4.5): fixed-length memory that views share, never detached or resized.
     ArrayBuffer(Memory),
     DataView(DataViewData),
+    /// An `AbortSignal` (2.7.0, psychoscript 0.22.0).
+    AbortSignal(Rc<crate::stdlib::abort::SignalData>),
+    /// An `AbortController`: its signal.
+    AbortController(Obj),
 }
 
 pub struct ObjData {
@@ -528,6 +532,7 @@ fn clear_kind(kind: &ObjKind) -> Box<dyn std::any::Any> {
         ObjKind::URLSearchParams(p) => Box::new(p.teardown()),
         ObjKind::URL(u) => Box::new(u.teardown()),
         ObjKind::Bytes(b) => Box::new(b.array_buffer.borrow_mut().take()),
+        ObjKind::AbortSignal(s) => s.teardown(),
         _ => Box::new(()),
     }
 }
@@ -601,6 +606,8 @@ impl Obj {
             ObjKind::Bytes(b) => b.kind.name(),
             ObjKind::ArrayBuffer(_) => "ArrayBuffer",
             ObjKind::DataView(_) => "DataView",
+            ObjKind::AbortSignal(_) => "AbortSignal",
+            ObjKind::AbortController(_) => "AbortController",
         }
     }
 
@@ -639,7 +646,12 @@ impl Obj {
     pub fn is_opaque(&self) -> bool {
         matches!(
             self.0.kind,
-            ObjKind::Function(_) | ObjKind::Promise(_) | ObjKind::Generator(_) | ObjKind::Iterator(_)
+            ObjKind::Function(_)
+                | ObjKind::Promise(_)
+                | ObjKind::Generator(_)
+                | ObjKind::Iterator(_)
+                | ObjKind::AbortSignal(_)
+                | ObjKind::AbortController(_)
         )
     }
     /// A built-in object around a host value (Date, Map, URL, ...).

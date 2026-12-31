@@ -65,6 +65,11 @@ pub struct Builtins {
     pub url: Obj,
     pub url_search_params: Obj,
     pub headers: Obj,
+    /// `DOMException.prototype`, which inherits from `Error.prototype`, `AbortSignal.prototype` and
+    /// `AbortController.prototype` (2.7.0).
+    pub dom_exception: Obj,
+    pub abort_signal: Obj,
+    pub abort_controller: Obj,
     /// `ArrayBuffer.prototype` and `DataView.prototype` (2.4.5).
     pub array_buffer: Obj,
     pub data_view: Obj,
@@ -115,6 +120,9 @@ impl Builtins {
             define(&proto, "message", Value::str(""), HIDDEN);
             errors.push((*t, proto));
         }
+        let dom_exception = Obj::ordinary(&error);
+        define(&dom_exception, "name", Value::str("DOMException"), HIDDEN);
+        define(&dom_exception, "message", Value::str(""), HIDDEN);
         let iterator = plain();
         let async_iterator = plain();
         let uint8_array = plain();
@@ -138,6 +146,9 @@ impl Builtins {
             url: plain(),
             url_search_params: plain(),
             headers: plain(),
+            dom_exception,
+            abort_signal: plain(),
+            abort_controller: plain(),
             array_buffer: plain(),
             data_view: plain(),
             buffer: Obj::ordinary(&uint8_array),
@@ -351,8 +362,13 @@ pub struct Interrupt {
     /// A session switches these to the running cell's.
     pub deadline: Cell<Option<Instant>>,
     pub cancelled: RefCell<Arc<AtomicBool>>,
-    pub counter: Cell<u32>,
+    /// The steps the running cell has taken: every check, every job it started and every blocking host call it
+    /// waited for. It names the places where the clock of `AbortSignal.timeout` moved (see `stdlib::abort`).
+    pub counter: Cell<u64>,
     pub fired: Cell<bool>,
+    /// Set once a timeout signal was made or a recording with clock turns is replayed: every 256th step then asks
+    /// the clock.
+    pub timers: Cell<bool>,
 }
 
 impl Interrupt {
@@ -367,6 +383,11 @@ impl Interrupt {
             if expired || self.cancelled.borrow().load(Ordering::Relaxed) {
                 self.fired.set(true);
                 return Err(Thrown::Interrupt);
+            }
+            if self.timers.get()
+                && let Some(rt) = current_rt()
+            {
+                crate::stdlib::abort::step(&rt);
             }
         }
         Ok(())
@@ -415,6 +436,8 @@ pub struct Interp {
     pub bound: RefCell<HashMap<usize, BoundParts>>,
     /// What each run (tag 0) or session cell (its tag) records for resume by replay, when it records.
     pub recorders: RefCell<HashMap<u32, Arc<crate::replay::Recorder>>>,
+    /// The clock of `AbortSignal.timeout` (2.7.0).
+    pub timers: crate::stdlib::abort::Timers,
 }
 
 /// A bound function's target, `this` and leading arguments.

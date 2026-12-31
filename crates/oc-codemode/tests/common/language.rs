@@ -76,7 +76,11 @@ pub fn runtime() -> CodeMode {
 
 /// The runtime of the 2.6.4 recordings: TypeScript, with ArrayBuffers crossing as themselves.
 pub fn runtime_2_6_4() -> CodeMode {
-    let globals: Vec<(String, Arc<dyn HostFunction>)> = vec![
+    runtime_with(host_globals())
+}
+
+fn host_globals() -> Vec<(String, Arc<dyn HostFunction>)> {
+    vec![
         ("echo".into(), Arc::new(Function { name: "echo", asynchronous: false, reply: |args| Ok(HostValue::Array(args)) })),
         ("echoAsync".into(), Arc::new(Function { name: "echoAsync", asynchronous: true, reply: |args| Ok(HostValue::Array(args)) })),
         ("reject".into(), Arc::new(Function {
@@ -86,7 +90,10 @@ pub fn runtime_2_6_4() -> CodeMode {
         })),
         ("bytes".into(), Arc::new(Function { name: "bytes", asynchronous: false, reply: |_| Ok(HostValue::Buffer(b"host".to_vec())) })),
         ("open".into(), Arc::new(Function { name: "open", asynchronous: false, reply: |_| Err(open_failed()) })),
-    ];
+    ]
+}
+
+fn runtime_with(globals: Vec<(String, Arc<dyn HostFunction>)>) -> CodeMode {
     let tools = vec![
         ToolEntry::Tool(ToolDef::new("echo", "Echo the input", json!({})).with_output(json!({}))),
         ToolEntry::Tool(ToolDef::new("shop.show", "Show raw input", json!({ "type": "object" }))),
@@ -99,6 +106,168 @@ pub fn runtime_2_6_4() -> CodeMode {
         ExecutionLimits { timeout_ms: Some(5000.0), ..Default::default() },
     )
     .unwrap()
+}
+
+struct Global {
+    name: &'static str,
+    asynchronous: bool,
+    call: fn(Vec<HostValue>) -> HostCall,
+}
+
+impl HostFunction for Global {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn asynchronous(&self) -> bool {
+        self.asynchronous
+    }
+    fn call(&self, args: Vec<HostValue>) -> HostCall {
+        (self.call)(args)
+    }
+}
+
+/// The legacy `code` a host DOMException has for its name.
+fn dom_code(name: &str) -> f64 {
+    const NAMES: [&str; 25] = [
+        "IndexSizeError", "DOMStringSizeError", "HierarchyRequestError", "WrongDocumentError", "InvalidCharacterError",
+        "NoDataAllowedError", "NoModificationAllowedError", "NotFoundError", "NotSupportedError", "InUseAttributeError",
+        "InvalidStateError", "SyntaxError", "InvalidModificationError", "NamespaceError", "InvalidAccessError",
+        "ValidationError", "TypeMismatchError", "SecurityError", "NetworkError", "AbortError", "URLMismatchError",
+        "QuotaExceededError", "TimeoutError", "InvalidNodeTypeError", "DataCloneError",
+    ];
+    NAMES.iter().position(|n| *n == name).map(|at| at as f64 + 1.0).unwrap_or(0.0)
+}
+
+/// `seen(value)` of `cases-2.7.0.ts`: what the host got. For an error: its constructor's name, its name, its message,
+/// its `code` and its own enumerable keys.
+fn seen(value: HostValue) -> HostValue {
+    let keys = |fields: &[(String, HostValue)]| HostValue::Array(fields.iter().map(|(k, _)| HostValue::String(k.clone())).collect());
+    match value {
+        HostValue::DomException { name, message, fields } => HostValue::Array(vec![
+            HostValue::String("DOMException".into()),
+            HostValue::String(name.clone()),
+            HostValue::String(message),
+            HostValue::Number(dom_code(&name)),
+            keys(&fields),
+        ]),
+        HostValue::Error { name, message, fields, .. } => {
+            const TYPES: [&str; 8] =
+                ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError"];
+            let class = if TYPES.contains(&name.as_str()) { name.clone() } else { "Error".to_string() };
+            let code = fields.iter().find(|(k, _)| k == "code").map(|(_, v)| v.clone()).unwrap_or(HostValue::Null);
+            HostValue::Array(vec![
+                HostValue::String(class),
+                HostValue::String(name),
+                HostValue::String(message),
+                code,
+                keys(&fields),
+            ])
+        }
+        other => other,
+    }
+}
+
+fn text(args: &[HostValue], at: usize, default: &str) -> String {
+    match args.get(at) {
+        Some(HostValue::String(s)) => s.clone(),
+        _ => default.to_string(),
+    }
+}
+
+fn dom_from(args: &[HostValue]) -> HostValue {
+    HostValue::dom_exception(text(args, 1, "Error"), text(args, 0, ""))
+}
+
+fn signal_from(args: &[HostValue]) -> Option<oc_codemode::host::HostSignal> {
+    match args.first() {
+        Some(HostValue::Signal(signal)) => Some(signal.clone()),
+        _ => None,
+    }
+}
+
+/// The runtime of the 2.7.0 recording (`tests/recorder/cases-2.7.0.ts`): that of 2.6.4, whose extension also has
+/// `signalState`, `untilAbort`, `failOnAbort`, `sleep`, `seen`, `dom`, `domAsync` and `domValue`.
+#[allow(dead_code)] // each test binary uses only some of these
+pub fn runtime_2_7_0() -> CodeMode {
+    let mut globals = host_globals();
+    let more: Vec<Global> = vec![
+        Global {
+            name: "signalState",
+            asynchronous: false,
+            call: |args| {
+                HostCall::Ready(Ok(match signal_from(&args) {
+                    Some(signal) => HostValue::Array(vec![
+                        HostValue::Bool(signal.aborted()),
+                        signal.reason().map(seen).unwrap_or(HostValue::Undefined),
+                    ]),
+                    None => {
+                        let kind = match args.first() {
+                            None | Some(HostValue::Undefined) => "undefined",
+                            Some(HostValue::String(_)) => "string",
+                            Some(HostValue::Number(_)) => "number",
+                            Some(HostValue::Bool(_)) => "boolean",
+                            _ => "object",
+                        };
+                        HostValue::Array(vec![HostValue::String("not a signal".into()), HostValue::String(kind.into())])
+                    }
+                }))
+            },
+        },
+        Global {
+            name: "untilAbort",
+            asynchronous: true,
+            call: |args| {
+                let signal = signal_from(&args);
+                HostCall::Pending(Box::pin(async move {
+                    match signal {
+                        Some(signal) => Ok(seen(signal.cancelled().await)),
+                        None => Err(HostValue::error("TypeError", "undefined is not an object")),
+                    }
+                }))
+            },
+        },
+        Global {
+            name: "failOnAbort",
+            asynchronous: true,
+            call: |args| {
+                let signal = signal_from(&args);
+                HostCall::Pending(Box::pin(async move {
+                    match signal {
+                        Some(signal) => Err(signal.cancelled().await),
+                        None => Err(HostValue::error("TypeError", "undefined is not an object")),
+                    }
+                }))
+            },
+        },
+        Global {
+            name: "sleep",
+            asynchronous: true,
+            call: |args| {
+                let ms = match args.first() {
+                    Some(HostValue::Number(n)) => *n,
+                    _ => 0.0,
+                };
+                HostCall::Pending(Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64)).await;
+                    Ok(HostValue::Number(ms))
+                }))
+            },
+        },
+        Global { name: "seen", asynchronous: false, call: |mut args| {
+            HostCall::Ready(Ok(if args.is_empty() { HostValue::Undefined } else { seen(args.remove(0)) }))
+        } },
+        Global { name: "dom", asynchronous: false, call: |args| HostCall::Ready(Err(dom_from(&args))) },
+        Global {
+            name: "domAsync",
+            asynchronous: true,
+            call: |args| HostCall::Pending(Box::pin(async move { Err(dom_from(&args)) })),
+        },
+        Global { name: "domValue", asynchronous: false, call: |args| HostCall::Ready(Ok(dom_from(&args))) },
+    ];
+    for global in more {
+        globals.push((global.name.to_string(), Arc::new(global)));
+    }
+    runtime_with(globals)
 }
 
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in ocd, so their last

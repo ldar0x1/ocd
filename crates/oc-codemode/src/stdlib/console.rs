@@ -315,6 +315,9 @@ fn inspect(o: &Obj, item: &mut dyn FnMut(&Value, &mut HashSet<usize>) -> String,
         ObjKind::Bytes(b) => crate::stdlib::typed_arrays::inspect(b),
         ObjKind::ArrayBuffer(_) | ObjKind::DataView(_) => crate::stdlib::typed_array::inspect(o).unwrap_or_default(),
         ObjKind::Date(_) | ObjKind::RegExp(_) | ObjKind::URLSearchParams(_) | ObjKind::URL(_) => obj_to_string(o).to_rust(),
+        ObjKind::AbortSignal(_) | ObjKind::AbortController(_) => {
+            crate::stdlib::abort::inspect(o, &mut |v: &Value| item(v, seen)).unwrap_or_default()
+        }
         ObjKind::Ordinary | ObjKind::Arguments => {
             // A program accessor shows as `[Getter]`, `[Setter]` or `[Getter/Setter]`; display never calls it.
             let list = crate::object::shown_entries(o);

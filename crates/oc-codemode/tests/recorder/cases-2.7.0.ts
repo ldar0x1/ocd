@@ -11,8 +11,8 @@
 //   untilAbort(signal)   resolves with the reason once the signal aborts
 //   failOnAbort(signal)  rejects with the signal's reason once it aborts, as a host fetch does
 //   sleep(ms)            resolves with its argument after that many milliseconds
-//   seen(value)          what the host got: for an error [constructor name, name, message, code, own keys], else the
-//                        value
+//   seen(value)          what the host got: for an error [constructor name, name, message, code, own keys] (without
+//                        the keys JavaScriptCore gives the errors it makes itself), else the value
 //   dom(message, name)   throws a host DOMException
 //   domAsync(message, name)  rejects with one
 //   domValue(message, name)  returns one
@@ -27,7 +27,9 @@ const fail = Tool.make({ description: "Fail", input: {}, execute: () => Effect.f
 const seen = (value: unknown): unknown => {
   if (value instanceof Error) {
     const error = value as Error & { code?: unknown }
-    return [error.constructor.name, error.name, error.message, error.code ?? null, Object.keys(error)]
+    // An error the host made itself has JavaScriptCore's own `line`, `column` and `sourceURL`.
+    const keys = Object.keys(error).filter((key) => !["line", "column", "sourceURL"].includes(key))
+    return [error.constructor.name, error.name, error.message, error.code ?? null, keys]
   }
   return value
 }

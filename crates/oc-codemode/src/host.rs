@@ -167,6 +167,13 @@ pub enum HostValue {
     ArrayBuffer(Vec<u8>),
     /// An error: its name, message, `cause`, and own enumerable fields.
     Error { name: String, message: String, cause: Option<Box<HostValue>>, fields: Vec<(String, HostValue)> },
+    /// A `DOMException` (2.7.0, psychoscript 0.22.0): its name, message and own enumerable fields. A program's
+    /// DOMException crosses out as one, and one crosses in as a program DOMException with that name; `name` and
+    /// `code` are never among the fields.
+    DomException { name: String, message: String, fields: Vec<(String, HostValue)> },
+    /// The host's side of a program `AbortSignal` (2.7.0): the same handle every time that signal crosses, aborted
+    /// with a copy of the program signal's reason when it aborts. It does not cross back into the program.
+    Signal(HostSignal),
     /// A host function; inside results it becomes a callable program function.
     Function(Arc<dyn HostFunction>),
     /// A host value the program cannot hold, described as "a symbol", "a bigint", "a Uint16Array", ...
@@ -222,6 +229,8 @@ impl fmt::Debug for HostValue {
             HostValue::Typed(kind, b) => write!(f, "{}({b:?})", kind.name()),
             HostValue::ArrayBuffer(b) => write!(f, "ArrayBuffer({b:?})"),
             HostValue::Error { name, message, .. } => write!(f, "{name}: {message}"),
+            HostValue::DomException { name, message, .. } => write!(f, "{name}: {message}"),
+            HostValue::Signal(signal) => write!(f, "AbortSignal {{ aborted: {} }}", signal.aborted()),
             HostValue::Function(func) => write!(f, "[Function {}]", func.name()),
             HostValue::Unrepresentable(d) => write!(f, "<{d}>"),
             HostValue::Live(props) => f
@@ -246,6 +255,18 @@ impl HostValue {
     pub fn error(name: impl Into<String>, message: impl Into<String>) -> HostValue {
         HostValue::Error { name: name.into(), message: message.into(), cause: None, fields: Vec::new() }
     }
+    /// A `DOMException` without fields of its own.
+    pub fn dom_exception(name: impl Into<String>, message: impl Into<String>) -> HostValue {
+        HostValue::DomException { name: name.into(), message: message.into(), fields: Vec::new() }
+    }
+    /// The reason a host `AbortSignal` aborts with when it is given none: `AbortError: The operation was aborted.`
+    pub fn abort_error() -> HostValue {
+        HostValue::dom_exception("AbortError", "The operation was aborted.")
+    }
+    /// The reason of a timed-out signal: `TimeoutError: The operation timed out.`
+    pub fn timeout_error() -> HostValue {
+        HostValue::dom_exception("TimeoutError", "The operation timed out.")
+    }
     pub fn as_str(&self) -> Option<&str> {
         match self {
             HostValue::String(s) => Some(s),
@@ -258,6 +279,72 @@ impl HostValue {
             HostValue::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
+    }
+}
+
+/// The host's side of a program `AbortSignal` (psychoscript 0.22.0 links a host `AbortController` to each program
+/// signal that crosses): host work watches it to stop when the program aborts.
+#[derive(Clone)]
+pub struct HostSignal(Arc<SignalState>);
+
+struct SignalState {
+    reason: std::sync::Mutex<Option<HostValue>>,
+    changed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for HostSignal {
+    fn default() -> Self {
+        HostSignal::new()
+    }
+}
+
+impl HostSignal {
+    /// A signal that is not aborted.
+    pub fn new() -> HostSignal {
+        HostSignal(Arc::new(SignalState { reason: std::sync::Mutex::new(None), changed: tokio::sync::watch::channel(false).0 }))
+    }
+    /// A signal already aborted with `reason`.
+    pub fn aborted_with(reason: HostValue) -> HostSignal {
+        let signal = HostSignal::new();
+        signal.abort(reason);
+        signal
+    }
+    pub fn aborted(&self) -> bool {
+        self.0.reason.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+    /// The reason it aborted with, once it did.
+    pub fn reason(&self) -> Option<HostValue> {
+        self.0.reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// Aborts it with `reason`; nothing changes when it is already aborted.
+    pub fn abort(&self, reason: HostValue) {
+        {
+            let mut state = self.0.reason.lock().unwrap_or_else(|e| e.into_inner());
+            if state.is_some() {
+                return;
+            }
+            *state = Some(reason);
+        }
+        self.0.changed.send_replace(true);
+    }
+    /// Resolves with the reason once the signal aborts (at once when it already did), and never otherwise.
+    pub fn cancelled(&self) -> BoxFuture<'static, HostValue> {
+        let signal = self.clone();
+        let mut changes = self.0.changed.subscribe();
+        Box::pin(async move {
+            loop {
+                if let Some(reason) = signal.reason() {
+                    return reason;
+                }
+                if changes.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        })
+    }
+    /// Whether both are the same signal.
+    pub fn ptr_eq(&self, other: &HostSignal) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

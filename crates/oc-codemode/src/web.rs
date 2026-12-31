@@ -17,7 +17,8 @@ use futures::future::BoxFuture;
 use futures::StreamExt;
 
 use crate::host::{
-    host_fn, host_fn_async, BodyStream, HostCall, HostFunction, HostKey, HostProperty, HostValue, HttpClient, HttpRequest,
+    host_fn, host_fn_async, BodyStream, HostCall, HostFunction, HostKey, HostProperty, HostSignal, HostValue, HttpClient,
+    HttpRequest,
     HttpResponse, HttpStreamingResponse, SimpleExtension,
 };
 
@@ -112,8 +113,8 @@ fn opencode_api_path(parsed: &url::Url) -> String {
     }
 }
 
-/// What a fetch body may be (2.4.3, #65917): any other object would be sent as "[object Object]", so it is refused
-/// before anything else is checked.
+/// What a fetch body may be (2.4.3, #65917): any other object would be sent as "[object Object]", so it is refused.
+/// Since 2.7.0 the signal, a `file:` URL and credentials in the URL are checked first.
 fn refused_body(args: &[HostValue]) -> bool {
     let body = args.get(1).and_then(|init| init.field("body"));
     matches!(
@@ -129,6 +130,8 @@ fn refused_body(args: &[HostValue]) -> bool {
                 | HostValue::Map(_)
                 | HostValue::Set(_)
                 | HostValue::Error { .. }
+                | HostValue::DomException { .. }
+                | HostValue::Signal(_)
                 | HostValue::Live(_)
                 // 2.6.4: a typed array of another kind than Uint8Array.
                 | HostValue::Typed(..)
@@ -165,9 +168,15 @@ impl HostFunction for Fetch {
         true
     }
     fn call(&self, args: Vec<HostValue>) -> HostCall {
-        if refused_body(&args) {
-            return HostCall::Pending(Box::pin(async { Err(type_error(BODY_REFUSED)) }));
-        }
+        // `init.signal` (2.7.0): an AbortSignal, or `null` or nothing for the 30 s limit. Anything else is refused
+        // before any other check, for an `opencode:` URL too.
+        let signal = match args.get(1).and_then(|init| init.field("signal")) {
+            None | Some(HostValue::Undefined) | Some(HostValue::Null) => None,
+            Some(HostValue::Signal(signal)) => Some(signal.clone()),
+            Some(_) => {
+                return HostCall::Pending(Box::pin(async { Err(type_error("fetch signal must be an AbortSignal.")) }));
+            }
+        };
         // Rules match the URL as written. The fragment is never sent, and would keep a rule for the exact URL from
         // matching.
         let input = string_of(args.first().unwrap_or(&HostValue::Undefined));
@@ -183,6 +192,9 @@ impl HostFunction for Fetch {
             return HostCall::Pending(Box::pin(async {
                 Err(HostValue::error("TypeError", "fetch cannot be used with credentials in the URL."))
             }));
+        }
+        if refused_body(&args) {
+            return HostCall::Pending(Box::pin(async { Err(type_error(BODY_REFUSED)) }));
         }
         // `fetchOpencode`: a valid URL is checked as the `opencode api` command that would make the call (2.4.3,
         // #65931); ocd has no in-process OpenCode API, so it is then refused.
@@ -225,26 +237,44 @@ impl HostFunction for Fetch {
                 Some(HostValue::String(mode)) if mode == "manual" || mode == "error" => Some(mode.clone()),
                 _ => None,
             };
-            // One deadline covers the whole redirect chain and the body.
+            // One deadline covers the whole redirect chain and the body. A call that brings its own signal has none
+            // (2.7.0): the signal alone ends it, at every hop and while its body is read.
             let deadline = tokio::time::Instant::now() + Duration::from_millis(TIMEOUT_MS);
             let mut target = url.clone();
             let mut redirects = 0;
             loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(transport_error("The operation timed out.".into()));
-                }
                 request.url = target.clone();
-                request.timeout = Some(remaining);
-                let mut response =
-                    client.send_streaming(request.clone()).await.map_err(transport_error)?;
+                let sent = match &signal {
+                    Some(signal) => {
+                        // An aborted signal sends nothing: the call rejects with the signal's reason.
+                        if let Some(reason) = signal.reason() {
+                            return Err(reason);
+                        }
+                        request.timeout = None;
+                        let sent = client.send_streaming(request.clone());
+                        tokio::select! {
+                            biased;
+                            reason = signal.cancelled() => return Err(reason),
+                            sent = sent => sent,
+                        }
+                    }
+                    None => {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(transport_error("The operation timed out.".into()));
+                        }
+                        request.timeout = Some(remaining);
+                        client.send_streaming(request.clone()).await
+                    }
+                };
+                let mut response = sent.map_err(transport_error)?;
                 let location = response.headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
                 let Some(location) =
                     location.filter(|_| REDIRECT_STATUSES.contains(&response.status) && mode.as_deref() != Some("manual"))
                 else {
                     response.url = target;
                     response.redirected = redirects > 0;
-                    return Ok(response_value(response, &request.method));
+                    return Ok(response_value(response, &request.method, signal));
                 };
                 // The redirect's body is discarded (cancelled) before the next hop.
                 drop(std::mem::replace(&mut response.body, Box::pin(futures::stream::empty())));
@@ -357,6 +387,8 @@ struct Body {
     state: std::sync::Mutex<BodyState>,
     /// `None` once the body ended or was cancelled. Reads queue on the lock, so they settle in order.
     stream: tokio::sync::Mutex<Option<BodyStream>>,
+    /// The signal the call was made with (2.7.0): it ends the body too.
+    signal: Option<HostSignal>,
 }
 
 #[derive(Default)]
@@ -387,14 +419,23 @@ fn read_result(value: Option<Vec<u8>>) -> HostValue {
 }
 
 /// A transport or body error as the program catches it: the 30 s timeout is Bun's `TimeoutError` DOMException, which
-/// crosses as an `Error`; anything else is a `TypeError`, like Bun's network errors.
+/// crosses as a `DOMException` since 2.7.0 (psychoscript 0.22.0; an `Error` before); anything else is a `TypeError`,
+/// like Bun's network errors.
 fn transport_error(message: String) -> HostValue {
-    if message == "The operation timed out." { HostValue::error("Error", message) } else { type_error(&message) }
+    if message == "The operation timed out." { HostValue::timeout_error() } else { type_error(&message) }
 }
 
 impl Body {
     fn new(stream: BodyStream) -> Arc<Body> {
-        Arc::new(Body { state: std::sync::Mutex::new(BodyState::default()), stream: tokio::sync::Mutex::new(Some(stream)) })
+        Body::with_signal(stream, None)
+    }
+
+    fn with_signal(stream: BodyStream, signal: Option<HostSignal>) -> Arc<Body> {
+        Arc::new(Body {
+            state: std::sync::Mutex::new(BodyState::default()),
+            stream: tokio::sync::Mutex::new(Some(stream)),
+            signal,
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, BodyState> {
@@ -433,7 +474,20 @@ impl Body {
         let mut stream = self.stream.lock().await;
         loop {
             let Some(body) = stream.as_mut() else { return Ok(None) };
-            match body.next().await {
+            let chunk = match &self.signal {
+                // The call's signal aborted while the body was still arriving: the read fails with its reason.
+                Some(signal) => tokio::select! {
+                    biased;
+                    reason = signal.cancelled() => {
+                        *stream = None;
+                        self.state().error = Some(reason.clone());
+                        return Err(reason);
+                    }
+                    chunk = body.next() => chunk,
+                },
+                None => body.next().await,
+            };
+            match chunk {
                 Some(Ok(chunk)) if chunk.is_empty() => continue,
                 Some(Ok(chunk)) => return Ok(Some(chunk)),
                 None => {
@@ -479,7 +533,7 @@ impl Body {
             queues: std::sync::Mutex::new([Some(Default::default()), Some(Default::default())]),
         });
         *stream = Some(Tee::branch(&tee, 0));
-        Ok(Body::new(Tee::branch(&tee, 1)))
+        Ok(Body::with_signal(Tee::branch(&tee, 1), self.signal.clone()))
     }
 
     /// The whole body, once (`text`, `json`, `bytes`, `arrayBuffer`).
@@ -791,7 +845,7 @@ struct Meta {
     null_body: bool,
 }
 
-fn response_value(response: HttpStreamingResponse, method: &str) -> HostValue {
+fn response_value(response: HttpStreamingResponse, method: &str, signal: Option<HostSignal>) -> HostValue {
     let status = response.status;
     let meta = Arc::new(Meta {
         url: response.url,
@@ -801,7 +855,7 @@ fn response_value(response: HttpStreamingResponse, method: &str) -> HostValue {
         headers: response.headers.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(),
         null_body: method.eq_ignore_ascii_case("HEAD") || matches!(status, 101 | 103 | 204 | 205 | 304),
     });
-    live_response(meta, Body::new(response.body))
+    live_response(meta, Body::with_signal(response.body, signal))
 }
 
 fn live_response(meta: Arc<Meta>, body: Arc<Body>) -> HostValue {

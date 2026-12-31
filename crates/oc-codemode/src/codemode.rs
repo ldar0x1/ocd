@@ -345,6 +345,7 @@ impl CodeMode {
         if let Some(rt) = crate::interp::current_rt() {
             rt.runner.teardown();
             rt.hosted.borrow_mut().clear();
+            rt.timers.clear();
         }
         set_rt(None);
         crate::interp::teardown_envs();
@@ -377,6 +378,7 @@ impl CodeMode {
                 cancelled: RefCell::new(cancelled),
                 counter: Cell::new(0),
                 fired: Cell::new(false),
+                timers: Cell::new(self.recorder.as_ref().is_some_and(|recorder| !in_session && recorder.has_turns())),
             },
             extensions: self.run_extensions.as_ref().clone(),
             var_names: RefCell::new(HashMap::new()),
@@ -396,6 +398,7 @@ impl CodeMode {
                 Some(recorder) if !in_session => HashMap::from([(0, recorder.clone())]),
                 _ => HashMap::new(),
             }),
+            timers: Default::default(),
         })
     }
 

@@ -1,5 +1,6 @@
 //! The standard library available to programs. Port of `packages/codemode/src/stdlib`.
 
+pub mod abort;
 pub mod array;
 pub mod buffer;
 pub mod bytes;
