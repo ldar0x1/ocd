@@ -770,12 +770,17 @@ mod tests {
             ("t".into(), HostValue::Typed(oc_codemode::object::ElementKind::Float32, vec![0, 0, 128, 63])),
             ("ab".into(), HostValue::ArrayBuffer(vec![9])),
             ("e".into(), HostValue::Error { name: "TypeError".into(), message: "x".into(), cause: None, fields: vec![("code".into(), HostValue::Number(1.0))] }),
+            ("dom".into(), HostValue::DomException { name: "AbortError".into(), message: "gone".into(), fields: vec![("extra".into(), HostValue::Bool(true))] }),
         ]);
         let encoded = encode(&value).unwrap();
         let back = decode(&encoded);
         assert_eq!(encode(&back).unwrap(), encoded);
         assert_eq!(format!("{back:?}"), format!("{value:?}"));
         assert!(encode(&oc_codemode::host::host_fn("f", 0, |_| HostCall::Ready(Ok(HostValue::Null)))).is_none());
+        // The host's side of a program signal is not data: a call that took one is told apart by its other arguments.
+        let signal = HostValue::Signal(oc_codemode::host::HostSignal::new());
+        assert!(encode(&signal).is_none());
+        assert_eq!(args_digest(&[HostValue::str("u"), signal]), args_digest(&[HostValue::str("u"), HostValue::Live(Vec::new())]));
     }
 
     fn key(kind: &str, name: &str, digest: &str, n: u64) -> String {

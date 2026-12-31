@@ -3,6 +3,9 @@
 //! save; a response whose body can still deliver data (unread, or a reader not at its end) refuses it, while one read
 //! to the end, or whose body failed to parse as JSON, doesn't. A re-run answers each exchange it journaled from the
 //! journal, sending nothing again, and reaches the same result.
+//!
+//! 2.7.0: a request the script gave up through its `AbortSignal` is journaled as given up, so a re-run doesn't send
+//! it a second time, and a timeout that fired before the save fires at the same place of the re-run.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -188,4 +191,78 @@ async fn a_re_run_draws_the_same_clock_and_random_values_and_a_different_script_
     let _ = run(runtime(&journal, host()), &other).await;
     journal.check_spent();
     assert!(journal.diverged().is_some());
+}
+
+/// Re-runs `code` from `saved` as it comes back from the database, to its end.
+async fn resume(server: &Server, saved: &oc_core::codemode_journal::Saved, code: &str) -> (Json, Arc<Journal>) {
+    let stored = serde_json::to_string(saved).unwrap();
+    let journal = Journal::resume(serde_json::from_str(&stored).unwrap());
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let host = Arc::new(WaitHost { gate, entered: tokio::sync::mpsc::unbounded_channel().0 });
+    let code = code.replace("$BASE", &format!("http://127.0.0.1:{}", server.port));
+    let result = value(run(runtime(&journal, host), &code).await);
+    journal.check_spent();
+    (result, journal)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_script_gave_up_is_not_sent_again() {
+    let server = server().await;
+    // A POST is held by the server; the script gives it up through its signal, then reaches its wait.
+    let code = [
+        "const c = new AbortController()",
+        "const p = fetch(\"$BASE/slow\", { method: \"POST\", body: \"x\", signal: c.signal }).then(() => \"answered\", (e) => [e instanceof DOMException, e.name])",
+        "await new Promise((resolve) => AbortSignal.timeout(300).addEventListener(\"abort\", resolve))",
+        "c.abort()",
+        "const gave = await p",
+        "await tools.wait()",
+        "return gave",
+    ]
+    .join("\n");
+    let (saved, _) = save_at_wait(&server, &code, false).await;
+    let saved = saved.expect("a request that was given up doesn't refuse the save");
+    let given_up: Vec<_> = saved.entries.values().filter(|entry| entry.outcome == json!({ "abandoned": true })).collect();
+    assert_eq!(given_up.len(), 1, "{:?}", saved.entries);
+    assert_eq!(given_up[0].name, format!("POST http://127.0.0.1:{}/slow", server.port));
+    assert!(!saved.trace.turns.is_empty(), "the turn that let the 300 ms pass is recorded");
+    let hits = server.hits.load(Ordering::SeqCst);
+    assert_eq!(hits, 1);
+
+    let (result, journal) = resume(&server, &saved, &code).await;
+    assert_eq!(result, json!([true, "AbortError"]));
+    assert!(journal.diverged().is_none(), "{:?}", journal.diverged());
+    assert_eq!(server.hits.load(Ordering::SeqCst), hits, "the POST was sent a second time");
+    // The timeout fired where the recording says it did, at the time the recording saw: nothing was armed again.
+    assert_eq!(journal.recorder.trace().turns, saved.trace.turns);
+    server.slow.add_permits(1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timeout_that_fired_before_the_save_fires_at_the_same_place_of_the_re_run() {
+    let server = server().await;
+    let code = [
+        "const s = AbortSignal.timeout(200)",
+        "const a = await (await fetch(\"$BASE/first\")).text()",
+        "const early = s.aborted",
+        "await new Promise((resolve) => s.addEventListener(\"abort\", resolve))",
+        "const far = AbortSignal.timeout(3600000)",
+        "let spins = 0",
+        "const brief = AbortSignal.timeout(20)",
+        "while (!brief.aborted) spins++",
+        "await tools.wait()",
+        "return [a, early, s.reason.name, far.aborted, spins > 0, typeof spins]",
+    ]
+    .join("\n");
+    let (saved, _) = save_at_wait(&server, &code, false).await;
+    let saved = saved.unwrap();
+    assert!(saved.trace.turns.len() >= 2, "{:?}", saved.trace.turns);
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+    let (result, journal) = resume(&server, &saved, &code).await;
+    assert_eq!(result[0], json!("first#1"));
+    assert_eq!(json!(result.as_array().unwrap()[2..]), json!(["TimeoutError", false, true, "number"]));
+    assert!(journal.diverged().is_none(), "{:?}", journal.diverged());
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+    // Saved again, the re-run's recording holds the same turns.
+    assert_eq!(journal.recorder.trace().turns, saved.trace.turns);
 }
