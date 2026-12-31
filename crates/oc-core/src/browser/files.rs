@@ -327,7 +327,7 @@ fn local_path(value: &str, file: bool) -> Option<String> {
 }
 
 /// Node's `fileURLToPath` for a URL without a host.
-fn file_url_to_path(url: &url::Url) -> Option<String> {
+pub(crate) fn file_url_to_path(url: &url::Url) -> Option<String> {
     let pathname = url.path();
     let lower = pathname.to_ascii_lowercase();
     if cfg!(windows) {

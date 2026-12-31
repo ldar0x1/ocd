@@ -53,6 +53,11 @@ impl Engine {
         }
         req.messages = vec![LlmMessage::user_text(text)];
         self.session_http(session, &mut req);
+        // A title request names no path, so it keeps the session's project; like every request it moves the
+        // session's place in the project fallback's scan.
+        if let Ok(location) = self.location(&session.location.directory).await {
+            self.project_header(&location, session, &[], &mut req).await;
+        }
         req.cache = crate::runner::request_cache(model);
         // The built-in Copilot `session.title` hook runs first: the account's free utility model.
         let preset = if model.model.provider_id == oc_ai::catalog::copilot::PROVIDER_ID && self.app.plugins.copilot_enabled(key) {

@@ -253,6 +253,7 @@ impl Engine {
             req.messages.push(LlmMessage::system(update));
         }
         req.messages.push(message);
+        self.project_header(&loaded.sel.location, &loaded.sel.session, &loaded.messages, &mut req).await;
         let shaped = crate::plugin_request::shape(
             &self.app.plugins,
             &loaded.sel.location.key,

@@ -22,6 +22,8 @@ pub struct Location {
     pub inputs: oc_config::discovery::Inputs,
     /// The last fetched copy of each configured instruction URL (`ConfigInstructionPlugin` `remote`).
     pub remote_instructions: parking_lot::Mutex<std::collections::HashMap<String, crate::instructions::File>>,
+    /// Names the project of a model request when this directory has no version control (2.7.0, #75878).
+    pub project_fallback: crate::project_fallback::Resolver,
     /// Set once the location is shut down (`LocationLifecycle.isClosed`): steps that borrowed it hand off to a
     /// fresh load at their next boundary.
     closed: std::sync::atomic::AtomicBool,
@@ -91,10 +93,13 @@ impl Location {
         // unless that says `false` (2.4.1 #65039).
         let part_rows = oc_config::fold::experimental(&entries).and_then(|e| e.part_rows) != Some(false);
         bus.set_part_rows(&[&key, &directory.display().to_string()], part_rows);
+        // Relative paths in a request resolve against the directory as it was asked for.
+        let project_fallback = crate::project_fallback::Resolver::new(Path::new(&key), project.vcs.is_some(), global);
         Ok(Location {
             key,
             directory,
             project,
+            project_fallback,
             entries,
             sources,
             inputs,
@@ -294,11 +299,12 @@ mod tests {
         let location = Location {
             key: "/p".into(),
             directory: "/p".into(),
-            project: Resolved { id: "global".into(), previous: None, directory: "/p".into(), canonical: "/p".into(), vcs: None },
+            project: Resolved { id: "global".into(), previous: None, directory: "/p".into(), canonical: "/p".into(), vcs: None, legacy: None },
             entries: vec![Entry::Document { integration: None, path: None, info, wellknown: None }],
             sources: Default::default(),
             inputs: Default::default(),
             remote_instructions: Default::default(),
+            project_fallback: crate::project_fallback::Resolver::new(Path::new("/p"), false, &oc_util::Global::resolve()),
             closed: Default::default(),
         };
         let agents = location.agents(Path::new("/home/u"));

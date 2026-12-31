@@ -1033,6 +1033,7 @@ impl Run<'_> {
             0.0,
         );
         req.generation = Some(GenerationOptions { max_tokens: Some(max as f64), ..Default::default() });
+        self.engine.project_header(&self.loaded.sel.location, &self.loaded.sel.session, messages, &mut req).await;
         // `session.compaction` may shape the request or provide the summary (`result`).
         let shaped = crate::plugin_request::shape(
             &self.engine.app.plugins,

@@ -1479,9 +1479,24 @@ impl Engine {
         req.prompt_cache_key = Some(if re.is_match(&affinity) { affinity[4..].to_string() } else { affinity });
     }
 
+    /// `projectFallback.resolve` in `SessionModelRequest.prepare` (2.7.0, #75878): in a Location without version
+    /// control, the request's `x-opencode-project` names the repository its messages last touched instead of the
+    /// session's own project. Runs on the request as built, before any hook sees it; `stored` are the session
+    /// messages it was built from, whose `file:` attachments count as paths read.
+    pub(crate) async fn project_header(&self, location: &Location, session: &SessionInfo, stored: &[Message], req: &mut LLMRequest) {
+        let attachments = crate::project_fallback::attachments(stored);
+        let project = location.project_fallback.resolve(&session.id, &session.project_id, &req.messages, &attachments).await;
+        if project != session.project_id
+            && let Some(headers) = req.http.as_mut().and_then(|http| http.headers.as_mut())
+        {
+            headers.insert("x-opencode-project".into(), project);
+        }
+    }
+
     /// Runs the `session.context` (and `session.model.request`) plugin hooks on a primary request.
     pub async fn shape_primary(&self, loaded: &Loaded, req: &mut LLMRequest) -> anyhow::Result<crate::plugin_request::Shaped> {
         let s = &loaded.sel.session;
+        self.project_header(&loaded.sel.location, s, &loaded.messages, req).await;
         crate::plugin_request::shape(
             &self.app.plugins,
             &loaded.sel.location.key,

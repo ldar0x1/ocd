@@ -149,7 +149,8 @@ impl Sessions {
             .map(|p| p.location.clone())
             .or(input.location.clone().map(|l| LocationRef { directory: crate::location::canonical_directory(&l.directory), ..l }))
             .ok_or_else(|| anyhow::anyhow!("Session.create requires either location or an existing parentID"))?;
-        let project = crate::project::resolve_and_persist(&self.bus, Path::new(&location.directory)).await?;
+        // A workspace's directory is not this host's: its project comes from what the database remembers (2.7.0).
+        let project = crate::project::resolve_location(&self.bus, &location).await?;
         let subpath = relative(&project.directory, Path::new(&location.directory));
         let event = SessionEvent::Created {
             session_id: id.clone(),

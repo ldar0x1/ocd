@@ -262,7 +262,7 @@ where
     if let Some(p) = &info.parent_id {
         sessions.get(p)?;
     }
-    let project = crate::project::resolve_and_persist(bus, std::path::Path::new(&location.directory)).await?;
+    let project = crate::project::resolve_location(bus, &location).await?;
     let imported_at = oc_schema::id::now_ms() as i64;
     let subpath = crate::session::relative(&project.directory, std::path::Path::new(&location.directory));
     // Only inline media the import carries becomes blobs, and only its blobs get refs: refs it carried in could

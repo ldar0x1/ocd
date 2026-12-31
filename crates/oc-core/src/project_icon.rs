@@ -338,6 +338,11 @@ impl Scanner<'_> {
                     }
                 },
             };
+            // A nested repository (or worktree, whose `.git` is a file) is a separate project: its icons are not ours
+            // (2.7.0).
+            if current.depth > 0 && entries.iter().any(|entry| entry.name == ".git") {
+                continue;
+            }
             let mut sorted = entries;
             sorted.sort_by(|a, b| oc_schema::collate::locale_compare(&a.name, &b.name));
             let rel_dir = current.rel.to_lowercase();
@@ -1507,6 +1512,21 @@ mod tests {
             }
             assert_eq!(found(tmp.path()).as_deref(), Some(file), "{name}");
         }
+    }
+
+    // project-icon.test.ts "does not take icons from nested repositories" (2.7.0)
+    #[test]
+    fn does_not_take_icons_from_nested_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path().join("app/public/favicon.svg"), SVG);
+        std::fs::create_dir(tmp.path().join("app/.git")).unwrap();
+        write(tmp.path().join("worktree/.git"), "gitdir: elsewhere");
+        write(tmp.path().join("worktree/favicon.svg"), SVG);
+        assert_eq!(found(tmp.path()), None);
+        // The project's own `.git` does not stop discovery.
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path().join("site/favicon.svg"), SVG);
+        assert_eq!(found(tmp.path()).as_deref(), Some("site/favicon.svg"));
     }
 
     // project-icon.test.ts "ranks candidates globally by tier, depth, and repo-name match"

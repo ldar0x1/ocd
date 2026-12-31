@@ -25,13 +25,16 @@ impl Vcs {
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub id: String,
-    /// Cached legacy id (`<store>/opencode`), if any.
+    /// The ID this directory's sessions were filed under before: the cached one (`<store>/opencode`), else `legacy`.
     pub previous: Option<String>,
     /// Worktree root of the directory.
     pub directory: PathBuf,
     /// Main worktree (canonical project directory).
     pub canonical: PathBuf,
     pub vcs: Option<Vcs>,
+    /// The ID a release before 2.7.0 gave this repository, when it differs from `id` (`gitDiscover`'s `legacy`, which
+    /// upstream carries beside the resolved project): [`persist`] moves what that ID owns to `id`.
+    pub legacy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,42 +72,91 @@ pub async fn discover_git(dir: &Path) -> Option<GitRepo> {
     Some(GitRepo { git_directory: abs(lines.next()?), common_directory: abs(lines.next()?), worktree: abs(lines.next()?) })
 }
 
-/// Normalize a remote URL into `host/path` (`project.ts` `url` + `parts`).
-pub fn normalize_remote(input: &str) -> Option<String> {
-    let value = input.trim();
+/// Hosts whose repository paths ignore case (`CASE_INSENSITIVE_HOSTS`).
+const CASE_INSENSITIVE_HOSTS: [&str; 6] =
+    ["github.com", "gitlab.com", "bitbucket.org", "dev.azure.com", "ssh.dev.azure.com", "vs-ssh.visualstudio.com"];
+
+/// A parsed `origin` URL (`ParsedRemote`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRemote {
+    /// `host/path`: the host lowercased, and the path too on a host that ignores case.
+    pub normalized: String,
+    /// What a release before 2.7.0 made of the same URL (host lowercased, `.git` stripped as written), when that
+    /// differs. A userless SCP remote had no remote identity then, so it has none.
+    pub legacy: Option<String>,
+    /// `host:path` without `user@`, which a release before 2.7.0 did not take for a remote.
+    pub userless_scp: bool,
+}
+
+/// `String.prototype.trim`.
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+/// `name.replace(/^\/+/, "").replace(/\.git\/?$/, "").replace(/\/+$/, "")`, the middle one ignoring case when asked.
+fn clean_remote_path(name: &str, ignore_case: bool) -> &str {
+    let name = name.trim_start_matches('/');
+    let base = name.strip_suffix('/').unwrap_or(name);
+    let bytes = base.as_bytes();
+    let tail = &bytes[bytes.len().saturating_sub(4)..];
+    let dot_git = if ignore_case { tail.eq_ignore_ascii_case(b".git") } else { tail == b".git" };
+    let name = if dot_git { &base[..base.len() - 4] } else { name };
+    name.trim_end_matches('/')
+}
+
+/// `remoteParts`.
+fn remote_parts(host: &str, name: &str, userless_scp: bool) -> Option<ParsedRemote> {
+    let lower_host = host.to_lowercase();
+    let ignore_case = CASE_INSENSITIVE_HOSTS.contains(&lower_host.as_str());
+    let pathname = clean_remote_path(name, ignore_case);
+    if host.is_empty() || pathname.is_empty() {
+        return None;
+    }
+    let normalized = format!("{lower_host}/{}", if ignore_case { pathname.to_lowercase() } else { pathname.to_string() });
+    let legacy = format!("{lower_host}/{}", clean_remote_path(name, false));
+    Some(ParsedRemote { legacy: (!userless_scp && legacy != normalized).then_some(legacy), normalized, userless_scp })
+}
+
+/// `parseRemote`: an `origin` URL as `host/path`. A URL (`scheme://`), or the SCP form `[user@]host:path`; a `file:`
+/// URL, a local path and a Windows drive path are no remote.
+pub fn parse_remote(input: &str) -> Option<ParsedRemote> {
+    static DRIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-zA-Z]:[\\/]").unwrap());
+    // `.` leaves out the line terminators, as in JavaScript.
+    static SCP: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^([^@/\\:]+@)?([^/\\:]+):([^\n\r\u{2028}\u{2029}]+)$").unwrap());
+    let value = js_trim(input);
     if value.is_empty() {
         return None;
     }
-    let parts = |host: &str, name: &str| -> Option<String> {
-        let mut p = name.trim_start_matches('/').to_string();
-        if let Some(s) = p.strip_suffix(".git/") {
-            p = s.to_string();
-        } else if let Some(s) = p.strip_suffix(".git") {
-            p = s.to_string();
-        }
-        let p = p.trim_end_matches('/');
-        if host.is_empty() || p.is_empty() {
+    if value.contains("://") {
+        let parsed = url::Url::parse(value).ok()?;
+        if parsed.scheme() == "file" {
             return None;
         }
-        Some(format!("{}/{}", host.to_lowercase(), p))
-    };
-    if let Ok(u) = url::Url::parse(value) {
-        if u.scheme() == "file" {
-            return None;
-        }
-        return parts(u.host_str().unwrap_or(""), u.path());
+        return remote_parts(parsed.host_str().unwrap_or(""), parsed.path(), false);
     }
-    let re = regex::Regex::new(r"^([^@/:]+@)?([^/:]+):(.+)$").unwrap();
-    let c = re.captures(value)?;
-    parts(&c[2], &c[3])
+    if value.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) || DRIVE.is_match(value) {
+        return None;
+    }
+    let scp = SCP.captures(value)?;
+    remote_parts(&scp[2], &scp[3], scp.get(1).is_none())
 }
 
-/// The project id cached in the VCS directory; a corrupt one holding control characters is ignored (2.3.1, #62576).
+/// `remoteID`: the project ID of a repository with this `origin` URL.
+pub fn remote_id(input: &str) -> Option<String> {
+    parse_remote(input).map(|parsed| hash::fast(format!("git-remote:{}", parsed.normalized)))
+}
+
+/// `cachedID`: a cached project ID as read from its file; an empty one, or a corrupt one holding control characters
+/// (2.3.1, #62576), is none.
+pub fn cached_id(raw: &str) -> Option<String> {
+    let value = js_trim(raw);
+    (!value.is_empty() && !value.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')).then(|| value.to_string())
+}
+
+/// The project ID cached in the VCS directory (read only, never written).
 fn cached(store: &Path) -> Option<String> {
-    std::fs::read_to_string(store.join("opencode"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}'))
+    std::fs::read_to_string(store.join("opencode")).ok().and_then(|raw| cached_id(&raw))
 }
 
 /// Walk up for the first `.git` or `.hg`.
@@ -122,15 +174,25 @@ fn find_vcs(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// `remote(repo)`'s answer: the ID of the normalized `origin` URL, and the one a release before 2.7.0 gave it.
+struct Origin {
+    id: String,
+    legacy: Option<String>,
+    userless_scp: bool,
+}
+
 /// `remote(repo)`: the hashed normalized `origin` URL. `Err` when Git could not answer (exit 2,
 /// no such remote, is `Ok(None)`).
-async fn remote_id(repo: &GitRepo) -> Result<Option<String>, ()> {
+async fn remote(repo: &GitRepo) -> Result<Option<Origin>, ()> {
     let (code, out) = git_status(&repo.worktree, &["remote", "get-url", "origin"]).await.ok_or(())?;
     match code {
-        0 => Ok(Some(out.trim().to_string())
-            .filter(|origin| !origin.is_empty())
-            .and_then(|origin| normalize_remote(&origin))
-            .map(|n| hash::fast(format!("git-remote:{n}")))),
+        0 => Ok(Some(out.trim().to_string()).filter(|origin| !origin.is_empty()).and_then(|origin| parse_remote(&origin)).map(|parsed| {
+            Origin {
+                id: hash::fast(format!("git-remote:{}", parsed.normalized)),
+                legacy: parsed.legacy.map(|legacy| hash::fast(format!("git-remote:{legacy}"))),
+                userless_scp: parsed.userless_scp,
+            }
+        })),
         2 => Ok(None),
         _ => Err(()),
     }
@@ -155,18 +217,27 @@ async fn root_commit(repo: &GitRepo) -> Result<Option<String>, ()> {
 async fn git_discover(dot_git: &Path) -> (Option<Resolved>, bool) {
     let Some(repo) = discover_git(dot_git.parent().unwrap_or(Path::new("/"))).await else { return (None, false) };
     let mut cacheable = true;
-    let previous = cached(&repo.common_directory);
-    let remote = remote_id(&repo).await.unwrap_or_else(|_| {
+    let cached_id = cached(&repo.common_directory);
+    let origin = remote(&repo).await.unwrap_or_else(|_| {
         cacheable = false;
         None
     });
-    let id = match remote.or_else(|| previous.clone()) {
-        Some(id) => Some(id),
-        None => root_commit(&repo).await.unwrap_or_else(|_| {
+    // The root commit identifies a repository without a usable origin, and was the identity of one whose origin is
+    // a userless SCP remote before 2.7.0.
+    let root = match &origin {
+        Some(origin) if !origin.userless_scp => None,
+        _ => root_commit(&repo).await.unwrap_or_else(|_| {
             cacheable = false;
             None
         }),
     };
+    let id = origin.as_ref().map(|origin| origin.id.clone()).or_else(|| cached_id.clone()).or_else(|| root.clone());
+    let legacy = match &origin {
+        Some(origin) if origin.userless_scp => root,
+        Some(origin) => origin.legacy.clone(),
+        None => None,
+    }
+    .filter(|legacy| Some(legacy) != id.as_ref());
     let canonical = if repo.git_directory == repo.common_directory {
         repo.worktree.clone()
     } else {
@@ -186,10 +257,11 @@ async fn git_discover(dot_git: &Path) -> (Option<Resolved>, bool) {
     // 2.4.3 (#67144): an unborn repository is identified by its directory, not `global`.
     let resolved = Resolved {
         id: id.unwrap_or_else(|| directory_id(&oc_util::fs::canonicalize(&canonical).unwrap_or(canonical.clone()))),
-        previous,
+        previous: cached_id.or_else(|| legacy.clone()),
         directory: repo.worktree.clone(),
         canonical,
         vcs: Some(Vcs::Git { store: repo.common_directory }),
+        legacy,
     };
     (Some(resolved), cacheable)
 }
@@ -285,7 +357,7 @@ pub fn is_scratch(project_id: &str) -> bool {
 pub async fn resolve(input: &Path) -> Resolved {
     let directory = oc_util::fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
     if let Some(id) = scratch_id(&directory) {
-        return Resolved { id, previous: None, canonical: directory.clone(), directory, vcs: None };
+        return Resolved { id, previous: None, canonical: directory.clone(), directory, vcs: None, legacy: None };
     }
     let native = find_vcs(&directory);
     if let Some(native) = native.as_ref().filter(|p| p.file_name().is_some_and(|n| n == ".git"))
@@ -322,6 +394,7 @@ pub async fn resolve(input: &Path) -> Resolved {
             canonical: worktree.clone(),
             directory: worktree,
             vcs: Some(Vcs::Hg { store: dot_hg }),
+            legacy: None,
         };
     }
     Resolved {
@@ -330,18 +403,100 @@ pub async fn resolve(input: &Path) -> Resolved {
         canonical: directory.clone(),
         directory,
         vcs: None,
+        legacy: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_remote as n;
+    use super::{ParsedRemote, parse_remote, remote_id};
+
+    fn normalized(input: &str) -> Option<String> {
+        parse_remote(input).map(|parsed| parsed.normalized)
+    }
+
+    fn hashed(normalized: &str) -> Option<String> {
+        Some(oc_util::hash::fast(format!("git-remote:{normalized}")))
+    }
+
     #[test]
     fn remotes() {
-        assert_eq!(n("https://GitHub.com/a/b.git").as_deref(), Some("github.com/a/b"));
-        assert_eq!(n("git@github.com:a/b.git").as_deref(), Some("github.com/a/b"));
-        assert_eq!(n("ssh://git@host:22/a/b/").as_deref(), Some("host/a/b"));
-        assert_eq!(n("file:///tmp/x"), None);
+        assert_eq!(normalized("https://GitHub.com/a/b.git").as_deref(), Some("github.com/a/b"));
+        assert_eq!(normalized("git@github.com:a/b.git").as_deref(), Some("github.com/a/b"));
+        assert_eq!(normalized("ssh://git@host:22/a/b/").as_deref(), Some("host/a/b"));
+        assert_eq!(normalized("  https://example.com/a/b.git/\n").as_deref(), Some("example.com/a/b"));
+        assert_eq!(normalized("file:///tmp/x"), None);
+        assert_eq!(normalized(""), None);
+        assert_eq!(normalized("https://github.com"), None);
+        assert_eq!(normalized("ssh://git@github.com:owner/repo.git"), None, "a URL with a bad port is no remote");
+    }
+
+    /// project.test.ts "parses scp remotes without user@ and still rejects local paths" (2.7.0, #75880), the parser's
+    /// part.
+    #[test]
+    fn parses_scp_remotes_without_a_user_and_still_rejects_local_paths() {
+        let userless = |normalized: &str| Some(ParsedRemote { normalized: normalized.into(), legacy: None, userless_scp: true });
+        assert_eq!(parse_remote("github.com:owner/repo"), userless("github.com/owner/repo"));
+        assert_eq!(parse_remote("github.com:owner/repo.git"), userless("github.com/owner/repo"));
+        // A release before 2.7.0 had no remote identity for these, so there is no old remote ID to adopt.
+        assert_eq!(parse_remote("GitHub.com:Owner/Repo.GIT"), userless("github.com/owner/repo"));
+        assert_eq!(remote_id("github.com:owner/repo"), hashed("github.com/owner/repo"));
+        assert_eq!(remote_id("git@github.com:owner/repo.git"), remote_id("github.com:owner/repo"));
+        for local in ["file:/tmp/repo", "FILE:/tmp/repo", "file:repo", "/tmp/local/repo", "C:/Users/me/repo.git", "c:\\Users\\me\\repo", "../repo", "repo", "./a:b"] {
+            assert_eq!(parse_remote(local), None, "{local}");
+        }
+        // A backslash is no part of a host or a user.
+        assert_eq!(parse_remote("host\\x:path"), None);
+        assert_eq!(parse_remote("a\\b@host:path"), None);
+        // One letter and a colon is a host unless a slash follows (a drive path).
+        assert_eq!(parse_remote("c:repo"), userless("c/repo"));
+    }
+
+    /// project.test.ts "normalizes mixed-case remote paths to the same id" (2.7.0, #75880), the parser's part.
+    #[test]
+    fn normalizes_mixed_case_remote_paths_to_the_same_id() {
+        let id = hashed("github.com/owner/repo");
+        for remote in ["https://github.com/Owner/Repo.git", "git@github.com:OWNER/REPO.git", "github.com:owner/repo", "https://GITHUB.com/owner/repo.GIT/"] {
+            assert_eq!(remote_id(remote), id, "{remote}");
+        }
+        // The ID a release before 2.7.0 gave the same URL is kept beside it when it differs.
+        assert_eq!(
+            parse_remote("https://github.com/Owner/Repo.git"),
+            Some(ParsedRemote { normalized: "github.com/owner/repo".into(), legacy: Some("github.com/Owner/Repo".into()), userless_scp: false })
+        );
+        assert_eq!(
+            parse_remote("git@github.com:owner/repo.GIT"),
+            Some(ParsedRemote { normalized: "github.com/owner/repo".into(), legacy: Some("github.com/owner/repo.GIT".into()), userless_scp: false })
+        );
+        assert_eq!(
+            parse_remote("git@github.com:owner/repo.git"),
+            Some(ParsedRemote { normalized: "github.com/owner/repo".into(), legacy: None, userless_scp: false })
+        );
+    }
+
+    /// project.test.ts "lowercases paths only on case-insensitive hosts and preserves case on generic SSH hosts"
+    /// (2.7.0, #75880).
+    #[test]
+    fn lowercases_paths_only_on_case_insensitive_hosts() {
+        for host in ["github.com", "gitlab.com", "bitbucket.org", "dev.azure.com", "ssh.dev.azure.com", "vs-ssh.visualstudio.com"] {
+            assert_eq!(remote_id(&format!("https://{host}/Owner/Repo.git")), remote_id(&format!("https://{host}/owner/repo")), "{host}");
+            assert_eq!(remote_id(&format!("git@{}:Owner/Repo.git", host.to_uppercase())), remote_id(&format!("https://{host}/owner/repo")), "{host}");
+        }
+        let upper = remote_id("git@git.example.com:srv/git/Foo.git");
+        let lower = remote_id("git@git.example.com:srv/git/foo.git");
+        assert_eq!(upper, hashed("git.example.com/srv/git/Foo"));
+        assert_eq!(lower, hashed("git.example.com/srv/git/foo"));
+        assert_ne!(upper, lower);
+        assert_eq!(
+            parse_remote("git.example.com:/srv/git/Foo.git"),
+            Some(ParsedRemote { normalized: "git.example.com/srv/git/Foo".into(), legacy: None, userless_scp: true })
+        );
+        // Elsewhere `.git` is stripped as written, and nothing differs from before 2.7.0.
+        assert_eq!(
+            parse_remote("git@git.example.com:Team/Repo.GIT"),
+            Some(ParsedRemote { normalized: "git.example.com/Team/Repo.GIT".into(), legacy: None, userless_scp: false })
+        );
+        assert_eq!(normalized("https://Git.Example.com/Team/Repo.git").as_deref(), Some("git.example.com/Team/Repo"));
     }
 
     /// project.test.ts "falls back to root commit when origin is missing and the cached id is corrupt" (2.3.1,
@@ -722,28 +877,216 @@ pub fn activate(bus: &Bus, activity: &Activity, project_id: &str, location: Opti
     }
 }
 
-/// Resolve + persist (`Project.resolve`).
+/// Resolve + persist (`Project.resolve`) for a directory on this host.
 pub async fn resolve_and_persist(bus: &Bus, input: &Path) -> anyhow::Result<Resolved> {
     let project = resolve(input).await;
     persist(bus, &project)?;
     Ok(project)
 }
 
+/// `Project.resolve` for a Location, persisted: a directory on this host resolves through its files
+/// ([`resolve_and_persist`]); one inside a workspace resolves from what the database remembers ([`resolve_remote`]),
+/// since its files are not this host's.
+pub async fn resolve_location(bus: &Bus, location: &oc_schema::types::LocationRef) -> anyhow::Result<Resolved> {
+    match location.workspace_id.as_deref() {
+        None => resolve_and_persist(bus, Path::new(&location.directory)).await,
+        Some(workspace) => {
+            let project = resolve_remote(bus, workspace, &location.directory)?;
+            persist_remote(bus, &project, Some((workspace, &location.directory)))?;
+            Ok(project)
+        }
+    }
+}
+
+/// `Project.resolve` with `local: false`, unpersisted: the project of a directory inside a workspace.
+///
+/// 2.7.0 asks a connected workspace's own Git (`remoteDiscover`: `git rev-parse --show-toplevel`,
+/// `git remote get-url origin` and `git rev-list --max-parents=0 HEAD` through the workspace's spawner, cached for
+/// five minutes, thirty seconds after a failure). ocd has no workspace connector, so every workspace is
+/// disconnected ("cold") here, as with upstream's default connector, and only that branch exists: the project the
+/// workspace's last session in this directory was filed under (`rememberedRemote`), else the directory's own ID. A
+/// connector's probe would go first in this function.
+pub fn resolve_remote(bus: &Bus, workspace: &str, input: &str) -> anyhow::Result<Resolved> {
+    let directory_project = hash::fast(format!("directory:{input}"));
+    let remembered: Option<(String, Option<String>)> = bus.db().with(|c| {
+        c.query_row(
+            "SELECT project_id, path FROM session_v2 WHERE workspace_id = ?1 AND directory = ?2 AND project_id <> ?3 \
+             AND project_id <> ?4 AND project_id NOT LIKE 'scratch-%' ORDER BY time_updated DESC, time_created DESC LIMIT 1",
+            params![workspace, input, directory_project, GLOBAL],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    })?;
+    let Some((id, subpath)) = remembered else {
+        return Ok(Resolved { id: directory_project, previous: None, directory: input.into(), canonical: input.into(), vcs: None, legacy: None });
+    };
+    // The session's subpath leads back from its directory to the project's.
+    let suffix = subpath.filter(|path| !path.is_empty()).map(|path| format!("/{}", path.trim_start_matches('/'))).unwrap_or_default();
+    let directory = match input.strip_suffix(suffix.as_str()) {
+        Some(root) if !suffix.is_empty() && !root.is_empty() => root,
+        _ => input,
+    };
+    Ok(Resolved { id, previous: None, directory: directory.into(), canonical: directory.into(), vcs: None, legacy: None })
+}
+
+/// `path.posix.relative` of two absolute paths.
+fn posix_relative(from: &str, to: &str) -> String {
+    fn normal(path: &str) -> Vec<&str> {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part),
+            }
+        }
+        parts
+    }
+    let (from, to) = (normal(from), normal(to));
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts = vec![".."; from.len() - common];
+    parts.extend(&to[common..]);
+    parts.join("/")
+}
+
+/// `persist` with `local: false`: records a project resolved inside a workspace. A row this host already has
+/// (its canonical directory and VCS are this host's) is left as it is, and an archived one comes back. With
+/// `context` (the workspace and the directory asked for), the workspace's sessions that were filed under the
+/// directory's own ID, the project root's or `global` follow into the project, and a directory project left empty by
+/// that is archived.
+pub fn persist_remote(bus: &Bus, project: &Resolved, context: Option<(&str, &str)>) -> anyhow::Result<()> {
+    let db = bus.db();
+    let now = oc_schema::id::now_ms() as i64;
+    let root = project.directory.display().to_string();
+    db.with(|c| {
+        c.execute(
+            "INSERT INTO project (id, worktree, vcs, sandboxes, time_created, time_updated, time_active) VALUES (?1, ?2, ?3, '[]', ?4, ?4, ?4) ON CONFLICT DO NOTHING",
+            params![project.id, project.canonical.display().to_string(), project.vcs.as_ref().map(|v| v.kind()), now],
+        )
+    })?;
+    let unarchived = db.with(|c| {
+        c.query_row("UPDATE project SET time_archived = NULL WHERE id = ? AND time_archived IS NOT NULL RETURNING *", [&project.id], project_json)
+            .optional()
+    })?;
+    if let Some(info) = unarchived {
+        bus.publish("project.updated", info, None);
+    }
+    let Some((workspace, input)) = context else { return Ok(()) };
+    let input_project = hash::fast(format!("directory:{input}"));
+    let mut stale = vec![input_project.clone()];
+    let root_project = hash::fast(format!("directory:{root}"));
+    if root_project != input_project {
+        stale.push(root_project);
+    }
+    stale.retain(|id| *id != project.id);
+    let mut candidates = stale.clone();
+    if project.id != GLOBAL {
+        candidates.push(GLOBAL.to_string());
+    }
+    if candidates.is_empty() || project.id == input_project {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; candidates.len()].join(",");
+    let rows: Vec<(String, String)> = db.with(|c| {
+        let mut s = c.prepare(&format!("SELECT id, directory FROM session_v2 WHERE workspace_id = ? AND project_id IN ({placeholders})"))?;
+        let params = std::iter::once(workspace).chain(candidates.iter().map(String::as_str));
+        let r = s.query_map(rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+        r
+    })?;
+    let prefix = if root == "/" { "/".to_string() } else { format!("{root}/") };
+    for (session, directory) in rows {
+        if directory != input && directory != root && !directory.starts_with(&prefix) {
+            continue;
+        }
+        // Their directory got identified; they did not move (`time_updated` kept).
+        db.with(|c| {
+            c.execute("UPDATE session_v2 SET project_id = ?, path = ? WHERE id = ?", params![project.id, posix_relative(&root, &directory), session])
+        })?;
+    }
+    for old in stale {
+        let remaining = db.with(|c| c.query_row("SELECT 1 FROM session_v2 WHERE project_id = ? LIMIT 1", [&old], |_| Ok(())).optional())?;
+        if remaining.is_some() {
+            continue;
+        }
+        let archived = db.with(|c| {
+            c.query_row(
+                "UPDATE project SET time_archived = ?1 WHERE id = ?2 AND vcs IS NULL AND time_archived IS NULL RETURNING *",
+                params![oc_schema::id::now_ms() as i64, old],
+                project_json,
+            )
+            .optional()
+        })?;
+        if let Some(info) = archived {
+            bus.publish("project.updated", info, None);
+        }
+    }
+    Ok(())
+}
+
+/// `<data>`, where the app keeps its snapshot stores (`Global.data`): the folder the database's blob files live in.
+/// A database without one (in memory, for a test) has no snapshot stores either.
+fn data_directory(bus: &Bus) -> Option<PathBuf> {
+    bus.db().blob_files().and_then(|files| files.dir().parent().map(Path::to_path_buf))
+}
+
+/// `migrateSnapshot`: a directory's snapshot store follows its project from one ID to another, unless the new ID
+/// already has one. Failures are ignored.
+fn migrate_snapshot(data: &Path, from: &str, to: &str, directory: &Path) {
+    let worktree = oc_git::paths::real_or_resolved(directory);
+    let source = oc_git::snapshot::store_directory(data, from, &worktree);
+    let target = oc_git::snapshot::store_directory(data, to, &worktree);
+    if !source.exists() || target.exists() {
+        return;
+    }
+    if let Some(parent) = target.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let _ = std::fs::rename(&source, &target);
+}
+
+/// `persist` for a project on this host: records it, and on the first resolve of a directory announces
+/// `worktree.resolved`, which moves the directory's sessions and automations to it.
+///
+/// A project whose ID changed in 2.7.0 (`project.legacy`: a mixed-case path on a host that ignores case, or a
+/// userless SCP remote) adopts what the old ID owns, lazily and per repository, each step with upstream's guard:
+/// the name, icon, commands, sandboxes and times when the new row is first made; saved permissions and artifacts
+/// on every resolve while the old row exists; the snapshot store, sessions and automations when a directory is
+/// first resolved under the new ID; and the old row is archived.
 pub fn persist(bus: &Bus, project: &Resolved) -> anyhow::Result<()> {
     let db = bus.db();
     let now = oc_schema::id::now_ms() as i64;
     let canonical = project.canonical.display().to_string();
     let vcs = project.vcs.as_ref().map(|v| v.kind());
-    let previous: Option<String> = db.with(|c| {
+    let existing: Option<String> = db.with(|c| {
         c.query_row("SELECT worktree FROM project WHERE id = ?", [&project.id], |r| r.get(0)).optional()
     })?;
+    let legacy = project.legacy.as_deref().filter(|legacy| *legacy != project.id);
+    /// The old ID's row: whether it is archived.
+    struct LegacyRow {
+        id: String,
+        archived: bool,
+    }
+    let legacy_row: Option<LegacyRow> = match legacy {
+        Some(legacy) => db.with(|c| {
+            c.query_row("SELECT time_archived FROM project WHERE id = ?", [legacy], |r| {
+                Ok(LegacyRow { id: legacy.to_string(), archived: r.get::<_, Option<i64>>(0)?.is_some() })
+            })
+            .optional()
+        })?,
+        None => None,
+    };
+    // A new row is active from the moment it is made (`time_active`'s insert default).
     db.with(|c| match vcs {
         Some(v) => c.execute(
-            "INSERT INTO project (id, worktree, vcs, sandboxes, time_created, time_updated) VALUES (?1, ?2, ?3, '[]', ?4, ?4) ON CONFLICT(id) DO UPDATE SET vcs = ?3 WHERE vcs IS NULL OR vcs <> ?3",
+            "INSERT INTO project (id, worktree, vcs, sandboxes, time_created, time_updated, time_active) VALUES (?1, ?2, ?3, '[]', ?4, ?4, ?4) ON CONFLICT(id) DO UPDATE SET vcs = ?3 WHERE vcs IS NULL OR vcs <> ?3",
             params![project.id, canonical, v, now],
         ),
         None => c.execute(
-            "INSERT INTO project (id, worktree, vcs, sandboxes, time_created, time_updated) VALUES (?1, ?2, NULL, '[]', ?3, ?3) ON CONFLICT(id) DO UPDATE SET vcs = NULL WHERE vcs IS NOT NULL",
+            "INSERT INTO project (id, worktree, vcs, sandboxes, time_created, time_updated, time_active) VALUES (?1, ?2, NULL, '[]', ?3, ?3, ?3) ON CONFLICT(id) DO UPDATE SET vcs = NULL WHERE vcs IS NOT NULL",
             params![project.id, canonical, now],
         ),
     })?;
@@ -751,12 +1094,37 @@ pub fn persist(bus: &Bus, project: &Resolved) -> anyhow::Result<()> {
     if is_scratch(&project.id) {
         return Ok(());
     }
+    if let Some(old) = &legacy_row {
+        // A new row takes the old one's metadata and times. Upstream reads the two JSON columns and writes them
+        // again, so they arrive in JSON's short form whatever wrote them.
+        if existing.is_none() {
+            db.with(|c| {
+                c.execute(
+                    "UPDATE project SET (name, icon_url, icon_url_override, icon_color, commands, sandboxes, time_created, time_updated, time_active) = \
+                     (SELECT name, icon_url, icon_url_override, icon_color, \
+                     CASE WHEN json_valid(commands) THEN json(commands) ELSE commands END, \
+                     CASE WHEN json_valid(sandboxes) THEN json(sandboxes) ELSE sandboxes END, \
+                     time_created, time_updated, time_active FROM project WHERE id = ?2) \
+                     WHERE id = ?1",
+                    params![project.id, old.id],
+                )
+            })?;
+        }
+        if old.id != GLOBAL {
+            db.with(|c| {
+                // Keep rules already on the new ID and drop leftover duplicates so revoked rules cannot resurrect.
+                c.execute("UPDATE OR IGNORE permission SET project_id = ?1 WHERE project_id = ?2", params![project.id, old.id])?;
+                c.execute("DELETE FROM permission WHERE project_id = ?", [&old.id])?;
+                c.execute("UPDATE artifact SET project_id = ?1 WHERE project_id = ?2", params![project.id, old.id])
+            })?;
+        }
+    }
     // Resolving a Project unarchives it (time_updated kept).
     let unarchived = db.with(|c| {
         c.execute("UPDATE project SET time_archived = NULL WHERE id = ? AND time_archived IS NOT NULL", [&project.id])
     })? > 0;
     // Clones share a project ID; only replace a canonical directory that is gone.
-    let replaced = match previous.filter(|p| *p != canonical && !Path::new(p).try_exists().unwrap_or(true)) {
+    let replaced = match existing.filter(|p| *p != canonical && !Path::new(p).try_exists().unwrap_or(true)) {
         Some(_) => {
             db.with(|c| c.execute("UPDATE project SET worktree = ?, time_updated = ? WHERE id = ?", params![canonical, now, project.id]))?
                 > 0
@@ -787,13 +1155,18 @@ pub fn persist(bus: &Bus, project: &Resolved) -> anyhow::Result<()> {
         if stored.is_some() {
             continue;
         }
+        if let Some(legacy) = legacy
+            && let Some(data) = data_directory(bus)
+        {
+            migrate_snapshot(&data, legacy, &project.id, &directory);
+        }
         let resolved = oc_util::fs::canonicalize(&directory).unwrap_or(directory.clone());
         let candidates: Vec<(String, String)> = db.with(|c| {
             let mut s = c.prepare("SELECT id, worktree FROM project WHERE vcs IS NULL AND worktree >= ?1 AND worktree <= ?1 || char(65535)")?;
             let r = s.query_map([resolved.display().to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
             r
         })?;
-        let adopted: Vec<String> = candidates
+        let mut adopted: Vec<String> = candidates
             .into_iter()
             .filter(|(id, dir)| {
                 id != &project.id
@@ -804,14 +1177,49 @@ pub fn persist(bus: &Bus, project: &Resolved) -> anyhow::Result<()> {
             })
             .map(|(id, _)| id)
             .collect();
-        // The directory's previous identity: its directory ID, or `global` when that is the project's own ID (2.4.3).
-        let directory_previous = directory_id(&resolved);
-        let previous = match project.previous.as_deref() {
-            Some(previous) => previous,
-            None if project.id == directory_previous => GLOBAL,
-            None => &directory_previous,
+        // The directory's own ID, which a release before 2.7.0 may have filed its sessions under (an unborn
+        // repository that has since got its first commit and a remote). Only looked up beside a legacy ID.
+        let directory_project = directory_id(&resolved);
+        let directory_row = match legacy {
+            Some(_) if directory_project != project.id => {
+                db.with(|c| c.query_row("SELECT 1 FROM project WHERE id = ?", [&directory_project], |_| Ok(())).optional())?.is_some()
+            }
+            _ => false,
         };
+        // `global` when the directory ID is the project's own (2.4.3).
+        let fallback_previous = if project.id == directory_project { GLOBAL } else { directory_project.as_str() };
+        let cached_previous = project.previous.as_deref().filter(|previous| Some(*previous) != legacy);
+        let previous = match &legacy_row {
+            Some(old) => old.id.as_str(),
+            None => cached_previous
+                .or(directory_row.then_some(directory_project.as_str()))
+                .or(project.previous.as_deref())
+                .unwrap_or(fallback_previous),
+        };
+        // Beside an old row, the cached ID and the directory's own ID are adopted too.
+        if legacy_row.is_some() {
+            let more = [cached_previous.filter(|cached| *cached != project.id), directory_row.then_some(directory_project.as_str())];
+            for id in more.into_iter().flatten() {
+                if !adopted.iter().any(|known| known == id) {
+                    adopted.push(id.to_string());
+                }
+            }
+        }
         worktree_resolved(bus, &project.id, &dir_s, previous, &adopted, strategy)?;
+    }
+    // The old ID's row stays, archived, so nothing lists the repository twice.
+    if let Some(old) = legacy_row.filter(|old| !old.archived) {
+        let archived = db.with(|c| {
+            c.query_row(
+                "UPDATE project SET time_archived = ?1 WHERE id = ?2 AND time_archived IS NULL RETURNING *",
+                params![oc_schema::id::now_ms() as i64, old.id],
+                project_json,
+            )
+            .optional()
+        })?;
+        if let Some(info) = archived {
+            bus.publish("project.updated", info, None);
+        }
     }
     Ok(())
 }

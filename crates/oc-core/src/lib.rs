@@ -78,6 +78,7 @@ pub mod plugins;
 pub mod portkey;
 pub mod policy;
 pub mod project;
+pub mod project_fallback;
 pub mod project_icon;
 pub mod prompt;
 pub mod publisher;
