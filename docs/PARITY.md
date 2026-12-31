@@ -329,6 +329,20 @@ the error body only, as ocd's error type has no `code` field (S11).
 
 **2.7.0 foundation (batch S0 of the 2.7.0 catch-up; debug build, 2026-12-31):** against the official 2.7.0 binary (`0bca64a`), the new `foundation270` group is **7 of 7 identical**: `/openapi.json`'s operations (213 in both dumps with 2.7.0's three `experimental.session.side.*` routes masked until S27), event types, the `experimental` config keys in order (`tool_updates` after `model_speeds`, `side_threads` last, no `no_project`; ocd's five graduating keys masked until S2, S3, S10 and S15) and the other schema changes; the flag route by default, per directory and under seven `OPENCODE_FLAGS` values; each flag read from the highest-priority config file that sets it; the config keys; a fresh database and one upgraded from 2.6.7 (81 migrations, `tool_blob` and `tool_state`); the removed scratch route and scratch folders made by hand; and times outside the date range. The first run differed in `foundation270_timestamps` alone: ocd took an `idle` past the limits (204), imported a session whose times were past them, and answered a statistics range past them (200) where 2.7.0 answers 400, 400 and 500; it was rerun identical with the fix. Two probes were dropped because neither binary answers them usefully: a statistics range from 0 to the upper limit walks every day in between in both (no answer in a minute), and `1e400` as `idle` is 400 in both but with different messages (2.7.0 parses it to Infinity and says "Expected a finite number"; ocd's JSON parser refuses the body, as it does for any such number in any request). `optin264_no_project_scratch` is retired with the route. Rerun against the 2.7.0 binary, the older groups show only what later batches owe: `foundation264` and `foundation267` differ in `_openapi` (the three side-thread operations, and for `foundation267` the five graduating keys) and `_config` (the graduating keys a config still keeps) and are identical in the rest, and `optin264_media_blob_store` differs in the `webfetch` tool ocd still offers. The total stays the 2.6.7 run's until the release batch.
 
+**2.7.0 AI wire (batch S12 of the 2.7.0 catch-up; debug build, 2026-12-31):** against the official 2.7.0 binary, the
+new `ai270` group is **15 of 15 identical**: tool calls dropped when Anthropic Messages ends a reply with `refusal`,
+`max_tokens` or `pause_turn` or sends a `fallback` block, the earlier of two parallel calls run and the last gated by
+the stop reason, a block closed as `incomplete`; the same hold on Bedrock Converse (`content_filtered`, `max_tokens`,
+`guardrail_intervened`, and `end_turn` promoted to `tool-calls`); Chat Completions closing its text before a call and
+dropping calls on `paused`, `length` and `content_filter`; string, message-less and numeric-code stream errors; the
+three new context-overflow texts and `Input is too long.` compacting, its field variant failing the turn; Groq's
+`reasoning_format`; and calls left open on Responses (`max_output_tokens`), Mistral (`paused`), Cohere and Google
+Interactions. Every call writes a file, and the same files exist after both runs. The comparison leaves out the write
+tool's `metadata.files` (#74327, the tools batch) and puts parallel results that settle together in call order. Rerun
+against the 2.7.0 binary: `ai267_schema_enforcement` and `ai267_parallel_index` identical; `stop_finish_reasons` and
+`stop_anthropic_finish` differ only in the version, an instruction hash and the `webfetch` tool in the tool list, which
+other batches port.
+
 **2.6.7 AI wire (batch S11 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official 2.6.7 binary,
 the new `ai267` group is **8 of 8 identical**: the `thinking-display-titles-2026-12-01` beta for `display: "titles"`
 on Anthropic Messages and Bedrock Converse; `schema_enforcement_failed` retried as an incomplete stream; a Mistral
