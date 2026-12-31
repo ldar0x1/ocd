@@ -276,7 +276,8 @@ mod tests {
         assert_eq!(cached[1].as_ref().map(|c| c.shell.clone()), Some(Some(one)));
     }
 
-    /// 2.7.0 (#75526): a cached shell that was removed is dropped, and found again once it is back.
+    /// 2.7.0 (#75526): a cached shell that was removed is dropped. What is found instead is cached in its place, for
+    /// as long as `SHELL` stays what it is.
     #[test]
     fn a_removed_shell_drops_the_cached_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -289,6 +290,10 @@ mod tests {
         assert_ne!(fallback, shell);
         assert_eq!(fallback, select(None, false, None));
         std::fs::write(&shell, "").unwrap();
+        assert_eq!(resolve(), fallback);
+        // Another `SHELL` looks again, and so does going back to the first.
+        let other = shell_file(dir.path(), "other-shell");
+        assert_eq!(resolve_default(&cache, Priority::Config, None, Some(other.clone()), None), other);
         assert_eq!(resolve(), shell);
     }
 
