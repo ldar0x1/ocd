@@ -73,7 +73,7 @@ are the reviews' (`session-core`: P, M, S, C, L, R, V, F, W, A, U, G, I, X, T, S
 
 | Batch | Scope | Days | After |
 |---|---|---|---|
-| S0 | Foundation: this plan as docs/UPGRADE-2.7.0.md; pins (`UPSTREAM_COMMIT` 0bca64a in the release workflows, BUILDING.md) and the plugin helper rebuilt at the pin; migration 81 `tool_state`; flags: add `tool_updates` and `side_threads` (keys only), remove `no_project` with `Project.scratch` and the `experimental.location.scratch` route (existing scratch folders keep resolving), per-key flag priority (#75956); the OpenAPI document except the three side-thread operations (215/629), regenerated types; out-of-range timestamp decoding (#75521); a `foundation270` parity group. The five graduated flags stay until their batches. | 2.25 | — |
+| S0 | Foundation: this plan as docs/UPGRADE-2.7.0.md; pins (`UPSTREAM_COMMIT` 0bca64a in the release workflows, BUILDING.md) and the plugin helper rebuilt at the pin; migration 81 `tool_state`; flags: add `tool_updates` and `side_threads` (keys only), remove `no_project` with `Project.scratch` and the `experimental.location.scratch` route (existing scratch folders keep resolving), per-key flag priority (#75956); the OpenAPI document except the three side-thread operations (213 operations, 629 schemas), regenerated types; out-of-range timestamp decoding (#75521); a `foundation270` parity group. The five graduated flags stay until their batches. | 2.25 | — |
 | S1 | Project IDs (session P1, P2 cold branch only, P4, X3): the remote parser, ID precedence, lazy adoption of the old ID's metadata, permissions, artifacts, snapshots, sessions and automations; the project fallback outside Git; nested-repository icons and `ENOTDIR` on restore. | 3.75 | — |
 | S2 | Subagent join and shell timeout (session S1; tools T6): `subagent_join` and `codemode_shell_timeout` graduate and leave the registry; reports, shell, subagent and cancel texts; Code Mode shell `timeout` default 600000, `0` = none. | 1.75 | S0 |
 | S3 | Compaction (session C1, C2, C3, L1): `compaction_jobs` graduates; interrupt cancels background compaction; sizing fixes; checkpoint tag escaping and message IDs. | 1.75 | S0 |
@@ -133,3 +133,80 @@ Total about 85 days. First wave: S0, S1, S8, S12. Then a rolling queue: when a b
 ## Checks
 
 Batch entries are added here as they merge.
+
+- **S0** (done): the foundation. This plan is committed as docs/UPGRADE-2.7.0.md and linked from COMPATIBILITY.md.
+  `UPSTREAM_COMMIT` is `0bca64a` (tag `v2.7.0`) in both release workflows, BUILDING.md, STATE.md and the plugin crate's
+  README (the plugin-host workflow reads the pin from release.yml). The workspace version stays 2.6.7.
+  - Plugin helper: rebuilt from the pin with bun 1.4.4 (`scripts/build-plugin-host.sh`). Two builds give the same bytes
+    (SHA-256 `ed2bbb8b…`, 2,821,642 bytes, 482 modules; the 2.6.7 bundle was `70190880…`, 2,810,841 bytes), and no new
+    stub was needed. New in the bundle: 2.7.0's flag registry (`tool_updates` and `side_threads`; no `no_project`,
+    `subagent_join`, `codemode_shell_timeout`, `opencode_api`, `compaction_jobs` or `litellm_gateways`, so a plugin
+    reading config through the bundle no longer sees those six keys), the three `experimental.session.side.*` client
+    calls (a plugin calling them gets ocd's unknown-route answer until S27), no `experimental.location.scratch`,
+    `Model.ToolUpdate` and `supportsToolUpdates`, the voice token's `expiresAt`, the reworded automation trigger text,
+    the "Tool returned non-JSON metadata" check, and paths resolved through `realpathSync` (T13's host side; its Rust
+    side is S11's).
+  - Migration 81 `20261228052453_tool_state` (`tool_blob`, and `tool_state` keyed by session with a cascade): the SQL
+    file with upstream's exact text, the ID list (81) and schema.sql. It runs in every build and nothing writes to the
+    tables yet (S24). The storage fixture is now `schema-2.7.0.txt`, dumped from a 2.1.4 database the 2.7.0 binary
+    migrated; it differs from 2.6.7's by the migration row and the two tables only.
+  - Flags: `tool_updates` (after `model_speeds`) and `side_threads` (last) are registered with 2.7.0's texts and
+    accepted in config; nothing reads them yet (S24, and S27 with S28). `no_project` is gone with `Project.scratch` and
+    `experimental.location.scratch` (#75716): the route is an unknown route's empty 404, a config naming the flag drops
+    it like any unknown key, and the folders the experiment made keep resolving to their own hidden `scratch-<uuid>`
+    projects as in 2.7.0 (`scratch_id`, `is_scratch` and the scratch root registration stay). #75956 is ported: each
+    flag is read from the highest-priority document that sets that key, so a project's own `experimental` block hides
+    only the flags it names. **The registry has 27 flags after S0**: 2.7.0's 22 in its order, plus the five 2.7.0
+    graduates (`subagent_join`, `codemode_shell_timeout`, `opencode_api`, `compaction_jobs`, `litellm_gateways`), which
+    keep 2.6.7's positions, texts and gates until S2 (the first two), S10, S3 and S15 remove them (26 − `no_project` +
+    2 = 27). `ui` is [full_codemode, mcp_apps, sidebar_multi_select, side_threads]; the opt-in-only list is unchanged
+    and the local-only list is still [opencode_api] (empty once S10 lands).
+  - OpenAPI: `assets/openapi.json` is 2.7.0's document, text for text, except that the two side-thread path items
+    (three operations) are left out until S27 and `Config.InfoEncoded` keeps the five graduating keys in ocd's
+    registry order. That is **213 operations on 173 paths and 629 schemas** (the plan's 215 is a slip: 2.6.7's 214
+    less the scratch route; 216 once S27 adds the three). `Model.ToolUpdate` is new; `Model.Compatibility` gets
+    `supportsToolUpdates`, `VoiceWebSocketTransport` `expiresAt` (a type only: voice stays unavailable in ocd) and
+    `Automation.Trigger` its new description. `generated.rs` was regenerated (1,124 types, 213 operations) and the
+    backend's scratch handler removed.
+  - Timestamps (#75521, item A5): a number decoded as a date fails with "Invalid DateTime input" and its path when it
+    is more than 8,640,000,000,000,000 ms from the epoch. `session.view`'s `idle` is checked while the body decodes,
+    so before the session lookup (400 even for a session that doesn't exist); a session import's `info.time.*` and each
+    message's `time.*` (and a retry's `at`) answer 400 and import nothing (ocd stored the session's and the messages'
+    times, and answered 500 for an `updated` of 1e16); a statistics `from` or `to` past the limits is 2.7.0's 500
+    defect once the range itself is accepted (ocd answered 200). The check is a mark on the date properties of
+    `Session.Info` and `Session.Message.*` in `oc_server::validate`, because the document exports these as plain
+    numbers.
+  - Tests: oc-config (registry order and the count with the reason, the two new texts, `ui`, release defaults, the
+    port of flag.test.ts's per-key case, `v2_7_0_experimental_flag_keys`; the 2.6.4 key test no longer expects
+    `no_project`); oc-storage (81 migrations everywhere, the 2.7.0 fixture,
+    `a_2_6_7_database_gets_the_tool_state_tables`: columns, primary keys, the cascade, a blob outliving its
+    session); oc-core `session_search` (the port of #75833: every migration prefix keeps or cleanly drops the search
+    views and triggers); oc-server (213 operations,
+    `dates_outside_the_date_range_fail_decoding`); oc-backend `v2_7_0.rs` (the flag route with `side_threads`, a
+    project block hiding only its own flags, the scratch route gone, the port of 2.7.0's scratch.test.ts with folders
+    made by hand, and the three date tests) with `v2_6_4.rs` and `v2_4_3.rs` updated and the three scratch-route tests
+    removed.
+    Full fenced suite (`cargo test --workspace --no-fail-fast`, CARGO_BUILD_JOBS=2, debug): exit 0, 346 test
+    binaries, 5,460 passed, 0 failed, 15 ignored; nothing needed a rerun.
+  - Side by side against the 2.7.0 binary (debug build): the new `foundation270` group is 7 of 7 identical: the
+    operation list, event types, `experimental` config keys in order and the other schema changes; the flag route by
+    default, per directory and under seven `OPENCODE_FLAGS` values (`all` always with `-machines`); the per-key
+    priority; the config keys; a fresh database and one taken back to 2.6.7 and migrated again; the removed scratch
+    route and scratch folders made by hand; and times outside the date range. Its two masks name their batches: the
+    three `experimental.session.side.*` operations (S27) and the five graduating flag keys (`subagent_join` and
+    `codemode_shell_timeout` S2, `compaction_jobs` S3, `opencode_api` S10, `litellm_gateways` S15). The first run
+    differed only in the timestamps scenario, which found the import and statistics cases above. `foundation264` and
+    `foundation267` against 2.7.0 differ only in what the masks name; `optin264_no_project_scratch` is retired
+    (PARITY.md). The harness masks version 2.7.0, so every group can be run against the 2.7.0 binary while ocd still
+    reports 2.6.7.
+  - Not here: the graduated flags' behaviour, project IDs (S1), the workspace version, the web archive and the parity
+    totals (S29), the models.dev cache version (S13).
+  - Left for later: each batch that graduates a flag removes its key from the registry, `Experimental` and the
+    OpenAPI document and its entry from `PENDING_FLAGS` in foundation270.py (S2, S3, S10, S15); S27 adds the three
+    side-thread operations and empties `PENDING_OPERATIONS`; S24 uses migration 81's tables and `tool_updates`; S11
+    brings `assets/automation/tools.json` the trigger text the document already has; S29 the version, the web archive
+    (BUILDING.md still describes 2.6.7's) and the parity totals (648 scenarios now, PARITY.md's heading still says
+    642); S13 moves `oc-ai/tests/catalog_models_dev_upstream.rs` and BUILDING.md's test checkout off `opencode-2.6.7`.
+    One difference is not S0's and is in no batch: a number too large for a double (`1e400`) in any request body is
+    400 "Expected a valid JSON body" in ocd, where 2.7.0 parses it to Infinity and names the field ("Expected a finite
+    number").
