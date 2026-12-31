@@ -384,38 +384,73 @@ impl Queue {
         self.e[a] = r;
     }
 
+    /// `v()` (percolate down) exactly as written in the minified source.
+    fn sift(&mut self) {
+        let o = self.e.len();
+        let mut a = 0;
+        let v = self.e[0];
+        let mut c = 1;
+        while c < o {
+            let s = c + 1;
+            a = c;
+            if s < o && self.e[s].0 < self.e[c].0 {
+                a = s;
+            }
+            self.e[(a - 1) >> 1] = self.e[a];
+            c = 1 + (a << 1);
+        }
+        let mut f = if a == 0 { 0 } else { (a - 1) >> 1 };
+        while a > 0 && v.0 < self.e[f].0 {
+            self.e[a] = self.e[f];
+            a = f;
+            f = if a == 0 { 0 } else { (a - 1) >> 1 };
+        }
+        self.e[a] = v;
+    }
+
     fn poll(&mut self) -> Option<(f64, usize)> {
         if self.e.is_empty() {
             return None;
         }
         let top = self.e[0];
         let last = self.e.pop().unwrap();
-        let o = self.e.len();
-        if o > 0 {
+        if !self.e.is_empty() {
             self.e[0] = last;
-            // `v()` (percolate down) exactly as written in the minified source.
-            let mut a = 0;
-            let v = self.e[0];
-            let mut c = 1;
-            while c < o {
-                let s = c + 1;
-                a = c;
-                if s < o && self.e[s].0 < self.e[c].0 {
-                    a = s;
-                }
-                self.e[(a - 1) >> 1] = self.e[a];
-                c = 1 + (a << 1);
-            }
-            let mut f = if a == 0 { 0 } else { (a - 1) >> 1 };
-            while a > 0 && v.0 < self.e[f].0 {
-                self.e[a] = self.e[f];
-                a = f;
-                f = if a == 0 { 0 } else { (a - 1) >> 1 };
-            }
-            self.e[a] = v;
+            self.sift();
         }
         Some(top)
     }
+
+    fn peek(&self) -> Option<(f64, usize)> {
+        self.e.first().copied()
+    }
+
+    fn replace_top(&mut self, r: (f64, usize)) {
+        self.e[0] = r;
+        self.sift();
+    }
+}
+
+/// `normalizeScore`: a raw score as the 0..=1 value `result.score` reports (a score above 1 is one a `scoreFn` set).
+pub fn normalize_score(score: f64) -> f64 {
+    if score == NEG_INF {
+        return 0.0;
+    }
+    if score > 1.0 {
+        return score;
+    }
+    std::f64::consts::E.powf(((-score + 1.0).powf(0.04307) - 1.0) * -2.0)
+}
+
+/// `denormalizeScore`, its inverse.
+pub fn denormalize_score(normalized: f64) -> f64 {
+    if normalized == 0.0 {
+        return NEG_INF;
+    }
+    if normalized > 1.0 {
+        return normalized;
+    }
+    1.0 - (normalized.ln() / -2.0 + 1.0).powf(1.0 / 0.04307)
 }
 
 /// `fuzzysort.go(search, targets, { keys })`: the indexes of the matching targets, best first.
@@ -426,6 +461,26 @@ pub fn go<T>(search: &str, targets: &[T], keys: impl Fn(&T) -> Vec<Option<String
 
 /// [`go`] with the raw (`_score`) scores.
 pub fn go_scored<T>(search: &str, targets: &[T], keys: impl Fn(&T) -> Vec<Option<String>>) -> Vec<(usize, f64)> {
+    go_with(search, targets, keys, &Options::default())
+}
+
+/// A `scoreFn`: the target's index, its normalized score (`objResults.score`) and each key's (`objResults[k].score`,
+/// 0 for a key that didn't match); returns the normalized score to rank by (0 drops the target).
+pub type ScoreFn<'a> = &'a dyn Fn(usize, f64, &[f64]) -> f64;
+
+/// `go`'s `scoreFn`, `threshold` (a normalized score, 0 when unset) and `limit`.
+#[derive(Default)]
+pub struct Options<'a> {
+    pub score_fn: Option<ScoreFn<'a>>,
+    pub threshold: Option<f64>,
+    pub limit: Option<usize>,
+}
+
+/// `fuzzysort.go(search, targets, { keys, scoreFn, threshold, limit })`: [`go_scored`] with the score a `scoreFn`
+/// gives, without the results under `threshold`, and at most `limit` of them (the best ones; among equal scores the
+/// heap decides, as in the original).
+pub fn go_with<T>(search: &str, targets: &[T], keys: impl Fn(&T) -> Vec<Option<String>>, options: &Options) -> Vec<(usize, f64)> {
+    let threshold = denormalize_score(options.threshold.unwrap_or(0.0));
     if search.is_empty() {
         return Vec::new();
     }
@@ -487,7 +542,29 @@ pub fn go_scored<T>(search: &str, targets: &[T], keys: impl Fn(&T) -> Vec<Option
             }
             score
         };
-        q.add((score, i));
+        let score = match options.score_fn {
+            Some(f) => {
+                let each: Vec<f64> = results.iter().map(|r| normalize_score(*r)).collect();
+                let given = f(i, normalize_score(score), &each);
+                // `if(!score) continue`
+                if given == 0.0 || given.is_nan() {
+                    continue;
+                }
+                denormalize_score(given)
+            }
+            None => score,
+        };
+        if score < threshold {
+            continue;
+        }
+        match options.limit {
+            Some(limit) if q.e.len() >= limit => {
+                if q.peek().is_some_and(|top| score > top.0) {
+                    q.replace_top((score, i));
+                }
+            }
+            _ => q.add((score, i)),
+        }
     }
     let n = q.e.len();
     let mut out = vec![(0, 0.0); n];

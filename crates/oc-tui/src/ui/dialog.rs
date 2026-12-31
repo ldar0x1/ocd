@@ -447,26 +447,17 @@ impl Select {
         if self.skip_filter || !self.render_filter || self.filter.is_empty() {
             return enabled;
         }
+        // `fuzzysort.go(needle, options, { keys: ["title", "category", "searchText"], scoreFn, threshold })`: title
+        // matches weigh double, category and supplemental search text once.
+        use crate::mini::fuzzysort;
         let needle = self.filter.to_lowercase();
-        let mut scored: Vec<(usize, f64)> = enabled
-            .into_iter()
-            .filter_map(|i| {
-                let o = &self.options[i];
-                let t = fuzzy(&needle, &o.title);
-                let c = o.category.as_deref().and_then(|c| fuzzy(&needle, c));
-                let s = o.search_text.as_deref().and_then(|s| fuzzy(&needle, s));
-                if t.is_none() && c.is_none() && s.is_none() {
-                    return None;
-                }
-                let score = t.unwrap_or(0.0) * 2.0 + c.unwrap_or(0.0) + s.unwrap_or(0.0);
-                if score < self.threshold {
-                    return None;
-                }
-                Some((i, score))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.into_iter().map(|(i, _)| i).collect()
+        let keys = |i: &usize| {
+            let o = &self.options[*i];
+            vec![Some(o.title.clone()), o.category.clone(), o.search_text.clone()]
+        };
+        let weigh = |_: usize, _: f64, each: &[f64]| each[0] * 2.0 + each[1] + each[2];
+        let options = fuzzysort::Options { score_fn: Some(&weigh), threshold: Some(self.threshold).filter(|t| *t > 0.0), limit: None };
+        fuzzysort::go_with(&needle, &enabled, keys, &options).into_iter().map(|(at, _)| enabled[at]).collect()
     }
 
     fn flattened(&self) -> bool {

@@ -789,9 +789,11 @@ impl App {
                 let h = self.transcript_rect.height.max(1) as usize;
                 let amount = match id {
                     // 2.7.0 (#69374): a page is the transcript's height and a half page half of it (they were a
-                    // half and a quarter).
+                    // half and a quarter). Upstream moves by `height / 2` and the scroll position rounds a half up,
+                    // so on an odd height a half page up is the smaller half and a half page down the larger one.
                     "session.page.up" | "session.page.down" => h,
-                    "session.half.page.up" | "session.half.page.down" => h / 2,
+                    "session.half.page.up" => h / 2,
+                    "session.half.page.down" => h.div_ceil(2),
                     "session.first" | "session.last" => usize::MAX / 4,
                     _ => 1,
                 };

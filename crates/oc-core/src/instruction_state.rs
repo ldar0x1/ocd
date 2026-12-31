@@ -157,6 +157,18 @@ pub fn initial_keyed(bus: &Bus, session: &str, sources: &[Source]) -> anyhow::Re
     Ok(instructions::render_initial_keyed(sources, &deref(&state.initial, &blobs)?))
 }
 
+/// [`initial_keyed`] for a request that reads the session without writing to it (`InstructionState.preview`, used
+/// by `session.generate`): a session no prompt has reached yet has no stored baseline, and gets the one observed now.
+pub fn preview_initial_keyed(bus: &Bus, session: &str, sources: &[Source]) -> anyhow::Result<Vec<(String, String)>> {
+    if find(bus, session)?.is_some() {
+        return initial_keyed(bus, session, sources);
+    }
+    let admission = instructions::diff(sources, None).map_err(|m| anyhow::anyhow!(m))?;
+    let observed: HashMap<String, Value> = admission.blobs.iter().cloned().collect();
+    let current = apply_delta(&Map::new(), &admission.delta);
+    Ok(instructions::render_initial_keyed(sources, &deref(&current, &observed)?))
+}
+
 pub fn current(bus: &Bus, session: &str) -> anyhow::Result<Option<Map<String, Value>>> {
     Ok(find(bus, session)?.map(|s| s.current))
 }

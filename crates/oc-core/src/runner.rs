@@ -1278,7 +1278,12 @@ impl Engine {
             .map_err(|e| crate::errors::StepFailed(SessionError::new(crate::models::ModelError::session_error_type(&e), e.to_string())))?;
         crate::thinking_signature::apply(&mut resolved);
         let messages = history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref(), resolved.credential_id.as_deref())?;
-        let rendered = crate::instruction_state::initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?;
+        // `session.generate` previews the history: it runs on sessions no prompt has prepared yet.
+        let rendered = if kind == crate::plugin_request::Kind::Generate {
+            crate::instruction_state::preview_initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?
+        } else {
+            crate::instruction_state::initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?
+        };
         let initial = crate::instructions::join(&rendered);
         // `select` applied the model policy; without a model it could find, the request's model stands in.
         let websearch_disabled = sel.websearch_disabled;

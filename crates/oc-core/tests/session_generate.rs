@@ -124,5 +124,23 @@ async fn generates_and_records_only_its_usage() {
     assert_eq!(serde_json::to_value(&info).unwrap()["tokens"], json!({"input": 70, "output": 10, "reasoning": 0, "cache": {"read": 30, "write": 0}}));
     assert_eq!(app.db.session_messages(&session).unwrap().len(), messages_before);
 
+    // A session no prompt has reached yet has no instruction baseline: generate previews one and stores nothing
+    // (`InstructionState.preview`; the TUI's `/btw` in a new session).
+    let fresh = app
+        .sessions
+        .create(CreateInput {
+            location: Some(LocationRef { directory: project.display().to_string(), workspace_id: None }),
+            agent: Some("build".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    assert!(oc_core::instruction_state::current(&app.bus, &fresh).unwrap().is_none());
+    let result = engine.session_generate(&fresh, "Summarize privately").await.unwrap();
+    assert_eq!(result.text, "Transient answer");
+    assert!(oc_core::instruction_state::current(&app.bus, &fresh).unwrap().is_none());
+    assert!(app.db.session_messages(&fresh).unwrap().is_empty());
+
     std::fs::remove_dir_all(&root).ok();
 }

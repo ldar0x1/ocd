@@ -1121,29 +1121,26 @@ impl App {
         if query.is_empty() {
             return items;
         }
-        let mut scored: Vec<(f64, AcItem)> = items
+        // `fuzzysort.go(search, options, { keys: [name, description, aliases], limit: 10, scoreFn })`: a row whose
+        // name starts with the search, or one found through an alias, counts double.
+        use crate::mini::fuzzysort;
+        let keys = |i: &AcItem| vec![Some(i.display.trim_end().to_string()), i.description.clone(), Some(ac_aliases(i).join(" "))];
+        let double = |index: usize, score: f64, each: &[f64]| {
+            let item = &items[index];
+            let named = each.first().is_some_and(|s| *s > 0.0) && item.display.trim_end().starts_with(&format!("/{query}"));
+            if named || matched_alias(item, query).is_some() { score * 2.0 } else { score }
+        };
+        fuzzysort::go_with(query, &items, keys, &fuzzysort::Options { score_fn: Some(&double), limit: Some(10), ..Default::default() })
             .into_iter()
-            .filter_map(|i| {
-                let d = dialog::fuzzy(query, i.display.trim().trim_start_matches('/'));
-                let s = i.description.as_deref().and_then(|x| dialog::fuzzy(query, x));
-                let aliases = ac_aliases(&i);
-                let a = if aliases.is_empty() { None } else { dialog::fuzzy(query, &aliases.join(" ")) };
-                if d.is_none() && s.is_none() && a.is_none() {
-                    return None;
-                }
-                let best = d.unwrap_or(0.0).max(s.unwrap_or(0.0) * 0.5).max(a.unwrap_or(0.0));
-                let alias = matched_alias(&i, query);
-                let bonus = if i.display.trim().starts_with(&format!("/{query}")) || alias.is_some() { 2.0 } else { 1.0 };
-                let mut i = i;
-                if let Some(alias) = alias {
+            .map(|(index, _)| {
+                let mut i = items[index].clone();
+                if let Some(alias) = matched_alias(&i, query) {
                     let w = crate::util::locale::width(&i.display);
                     i.display = format!("{:<w$}", format!("/{alias}"), w = w);
                 }
-                Some((best * bonus, i))
+                i
             })
-            .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        scored.into_iter().take(10).map(|(_, i)| i).collect()
+            .collect()
     }
 
     fn reference_items(&self, query: &str) -> Vec<AcItem> {
@@ -1171,20 +1168,18 @@ impl App {
         if query.is_empty() {
             return items;
         }
-        let stripped = crate::util::prompt_parse::strip_file_line_range(query);
-        let mut scored: Vec<(f64, AcItem)> = items
-            .into_iter()
-            .filter_map(|i| {
-                let s = dialog::fuzzy(&stripped, &crate::util::prompt_parse::strip_file_line_range(i.value.trim_end()))?;
-                if s < 0.5 {
-                    return None;
-                }
-                let bonus = if i.display.starts_with(&format!("@{query}")) { 2.0 } else { 1.0 };
-                Some((s * bonus, i))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        scored.into_iter().take(10).map(|(_, i)| i).collect()
+        // The same `fuzzysort.go` call as the slash rows, on the name alone and with a 0.5 threshold.
+        use crate::mini::fuzzysort;
+        use crate::util::prompt_parse::strip_file_line_range;
+        let stripped = strip_file_line_range(query);
+        let name = |i: &AcItem| strip_file_line_range(i.display.trim_end());
+        let keys = |i: &AcItem| vec![Some(name(i))];
+        let double = |index: usize, score: f64, each: &[f64]| {
+            let named = each.first().is_some_and(|s| *s > 0.0) && name(&items[index]).starts_with(&format!("@{query}"));
+            if named { score * 2.0 } else { score }
+        };
+        let options = fuzzysort::Options { score_fn: Some(&double), threshold: Some(0.5), limit: Some(10) };
+        fuzzysort::go_with(&stripped, &items, keys, &options).into_iter().map(|(index, _)| items[index].clone()).collect()
     }
 
     fn autocomplete_key(&mut self, s: &Stroke) -> bool {

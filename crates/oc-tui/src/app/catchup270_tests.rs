@@ -245,7 +245,8 @@ fn page_and_half_page_commands_scroll_by_a_page_and_half_a_page() {
     assert_eq!(step(&mut a, "session.page.up"), page);
     assert_eq!(step(&mut a, "session.page.down"), -page);
     assert_eq!(step(&mut a, "session.half.page.up"), page / 2);
-    assert_eq!(step(&mut a, "session.half.page.down"), -(page / 2));
+    // On an odd height the scroll position's rounding makes the way down the larger half.
+    assert_eq!(step(&mut a, "session.half.page.down"), -((page + 1) / 2));
     assert_eq!(a.transcript_rect.height as isize, page);
 }
 
@@ -575,4 +576,61 @@ fn each_file_watcher_switch_disables_the_config_watch() {
     assert!(!disabled_by(env(&[("OPENCODE_DISABLE_FILEWATCHER", "false"), ("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER", "true")])));
     assert!(!disabled_by(env(&[("OPENCODE_FILEWATCHER_DISABLE", ""), ("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER", "1")])));
     assert!(disabled_by(env(&[("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER", "1")])));
+}
+
+// ---- the slash popup ranks rows like upstream's `fuzzysort.go` call --------------------------------------------------
+
+// Checked against the 2.7.0 binary in a pty: `/si` lists the alias match first, then the name that starts with the
+// search, then the rows whose description holds "si" ("session"), ahead of names that only spell it with gaps
+// (`/skills`, `/settings`).
+#[test]
+fn the_slash_popup_ranks_like_fuzzysort() {
+    let mut a = app();
+    session(&mut a);
+    type_text(&mut a, "/si");
+    let names: Vec<String> = a.autocomplete.as_ref().unwrap().items.iter().map(|i| i.display.trim().to_string()).collect();
+    assert_eq!(names.len(), 10, "{names:?}");
+    assert_eq!(names[..2], ["/side", "/sessions"], "{names:?}");
+    let place = |name: &str| names.iter().position(|n| n == name);
+    assert!(place("/new").is_some() && place("/fork").is_some() && place("/clear").is_some(), "{names:?}");
+    assert!(place("/skills").is_none() && place("/settings").is_none(), "{names:?}");
+    // Every row keeps the width of the longest name.
+    let widths: std::collections::HashSet<usize> = a.autocomplete.as_ref().unwrap().items.iter().map(|i| crate::util::locale::width(&i.display)).collect();
+    assert_eq!(widths.len(), 1);
+}
+
+// `scoreFn` and `limit` of the fuzzysort port: scores are normalized for the function and back, and only the best
+// `limit` stay.
+#[test]
+fn fuzzysort_scores_through_a_score_function_and_keeps_the_best() {
+    use crate::mini::fuzzysort::{Options, denormalize_score, go_scored, go_with, normalize_score};
+    assert_eq!(normalize_score(f64::NEG_INFINITY), 0.0);
+    assert_eq!(normalize_score(0.0), 1.0);
+    assert_eq!(denormalize_score(0.0), f64::NEG_INFINITY);
+    for raw in [-0.5, -3.0, -205.0, -15004.0] {
+        let there = normalize_score(raw);
+        assert!(there > 0.0 && there < 1.0, "{raw}: {there}");
+        assert!((denormalize_score(there) - raw).abs() < raw.abs() * 1e-9, "{raw}");
+    }
+    let rows = ["compact", "new", "editor", "exit", "settings", "quit", "q", "review"];
+    let keys = |r: &&str| vec![Some(r.to_string())];
+    let plain: Vec<usize> = go_scored("e", &rows, keys).into_iter().map(|r| r.0).collect();
+    assert_eq!(plain, [3, 2, 1, 7, 4]);
+    // The limit keeps the best three.
+    let best: Vec<usize> = go_with("e", &rows, keys, &Options { limit: Some(3), ..Default::default() }).into_iter().map(|r| r.0).collect();
+    assert_eq!(best, [3, 2, 1]);
+    // Doubling one row's normalized score lifts it over the rest; a zero drops a row.
+    let lift = |index: usize, score: f64, each: &[f64]| {
+        assert_eq!(each, [score]);
+        match rows[index] {
+            "settings" => score * 2.0,
+            "exit" => 0.0,
+            _ => score,
+        }
+    };
+    let lifted: Vec<usize> = go_with("e", &rows, keys, &Options { score_fn: Some(&lift), ..Default::default() }).into_iter().map(|r| r.0).collect();
+    assert_eq!(lifted, [4, 2, 1, 7]);
+    // A threshold is a normalized score: the rows that only hold the letter inside a word fall under it.
+    let near: Vec<usize> = go_with("e", &rows, keys, &Options { threshold: Some(0.7), ..Default::default() }).into_iter().map(|r| r.0).collect();
+    assert_eq!(near, [3, 2]);
 }
