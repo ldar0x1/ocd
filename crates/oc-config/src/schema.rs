@@ -1930,6 +1930,9 @@ pub struct Experimental {
     /// Opt-in-only flag: service tiers offered as speeds of a model (2.5.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_speeds: Option<bool>,
+    /// Flag: tool list changes sent in place on models that support them (2.7.0; accepted, nothing reads it yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_updates: Option<bool>,
     /// Flag: the full Code Mode work in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
@@ -1982,13 +1985,12 @@ pub struct Experimental {
     /// Flag: MCP Apps (2.5.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_apps: Option<bool>,
-    /// Flag: desktop sessions without a project (2.6.4; reported by the flag route; the scratch route answers 403
-    /// while off).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_project: Option<bool>,
     /// Flag: multi-select in the app sidebar (2.6.4; reported by the flag route, nothing else reads it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_multi_select: Option<bool>,
+    /// Flag: `/btw` as side threads (2.7.0; reported by the flag route, nothing else reads it yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_threads: Option<bool>,
     /// Settings for the generate_video tool: `false` turns the tool off, `{model}` sets its preferred model
     /// (accepted; video generation is not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2028,6 +2030,7 @@ impl Experimental {
             "console_watches" => self.console_watches,
             "model_promotions" => self.model_promotions,
             "model_speeds" => self.model_speeds,
+            "tool_updates" => self.tool_updates,
             "full_codemode" => self.full_codemode,
             "subagent_join" => self.subagent_join,
             "codemode_repl" => self.codemode_repl,
@@ -2045,8 +2048,8 @@ impl Experimental {
             "browser_stream_tunnel" => self.browser_stream_tunnel,
             "rich_media" => self.rich_media,
             "mcp_apps" => self.mcp_apps,
-            "no_project" => self.no_project,
             "sidebar_multi_select" => self.sidebar_multi_select,
+            "side_threads" => self.side_threads,
             _ => None,
         }
     }
@@ -2067,6 +2070,7 @@ impl Decode for Experimental {
             console_watches: opt(o, "console_watches")?,
             model_promotions: opt(o, "model_promotions")?,
             model_speeds: opt(o, "model_speeds")?,
+            tool_updates: opt(o, "tool_updates")?,
             full_codemode: opt(o, "full_codemode")?,
             subagent_join: opt(o, "subagent_join")?,
             codemode_repl: opt(o, "codemode_repl")?,
@@ -2084,8 +2088,8 @@ impl Decode for Experimental {
             browser_stream_tunnel: opt(o, "browser_stream_tunnel")?,
             rich_media: opt(o, "rich_media")?,
             mcp_apps: opt(o, "mcp_apps")?,
-            no_project: opt(o, "no_project")?,
             sidebar_multi_select: opt(o, "sidebar_multi_select")?,
+            side_threads: opt(o, "side_threads")?,
             video_generate: opt(o, "video_generate")?,
             part_rows: opt(o, "part_rows")?,
             image_generate: opt(o, "image_generate")?,

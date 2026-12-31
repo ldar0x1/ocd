@@ -21,6 +21,12 @@
 //! 2.6.7 adds `litellm_gateways` and graduates `identity_status` (an OpenID Connect identity nobody is signed in to
 //! always reports a sign-in as needed). It also removes `codemode_wait` (the wait tool), `idle_compaction` and
 //! `env_secrets` with their features; a config that still names one drops it like any unknown key.
+//!
+//! 2.7.0 adds `tool_updates` and `side_threads`, removes `no_project` with scratch sessions, and reads each flag from
+//! the highest-priority document that sets that key (#75956) instead of from the one document every other
+//! `experimental` setting comes from. It also graduates `subagent_join`, `codemode_shell_timeout`, `opencode_api`,
+//! `compaction_jobs` and `litellm_gateways`; those five keys stay here, with 2.6.7's texts and positions, until the
+//! batches that make their behaviour unconditional remove them (see docs/UPGRADE-2.7.0.md).
 
 use indexmap::IndexMap;
 
@@ -53,6 +59,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
     (
         "model_speeds",
         "Offer a model's faster and slower service tiers (fast, flex…) as speeds of that model: one entry in the model picker with a speed selector, instead of a separate entry per tier such as gpt-5.5-fast.",
+    ),
+    (
+        "tool_updates",
+        "Send mid-conversation tool additions, removals and replacements in place on models that support them, keeping the prompt cache intact.",
     ),
     ("full_codemode", "Enable the full Code Mode work in progress."),
     (
@@ -116,15 +126,18 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "mcp_apps",
         "Show MCP Apps (the io.modelcontextprotocol/ui extension) in the desktop app: the interactive view an MCP server attaches to a tool draws in a sandboxed frame under the call, and can call that server's tools with the session's permissions. Tools the server shows only to its app are hidden from the model.",
     ),
-    ("no_project", "Start desktop sessions without choosing a project, each in its own persistent working directory."),
     (
         "sidebar_multi_select",
         "In the desktop and web app sidebar, select several sessions or tabs with shift-click and cmd/ctrl-click and act on them together: archive, delete, pin, mute, mark read, regenerate titles and close tabs.",
     ),
+    (
+        "side_threads",
+        "Turn /btw into side threads: each question forks the session's current context into a thread you can follow up in, that can read, search and browse, blocks edit tools (shell follows the session's rules), can hand work to the main session, and stays listed under its session.",
+    ),
 ];
 
 /// `ConfigFlag.ui`: flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI.
-pub const UI: &[&str] = &["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"];
+pub const UI: &[&str] = &["full_codemode", "mcp_apps", "sidebar_multi_select", "side_threads"];
 
 /// `ConfigFlag.optInOnly`: flags that `all` and `all_flags` skip, off by default on every channel.
 pub const OPT_IN_ONLY: &[&str] = &["todo", "model_speeds"];
@@ -190,12 +203,17 @@ fn state(entries: &[Entry], channel: &str, env: &IndexMap<&str, bool>, key: &str
         return State { enabled: false, source: Source::Default };
     }
     let all = env.get(WILDCARD) == Some(&true);
-    let experimental = crate::fold::experimental(entries);
+    // `latest(key)` (2.7.0, #75956): the highest-priority document whose `experimental` sets this key, so a project's
+    // own `experimental` block no longer hides the flags a lower-priority document turned on or off.
+    let latest = entries.iter().rev().find_map(|entry| match entry {
+        Entry::Document { info, .. } => info.experimental.as_ref().and_then(|e| e.flag(key)),
+        _ => None,
+    });
     let all_flags =
         crate::fold::latest(entries, |i| i.experimental.as_ref().and_then(|e| e.all_flags.as_ref())) == Some(&true);
     let opt_in_only = OPT_IN_ONLY.contains(&key);
     let override_ = env.get(key).copied().or((all && !opt_in_only).then_some(true));
-    let configured = experimental.and_then(|e| e.flag(key)).or((all_flags && !opt_in_only).then_some(true));
+    let configured = latest.or((all_flags && !opt_in_only).then_some(true));
     match (override_, configured) {
         (Some(enabled), _) => State { enabled, source: Source::Env },
         (None, Some(enabled)) => State { enabled, source: Source::Config },
@@ -204,7 +222,7 @@ fn state(entries: &[Entry], channel: &str, env: &IndexMap<&str, bool>, key: &str
 }
 
 /// `FlagResolve.resolve`: `OPENCODE_FLAGS` (`key` or `-key`, then `all`), then `experimental.<key>` from the
-/// highest-priority document that sets `experimental`, then `all_flags: true` from the highest-priority document that
+/// highest-priority document that sets that key, then `all_flags: true` from the highest-priority document that
 /// sets `all_flags` (`false` falls through rather than turning flags off), then on for local and dev builds.
 /// Opt-in-only flags skip both wildcards and default to off; local-only flags are off outside local and dev builds.
 pub fn resolve(entries: &[Entry], channel: &str, overrides: Option<&str>) -> IndexMap<&'static str, State> {
@@ -284,6 +302,7 @@ mod tests {
                 "console_watches",
                 "model_promotions",
                 "model_speeds",
+                "tool_updates",
                 "full_codemode",
                 "subagent_join",
                 "codemode_repl",
@@ -301,19 +320,51 @@ mod tests {
                 "browser_stream_tunnel",
                 "rich_media",
                 "mcp_apps",
-                "no_project",
-                "sidebar_multi_select"
+                "sidebar_multi_select",
+                "side_threads"
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        assert_eq!(REGISTRY.len(), 26);
-        // 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
+        // 2.7.0's registry has 22 keys. This one has 27 while the five flags 2.7.0 graduates (`subagent_join`,
+        // `codemode_shell_timeout`, `opencode_api`, `compaction_jobs`, `litellm_gateways`) wait for the batches that
+        // make their behaviour unconditional; without them the keys and their order are 2.7.0's.
+        assert_eq!(REGISTRY.len(), 27);
+        let graduating = ["subagent_join", "codemode_shell_timeout", "opencode_api", "compaction_jobs", "litellm_gateways"];
+        assert_eq!(
+            REGISTRY.iter().map(|(k, _)| *k).filter(|k| !graduating.contains(k)).collect::<Vec<_>>(),
+            [
+                "todo",
+                "media_blob",
+                "session_asset",
+                "artifacts",
+                "console_watches",
+                "model_promotions",
+                "model_speeds",
+                "tool_updates",
+                "full_codemode",
+                "codemode_repl",
+                "codemode_agents",
+                "machines",
+                "home_memory",
+                "project_overlay",
+                "sqlite_fts",
+                "portkey",
+                "bifrost",
+                "browser_stream_tunnel",
+                "rich_media",
+                "mcp_apps",
+                "sidebar_multi_select",
+                "side_threads"
+            ]
+        );
+        // 2.7.0 removes `no_project` with scratch sessions; 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
         // `identity_status` (its behaviour is the default); 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
         // `gateway_discovery`, `go_onboarding` and `session_tools` came and went between 2.5.1 and 2.6.4); 2.5.1 retires
         // `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its
         // behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules`
         // alias; 2.3.1 retired `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
         let gone = [
+            "no_project",
             "codemode_wait",
             "idle_compaction",
             "env_secrets",
@@ -336,7 +387,7 @@ mod tests {
         for gone in gone {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["no_project", "codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -375,9 +426,15 @@ mod tests {
         assert!(!schema_description("opencode_api").unwrap().contains("Defaults to"));
         assert_eq!(schema_description("google_ai_plan"), None);
         // 2.6.4's new ordinary flags get the note; the removed ones have no key.
+        assert_eq!(schema_description("no_project"), None);
+        // 2.7.0's two new flags are ordinary ones, with upstream's texts.
         assert_eq!(
-            schema_description("no_project").unwrap(),
-            "Start desktop sessions without choosing a project, each in its own persistent working directory. Defaults to on in local and dev builds and off in releases."
+            schema_description("tool_updates").unwrap(),
+            "Send mid-conversation tool additions, removals and replacements in place on models that support them, keeping the prompt cache intact. Defaults to on in local and dev builds and off in releases."
+        );
+        assert_eq!(
+            schema_description("side_threads").unwrap(),
+            "Turn /btw into side threads: each question forks the session's current context into a thread you can follow up in, that can read, search and browse, blocks edit tools (shell follows the session's rules), can hand work to the main session, and stays listed under its session. Defaults to on in local and dev builds and off in releases."
         );
         for key in [
             "codemode_agents",
@@ -413,7 +470,8 @@ mod tests {
     /// `ConfigFlag.ui`: what `GET /api/experimental/flag` reports.
     #[test]
     fn ui_flags() {
-        assert_eq!(UI, ["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"]);
+        // `packages/server/test/flag.test.ts` (2.7.0) "only reports allowlisted flags".
+        assert_eq!(UI, ["full_codemode", "mcp_apps", "sidebar_multi_select", "side_threads"]);
         assert!(UI.iter().all(|k| REGISTRY.iter().any(|(r, _)| r == k)));
     }
 
@@ -473,8 +531,9 @@ mod tests {
         assert_eq!(resolve_key(&[doc(json!({ key: true }))], "latest", Some("all"), key), None);
     }
 
-    /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, 2.6.4's ordinary ones and 2.6.7's
-    /// `litellm_gateways` are off in a release build unless named or turned on by a wildcard.
+    /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, 2.6.4's ordinary ones, 2.6.7's
+    /// `litellm_gateways` and 2.7.0's `tool_updates` and `side_threads` are off in a release build unless named or
+    /// turned on by a wildcard.
     #[test]
     fn the_ordinary_flags_since_2_4_3_are_off_in_releases() {
         for key in [
@@ -489,9 +548,10 @@ mod tests {
             "codemode_shell_timeout",
             "portkey",
             "bifrost",
-            "no_project",
             "sidebar_multi_select",
             "litellm_gateways",
+            "tool_updates",
+            "side_threads",
         ] {
             assert_eq!(get(&[], "latest", None, key), (false, "default"), "{key}");
             assert_eq!(get(&[], "dev", None, key), (true, "default"), "{key}");
@@ -501,10 +561,11 @@ mod tests {
     }
 
     /// `flag.test.ts` "%s defaults to on in local and dev builds, off in releases, and follows overrides and
-    /// wildcards" (2.5.1 adds `codemode_repl` and `mcp_apps`, 2.6.4 `subagent_join`).
+    /// wildcards" (2.5.1 adds `codemode_repl` and `mcp_apps`; 2.7.0 lists `codemode_agents` where 2.6.4 had
+    /// `subagent_join`, which stays here while it is still a flag; 2.7.0's two new flags behave the same).
     #[test]
     fn ordinary_flags_follow_build_defaults_overrides_and_wildcards() {
-        for key in ["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps", "subagent_join"] {
+        for key in ["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps", "codemode_agents", "subagent_join", "tool_updates", "side_threads"] {
             assert_eq!(get(&[], "local", None, key), (true, "default"));
             assert_eq!(get(&[], "dev", None, key), (true, "default"));
             assert_eq!(get(&[], "latest", None, key), (false, "default"));
@@ -526,13 +587,31 @@ mod tests {
         );
     }
 
+    /// `flag.test.ts` (2.7.0, #75956) "reads each experimental flag from the highest-priority document that sets that
+    /// key": a higher document's `experimental` block hides only the keys it sets itself (2.6.7 read every flag from
+    /// the highest-priority document that had a block at all).
     #[test]
-    fn reads_experimental_from_the_highest_priority_document_that_sets_it() {
+    fn reads_each_experimental_flag_from_the_highest_priority_document_that_sets_that_key() {
+        let entries = [
+            doc(json!({"full_codemode": true, "machines": false, "artifacts": true})),
+            doc(json!({"subagent_depth": 2, "todo": true, "artifacts": false})),
+            doc(json!({})),
+            empty_doc(),
+        ];
+        assert_eq!(get(&entries, "latest", None, "full_codemode"), (true, "config"));
+        assert_eq!(get(&entries, "latest", None, "machines"), (false, "config"));
+        assert_eq!(get(&entries, "latest", None, "todo"), (true, "config"));
+        assert_eq!(get(&entries, "latest", None, "artifacts"), (false, "config"));
+        assert_eq!(get(&entries, "latest", None, "media_blob"), (false, "default"));
+
+        let dev = [doc(json!({"machines": false})), doc(json!({"todo": true}))];
+        assert_eq!(get(&dev, "dev", None, "machines"), (false, "config"));
+        assert_eq!(get(&dev, "dev", None, "todo"), (true, "config"));
+
+        // A document without the key, or without an `experimental` block, hides nothing; `OPENCODE_FLAGS` still wins.
         let shadowed = [doc(json!({"full_codemode": true})), doc(json!({"subagent_depth": 2})), empty_doc()];
-        assert_eq!(get(&shadowed, "latest", None, "full_codemode"), (false, "default"));
-        // A document with an empty `experimental` block counts as setting it.
-        let shadowed = [doc(json!({"full_codemode": true})), doc(json!({}))];
-        assert_eq!(get(&shadowed, "latest", None, "full_codemode"), (false, "default"));
+        assert_eq!(get(&shadowed, "latest", None, "full_codemode"), (true, "config"));
+        assert_eq!(get(&shadowed, "latest", Some("-full_codemode"), "full_codemode"), (false, "env"));
     }
 
     #[test]
@@ -565,6 +644,11 @@ mod tests {
             with(every(true, Source::Config), "full_codemode", false, Source::Config)
         );
         assert_eq!(resolve(&[global, doc(json!({"all_flags": false}))], "latest", None), every(false, Source::Default));
+        // 2.7.0: a lower document's own setting for one flag survives a higher document's `all_flags`.
+        assert_eq!(
+            resolve(&[doc(json!({"full_codemode": false})), doc(json!({"all_flags": true}))], "latest", None),
+            with(every(true, Source::Config), "full_codemode", false, Source::Config)
+        );
     }
 
     /// 2.4.1 turns MCP Events on for everyone: `mcp_events` is no flag at all, whatever the environment or config say.

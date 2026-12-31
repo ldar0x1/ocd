@@ -232,7 +232,10 @@ pub fn directory_id(directory: &Path) -> String {
     hash::fast(format!("directory:{}", directory.display()))
 }
 
-// ---- scratch folders (`no_project`, 2.6.4 #71430) ------------------------------------------------
+// ---- scratch folders (`no_project`, 2.6.4 #71430; removed in 2.7.0, #75716) -----------------------
+//
+// 2.7.0 no longer makes scratch folders (`Project.scratch`, its route and the flag are gone), but the ones the
+// experiment made keep their sessions, so they still resolve to their own projects.
 
 /// The prefix of a scratch folder's project ID (`visibleProject` leaves these out).
 pub const SCRATCH_PREFIX: &str = "scratch-";
@@ -263,8 +266,8 @@ fn is_uuid_v4(name: &str) -> bool {
         })
 }
 
-/// The project ID of a scratch folder (`scratch-<uuid>`), whatever `no_project` says, so sessions made while it was on
-/// still resolve after it is turned off.
+/// The project ID of a scratch folder (`scratch-<uuid>`): sessions started with the removed `no_project` experiment
+/// each keep their own scratch folder and project.
 pub fn scratch_id(directory: &Path) -> Option<String> {
     let name = directory.file_name()?.to_str()?;
     if !is_uuid_v4(name) {
@@ -277,18 +280,6 @@ pub fn scratch_id(directory: &Path) -> Option<String> {
 /// Whether a project is a scratch folder's, which backs sessions but is no user-managed project.
 pub fn is_scratch(project_id: &str) -> bool {
     project_id.starts_with(SCRATCH_PREFIX)
-}
-
-/// `Project.scratch`: a new folder `<data>/scratch/<uuid v4>` (mode 0700), resolved. Each gets its own project, so
-/// their permissions and working roots stay apart.
-pub fn scratch(data: &Path) -> std::io::Result<PathBuf> {
-    let directory = data.join("scratch").join(uuid::Uuid::new_v4().to_string());
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&directory)?;
-    Ok(oc_util::fs::canonicalize(&directory).unwrap_or(directory))
 }
 
 pub async fn resolve(input: &Path) -> Resolved {

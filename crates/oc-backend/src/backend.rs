@@ -1450,23 +1450,6 @@ impl Backend for Engine {
         from_json(out)
     }
 
-    /// `experimental.location.scratch` (2.6.4 `LocationHandler.scratch`): the request's location must turn on
-    /// `no_project`, else a 403. Makes `<data>/scratch/<uuid>` (0700) and answers its location; a session made there
-    /// gets the folder's own `scratch-<uuid>` project, which project lists leave out.
-    async fn experimental_location_scratch(
-        &self,
-        ctx: &RequestContext,
-        _req: ExperimentalLocationScratchRequest,
-    ) -> Result<LocationPublicRef, ApiError> {
-        let loc = self.locations.get(&ctx.location.directory).await?;
-        if !oc_config::flag::enabled(&loc.location.entries, "no_project") {
-            return Err(ApiError::forbidden("No project is disabled"));
-        }
-        let directory = oc_core::project::scratch(&self.app.global.data)
-            .map_err(|e| ApiError::service_unavailable(e.to_string(), Some("location".into())))?;
-        Ok(LocationPublicRef { directory: directory.display().to_string() })
-    }
-
     // ---- credential ---------------------------------------------------------------------------
 
     async fn credential_list(&self, _ctx: &RequestContext, _req: CredentialListRequest) -> Result<Vec<CredentialEntry>, ApiError> {
@@ -2336,6 +2319,11 @@ impl Backend for Engine {
         let db = self.app.db.clone();
         let result = tokio::task::spawn_blocking(move || crate::stats::get(&db, input)).await.map_err(defect)?.map_err(defect)?;
         match result {
+            // The answer carries its range as dates (`DateTime.makeUnsafe(from)`), and one outside JavaScript's date
+            // range can't be made: upstream's defect, after the range itself was accepted and the queries ran.
+            Ok(_) if [req.from, req.to].into_iter().flatten().any(|t| t.abs() > oc_server::validate::MAX_DATE_MS) => {
+                Err(ApiError::defect("stats range is outside the date range"))
+            }
             Ok(v) => from_json(v),
             Err(_) => Err(ApiError::invalid_request("Stats range must end after it starts")),
         }

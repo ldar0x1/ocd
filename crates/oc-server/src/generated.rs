@@ -1881,6 +1881,8 @@ pub struct ConfigInfoEncodedExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_speeds: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_join: Option<bool>,
@@ -1915,9 +1917,9 @@ pub struct ConfigInfoEncodedExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_apps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_project: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_multi_select: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_threads: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_generate: Option<ConfigInfoEncodedExperimentalVideoGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5785,6 +5787,8 @@ pub struct ModelCompatibility {
     pub supports_effort_updates: Option<bool>,
     #[serde(rename = "supportsSystemUpdates", default, skip_serializing_if = "Option::is_none")]
     pub supports_system_updates: Option<bool>,
+    #[serde(rename = "supportsToolUpdates", default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_updates: Option<Vec<ModelToolUpdate>>,
     #[serde(rename = "mediaInput", default, skip_serializing_if = "Option::is_none")]
     pub media_input: Option<ModelMediaInput>,
 }
@@ -6065,6 +6069,28 @@ pub struct ModelSpeed {
     pub base: String,
     pub id: String,
     pub faster: bool,
+}
+
+/// Component schema `Model.ToolUpdate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelToolUpdate {
+    #[serde(rename = "add")]
+    Add,
+    #[serde(rename = "remove")]
+    Remove,
+    #[serde(rename = "replace")]
+    Replace,
+}
+
+impl ModelToolUpdate {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Remove => "remove",
+            Self::Replace => "replace",
+        }
+    }
 }
 
 /// Component schema `Model.Type`.
@@ -11217,8 +11243,9 @@ pub struct VoiceWebSocketTransport {
     pub r#type: LitWebsocket,
     pub url: String,
     pub token: String,
-    #[serde(rename = "expiresAt")]
-    pub expires_at: JsNumber,
+    /// When the token expires, in Unix seconds.
+    #[serde(rename = "expiresAt", serialize_with = "crate::support::ser_f64")]
+    pub expires_at: f64,
 }
 
 /// Component schema `VoiceWebSocketTransportInput`.
@@ -17140,11 +17167,6 @@ pub struct ExperimentalSpaceUnsubscribeRequest {
 pub struct ExperimentalSpaceResetRequest {
 }
 
-/// Request for `experimental.location.scratch` (`POST /api/experimental/location/scratch`).
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ExperimentalLocationScratchRequest {
-}
-
 /// Request for `shell.list` (`GET /api/shell`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShellListRequest {
@@ -17727,8 +17749,6 @@ pub enum Op {
     ExperimentalSpaceUnsubscribe,
     /// `experimental.space.reset`
     ExperimentalSpaceReset,
-    /// `experimental.location.scratch`
-    ExperimentalLocationScratch,
     /// `shell.list`
     ShellList,
     /// `shell.create`
@@ -17991,7 +18011,6 @@ pub const OPS: &[OpMeta] = &[
     OpMeta { op: Op::ExperimentalSpaceSubscribe, id: "experimental.space.subscribe", method: "POST", path: "/api/experimental/space/subscribe", route: "/api/experimental/space/subscribe", scope: Scope::G, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::ExperimentalSpaceUnsubscribe, id: "experimental.space.unsubscribe", method: "POST", path: "/api/experimental/space/unsubscribe", route: "/api/experimental/space/unsubscribe", scope: Scope::G, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::ExperimentalSpaceReset, id: "experimental.space.reset", method: "POST", path: "/api/experimental/space/reset", route: "/api/experimental/space/reset", scope: Scope::G, envelope: Envelope::NoContent, special: false },
-    OpMeta { op: Op::ExperimentalLocationScratch, id: "experimental.location.scratch", method: "POST", path: "/api/experimental/location/scratch", route: "/api/experimental/location/scratch", scope: Scope::G, envelope: Envelope::Bare, special: false },
     OpMeta { op: Op::ShellList, id: "shell.list", method: "GET", path: "/api/shell", route: "/api/shell", scope: Scope::L, envelope: Envelope::Location, special: false },
     OpMeta { op: Op::ShellCreate, id: "shell.create", method: "POST", path: "/api/shell", route: "/api/shell", scope: Scope::L, envelope: Envelope::Location, special: false },
     OpMeta { op: Op::ShellGet, id: "shell.get", method: "GET", path: "/api/shell/{id}", route: "/api/shell/{id}", scope: Scope::L, envelope: Envelope::Location, special: false },
@@ -19636,15 +19655,6 @@ pub trait Backend: Send + Sync + 'static {
         let _ = (ctx, req);
         Err(ApiError::not_implemented("experimental.space.reset"))
     }
-    /// `POST /api/experimental/location/scratch` — `experimental.location.scratch`: Create a scratch location.
-    ///
-    /// Experimental: may change without compatibility guarantees. Create a persistent working directory for a session without a project.
-    ///
-    /// Scope `G`, envelope `Bare`.
-    async fn experimental_location_scratch(&self, ctx: &RequestContext, req: ExperimentalLocationScratchRequest) -> Result<LocationPublicRef, ApiError> {
-        let _ = (ctx, req);
-        Err(ApiError::not_implemented("experimental.location.scratch"))
-    }
     /// `GET /api/shell` — `shell.list`: List running shell commands.
     ///
     /// List currently running shell commands for a location. Exited commands are not included.
@@ -21189,11 +21199,6 @@ pub(crate) async fn dispatch(
             let out = backend.experimental_space_reset(&call.ctx, req).await?;
             let () = out;
             Ok(respond::no_content())
-        }
-        Op::ExperimentalLocationScratch => {
-            let req = ExperimentalLocationScratchRequest {};
-            let out = backend.experimental_location_scratch(&call.ctx, req).await?;
-            Ok(respond::bare(&out))
         }
         Op::ShellList => {
             let req = ShellListRequest {};

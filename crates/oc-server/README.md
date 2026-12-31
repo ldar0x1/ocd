@@ -1,8 +1,9 @@
 # oc-server
 
 The opencode v2 HTTP API server, wire-compatible with `assets/openapi.json` (OpenAPI 3.1,
-214 operations, 628 component schemas; v2.6.7's document) so the upstream TypeScript client/SDK/TUI and the Rust
-TUI work unchanged. Behaviour follows `docs/spec/06-http-api.md`.
+213 operations, 629 component schemas; v2.7.0's document without its three `experimental.session.side.*`
+operations, which are not ported yet, and with the five flag keys 2.7.0 graduates while ocd still has them) so the
+upstream TypeScript client/SDK/TUI and the Rust TUI work unchanged. Behaviour follows `docs/spec/06-http-api.md`.
 
 The engine is **not** a dependency: everything it must do is expressed by the generated
 [`Backend`](src/generated.rs) trait. This crate owns the transport — routing, request decoding
@@ -56,8 +57,8 @@ server.shutdown().await;            // or server.wait().await
 
 Generated in `src/generated.rs`: **one async method per operationId** (snake_case of the dotted
 id, e.g. `session.revert.stage` → `session_revert_stage`,
-`experimental.persistentPty.read` → `experimental_persistent_pty_read`), 208 in
-total (214 operations minus 6 the server owns: `server.pair`, `server.connect`,
+`experimental.persistentPty.read` → `experimental_persistent_pty_read`), 207 in
+total (213 operations minus 6 the server owns: `server.pair`, `server.connect`,
 `pty.connect.token`, `experimental.persistentPty.connectToken`, `experimental.mcp.client.token`,
 `experimental.browser.tunnel`).
 

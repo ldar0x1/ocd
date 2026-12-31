@@ -38,6 +38,50 @@ const UNEXPORTED_PATTERNS: &[(&str, Option<&str>, &str)] = &[];
 /// The key that carries an [`UNEXPORTED_PATTERNS`] entry in the loaded document.
 const LATE_PATTERN: &str = "x-ocd-pattern";
 
+/// The key that marks a number the server decodes into a date (`DateTimeUtcFromMillis`, which the document exports as
+/// a plain `number`). From 2.7.0 (#75521) one outside JavaScript's date range fails decoding with
+/// `Invalid DateTime input`, where 2.6.7 threw later or stored it.
+const DATE_TIME: &str = "x-ocd-date-time";
+
+/// The largest time a JavaScript `Date` holds, in milliseconds either side of the epoch.
+pub const MAX_DATE_MS: f64 = 8_640_000_000_000_000.0;
+
+/// Request bodies with a date of their own, by operation and property (`session.view`'s `idle`).
+const DATE_TIME_BODIES: &[(&str, &str)] = &[("session.view", "idle")];
+
+/// Component properties that are dates beside the members of a `time` object (see [`mark_dates`]).
+const DATE_TIME_PROPERTIES: &[(&str, &str)] = &[("Session.Message.Assistant.Retry", "at")];
+
+fn mark_date(schema: Option<&mut Value>) {
+    if let Some(Value::Object(schema)) = schema
+        && schema.get("type").and_then(Value::as_str) == Some("number")
+    {
+        schema.insert(DATE_TIME.into(), Value::Bool(true));
+    }
+}
+
+/// Marks the dates of the schemas a request can carry: every member of `time` in `Session.Info` and the
+/// `Session.Message.*` schemas (a session import's `info` and `messages`; `schema/src/session.ts` and
+/// `session-message.ts` make each a `DateTimeUtcFromMillis`), and the entries of the two lists above.
+fn mark_dates(components: &mut serde_json::Map<String, Value>, bodies: &mut HashMap<String, Value>) {
+    for (name, schema) in components.iter_mut() {
+        if name != "Session.Info" && !name.starts_with("Session.Message.") {
+            continue;
+        }
+        if let Some(Value::Object(time)) = schema.pointer_mut("/properties/time/properties") {
+            for member in time.values_mut() {
+                mark_date(Some(member));
+            }
+        }
+    }
+    for (component, property) in DATE_TIME_PROPERTIES {
+        mark_date(components.get_mut(*component).and_then(|s| s.pointer_mut(&format!("/properties/{property}"))));
+    }
+    for (operation, property) in DATE_TIME_BODIES {
+        mark_date(bodies.get_mut(*operation).and_then(|s| s.pointer_mut(&format!("/properties/{property}"))));
+    }
+}
+
 static DOC: LazyLock<Doc> = LazyLock::new(|| {
     let doc: Value = serde_json::from_str(crate::OPENAPI_JSON).expect("embedded openapi.json parses");
     let mut components = doc.pointer("/components/schemas").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -65,6 +109,7 @@ static DOC: LazyLock<Doc> = LazyLock::new(|| {
             }
         }
     }
+    mark_dates(&mut components, &mut bodies);
     Doc { components, bodies }
 });
 
@@ -363,6 +408,10 @@ fn check(schema: &Value, name: Option<&str>, v: &Value, path: &mut Vec<Seg>) -> 
                 && n > m
             {
                 return Err(issue(path, format!("Expected a value less than or equal to {}", fmt(m))));
+            }
+            // `SchemaGetter.dateTimeUtcFromInput()` after the number itself decoded.
+            if schema.get(DATE_TIME).is_some() && n.abs() > MAX_DATE_MS {
+                return Err(issue(path, "Invalid DateTime input".into()));
             }
             Ok(())
         }
@@ -819,5 +868,78 @@ mod tests {
         assert_eq!(patch(json!({"agents": {"": "a/b", "x": {"model": "a/b#c"}}})), None);
         assert_eq!(patch(json!({"agents": {"": {"model": "bad"}}})), None);
         assert_eq!(patch(json!({"agents": {"x": "a/b"}})).unwrap(), "Expected object\n  at [\"agents\"][\"x\"]");
+    }
+
+    /// `schema/test/schema.test.ts` (2.7.0, #75521) "DateTimeUtcFromMillis rejects timestamps outside the DateTime
+    /// range", through the requests that carry dates: `session.view`'s `idle`, and a session import's `info` and
+    /// `messages`. Messages are the 2.7.0 binary's.
+    #[test]
+    fn dates_outside_the_date_range_fail_decoding() {
+        let view = |idle: Value| msg("session.view", json!({ "idle": idle }));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for accepted in [json!(0), json!(now), json!(8_640_000_000_000_000_i64), json!(-8_640_000_000_000_000_i64), json!(1767139200000.5)] {
+            assert_eq!(view(accepted.clone()), None, "{accepted}");
+        }
+        for rejected in [json!(8_640_000_000_000_001_i64), json!(-8_640_000_000_000_001_i64), json!(1e16), json!(-1e16), json!(1.7976931348623157e308)] {
+            assert_eq!(view(rejected.clone()).unwrap(), "Invalid DateTime input\n  at [\"idle\"]", "{rejected}");
+        }
+        for not_a_number in [json!("not-a-number"), json!("0"), json!(null), json!(true)] {
+            assert_eq!(view(not_a_number.clone()).unwrap(), "Expected number\n  at [\"idle\"]", "{not_a_number}");
+        }
+        assert_eq!(msg("session.view", json!({})).unwrap(), "Missing key\n  at [\"idle\"]");
+
+        let info = |time: Value| {
+            json!({
+                "info": {
+                    "id": "ses_000000000000aaaaaaaaaaaaaa", "projectID": "global", "cost": 0,
+                    "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                    "time": time, "location": { "directory": "/tmp" },
+                },
+                "messages": [],
+            })
+        };
+        let import = |time: Value| msg("experimental.session.import", info(time));
+        assert_eq!(import(json!({ "created": 8_640_000_000_000_000_i64, "updated": 0 })), None);
+        assert_eq!(import(json!({ "created": 0, "updated": 0, "busy": 1, "idle": 2, "viewed": 3, "archived": 4 })), None);
+        assert_eq!(
+            import(json!({ "created": 8_640_000_000_000_001_i64, "updated": 0 })).unwrap(),
+            "Invalid DateTime input\n  at [\"info\"][\"time\"][\"created\"]"
+        );
+        assert_eq!(
+            import(json!({ "created": 0, "updated": 1e16 })).unwrap(),
+            "Invalid DateTime input\n  at [\"info\"][\"time\"][\"updated\"]"
+        );
+        for member in ["busy", "idle", "viewed", "archived"] {
+            let mut time = json!({ "created": 0, "updated": 0 });
+            time[member] = json!(-1e16);
+            assert_eq!(import(time).unwrap(), format!("Invalid DateTime input\n  at [\"info\"][\"time\"][\"{member}\"]"));
+        }
+
+        let messages = |items: Vec<Value>| items_issue("Session.Message.Info", "messages", &items);
+        let user = |created: Value| json!({ "type": "user", "id": "msg_1", "text": "hi", "time": { "created": created } });
+        assert_eq!(messages(vec![user(json!(0)), user(json!(-8_640_000_000_000_000_i64))]), None);
+        assert_eq!(
+            messages(vec![user(json!(0)), user(json!(8_640_000_000_000_001_i64))]).unwrap(),
+            "Invalid DateTime input\n  at [\"messages\"][1][\"time\"][\"created\"]"
+        );
+        // Every `time` member of every message schema, and a retry's `at`, carries the mark.
+        let marked = |component: &str, pointer: &str| {
+            DOC.components.get(component).and_then(|s| s.pointer(pointer)).is_some_and(|s| s.get(DATE_TIME).is_some())
+        };
+        for (component, members) in [
+            ("Session.Info", &["created", "updated", "busy", "idle", "viewed", "archived"][..]),
+            ("Session.Message.User", &["created"]),
+            ("Session.Message.Shell", &["created", "completed"]),
+            ("Session.Message.Assistant", &["created", "firstToken", "streamed", "completed"]),
+            ("Session.Message.Assistant.Tool", &["created", "ran", "completed"]),
+            ("Session.Message.Assistant.Reasoning", &["created", "completed"]),
+        ] {
+            for member in members {
+                assert!(marked(component, &format!("/properties/time/properties/{member}")), "{component} time.{member}");
+            }
+        }
+        assert!(marked("Session.Message.Assistant.Retry", "/properties/at"));
+        // A number that is no date keeps the whole range.
+        assert!(!marked("Session.Info", "/properties/cost"));
     }
 }

@@ -1277,7 +1277,7 @@ fn v2_4_5_experimental_flag_keys() {
 /// after `codemode_vm`; the removed `litellm`, `identities` and `mcp_skills` (their features are on in every build)
 /// are dropped without a word, like any unknown key; a non-boolean new flag is dropped with a diagnostic. (2.6.4's
 /// `identity_status`, `codemode_wait` and `idle_compaction` are gone again in 2.6.7: see
-/// [`v2_6_7_experimental_flag_keys`].)
+/// [`v2_6_7_experimental_flag_keys`]; its `no_project` is gone in 2.7.0: see [`v2_7_0_experimental_flag_keys`].)
 #[test]
 fn v2_6_4_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1287,7 +1287,7 @@ fn v2_6_4_experimental_flag_keys() {
         "media_blob": true, "env_secrets": false,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"subagent_join":true,"codemode_shell_timeout":false,"portkey":true,"bifrost":false,"no_project":false,"sidebar_multi_select":true}"#;
+    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"subagent_join":true,"codemode_shell_timeout":false,"portkey":true,"bifrost":false,"sidebar_multi_select":true}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
@@ -1299,12 +1299,42 @@ fn v2_6_4_experimental_flag_keys() {
     );
     assert_eq!(
         ["bifrost", "identity_status", "no_project", "sidebar_multi_select"].map(|k| experimental.flag(k)),
-        [Some(false), None, Some(false), Some(true)]
+        [Some(false), None, None, Some(true)]
     );
     assert_eq!(["litellm", "identities", "mcp_skills", "session_tools"].map(|k| experimental.flag(k)), [None, None, None, None]);
 
-    let (encoded, d) = normalized(json!({ "experimental": { "no_project": "yes", "session_tools": 1, "portkey": true } }));
-    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "session_tools"], &["experimental", "no_project"]]));
+    let (encoded, d) = normalized(json!({ "experimental": { "session_asset": "yes", "session_tools": 1, "portkey": true } }));
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "session_tools"], &["experimental", "session_asset"]]));
+    assert_eq!(encoded["experimental"], json!({ "portkey": true }));
+}
+
+/// 2.7.0's `tool_updates` and `side_threads` are `experimental` booleans in registry order (`tool_updates` after
+/// `model_speeds`, `side_threads` after `sidebar_multi_select`); the removed `no_project` is dropped without a word,
+/// like any unknown key, whatever its value; a non-boolean new flag is dropped with a diagnostic. (The five flags
+/// 2.7.0 graduates are still keys here until their batches remove them.)
+#[test]
+fn v2_7_0_experimental_flag_keys() {
+    let (encoded, d) = normalized(json!({ "experimental": {
+        "side_threads": true, "sidebar_multi_select": false, "no_project": true, "tool_updates": false,
+        "full_codemode": true, "model_speeds": true,
+    } }));
+    assert!(d.is_empty(), "{d:?}");
+    let expected = r#"{"model_speeds":true,"tool_updates":false,"full_codemode":true,"sidebar_multi_select":false,"side_threads":true}"#;
+    assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
+    let info = Info::decode(&encoded).unwrap();
+    assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
+    let experimental = info.experimental.unwrap();
+    assert_eq!(
+        ["tool_updates", "side_threads", "no_project"].map(|k| experimental.flag(k)),
+        [Some(false), Some(true), None]
+    );
+
+    let (encoded, d) = normalized(json!({ "experimental": { "no_project": "yes", "portkey": true } }));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(encoded["experimental"], json!({ "portkey": true }));
+
+    let (encoded, d) = normalized(json!({ "experimental": { "tool_updates": "yes", "side_threads": 1, "portkey": true } }));
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "tool_updates"], &["experimental", "side_threads"]]));
     assert_eq!(encoded["experimental"], json!({ "portkey": true }));
 }
 

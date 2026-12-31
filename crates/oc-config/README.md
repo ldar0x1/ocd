@@ -137,11 +137,13 @@ agent/provider registries. It uses the functions below to do that work.
   `codemode_agents`, `machines`, `home_memory`, `project_overlay`, `opencode_api`, `mcp_skills`, `compaction_jobs`,
   `sqlite_fts`, `google_ai_plan`, `browser_stream_tunnel`),
   `resolve(entries, channel, overrides)` → per key `{enabled, source}`: `OPENCODE_FLAGS` (`key`, `-key`, `all`),
-  then `experimental.<key>` of the latest `experimental` document, then `all_flags: true` of the latest document
+  then `experimental.<key>` of the latest document that sets that key (2.7.0, #75956; before, of the latest document
+  with an `experimental` block, whatever it set), then `all_flags: true` of the latest document
   that sets it, then on only for the `local` and `dev` channels. `OPT_IN_ONLY` (`todo`) skips `all` and `all_flags`
   and is off by default on every channel; `LOCAL_ONLY` (`opencode_api`, `google_ai_plan`) is off outside `local` and
   `dev` whatever is set. `UI` (`full_codemode`) is what `GET /api/experimental/flag` reports. `schema_description(key)` is the config
-  schema's annotation.
+  schema's annotation. The registry has changed with every release since; `flag.rs`'s module documentation lists what
+  each one added and removed, up to 2.7.0's `tool_updates` and `side_threads` (and the end of `no_project`).
 - `enabled(entries, key)` with this build's channel and the process's `OPENCODE_FLAGS`; every gate in oc-core reads
   it.
 
