@@ -246,6 +246,8 @@ impl BackendApi {
             metadata: input.get("metadata").and_then(Value::as_object).cloned(),
             source: input.get("source").cloned().and_then(|s| serde_json::from_value(s).ok()),
             agent: string("agent"),
+            // Relative `read`/`edit` resources resolve against the plugin's own location (2.7.0, #75588).
+            options: oc_core::permission::AssertOptions { aliases: None, directory: Some(request.location.directory.clone()) },
         };
         match engine.app.permissions.assert(assert).await {
             Ok(()) => Ok(Value::Null),

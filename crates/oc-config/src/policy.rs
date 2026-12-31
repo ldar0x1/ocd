@@ -30,9 +30,8 @@ pub fn ignores_case(action: &str, resource: &str) -> bool {
     if windows_rest(resource) {
         return true;
     }
-    if let Some(colon) = resource.find(':').filter(|colon| *colon > 1) {
-        let (prefix, rest) = (&resource[..colon], &resource[colon + 1..]);
-        if (prefix == "local" || machine_name(prefix) || workspace_id(prefix)) && windows_rest(rest) {
+    if let Some((prefix, rest)) = split_environment(resource) {
+        if windows_rest(rest) {
             return true;
         }
         if workspace_id(prefix) {
@@ -44,6 +43,19 @@ pub fn ignores_case(action: &str, resource: &str) -> bool {
         }
     }
     host
+}
+
+/// `splitEnvironment`: a `local:`, `wrk_…:` or machine-name prefix and the rest.
+fn split_environment(resource: &str) -> Option<(&str, &str)> {
+    let colon = resource.find(':').filter(|colon| *colon > 1)?;
+    let (prefix, rest) = (&resource[..colon], &resource[colon + 1..]);
+    (prefix == "local" || machine_name(prefix) || workspace_id(prefix)).then_some((prefix, rest))
+}
+
+/// `PermissionPolicy.isWindowsEnvironmentResource` (2.7.0): a `local:`, `wrk_…:` or machine-name prefix followed by a
+/// rooted Windows or UNC path.
+pub fn is_windows_environment_resource(resource: &str) -> bool {
+    split_environment(resource).is_some_and(|(_, rest)| windows_rest(rest))
 }
 
 /// `WINDOWS_REST`: `/^(?:[A-Za-z]:[\\/]|\/\/|\\\\)/`
@@ -238,26 +250,50 @@ pub fn connect_denial<'a>(policies: &'a [Statement], id: &str) -> Option<&'a Sta
     find(policies, PolicyAction::IntegrationConnect, id).filter(|p| p.effect == PolicyEffect::Deny)
 }
 
+/// `EvaluateOptions.aliases` (2.7.0, #75588): additional forms of a resource matched alongside it, such as the absolute
+/// path of a relative file resource.
+pub type Aliases<'a> = &'a dyn Fn(&str) -> Vec<String>;
+
+/// No aliases: each resource is matched as written.
+pub fn no_aliases(_resource: &str) -> Vec<String> {
+    Vec::new()
+}
+
+/// One form of a resource a rule is matched against, with its own case rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub value: String,
+    pub ignore_case: bool,
+}
+
+/// `PermissionPolicy.candidates`: the resource and its aliases, each paired with whether its match ignores case.
+pub fn candidates(action: &str, resource: &str, aliases: Aliases) -> Vec<Candidate> {
+    std::iter::once(resource.to_string())
+        .chain(aliases(resource))
+        .map(|value| Candidate { ignore_case: ignores_case(action, &value), value })
+        .collect()
+}
+
 /// Permission evaluate hook: the first resource whose last matching `tool.use` statement denies
-/// `` `${action}:${resource}` ``; the caller turns the effect into `deny` with this message.
-/// Policies never grant.
-pub fn tool_denial<'a>(policies: &'a [Statement], action: &str, resources: &[String]) -> Option<&'a Statement> {
+/// `` `${action}:${resource}` `` (the resource or one of its aliases); the caller turns the effect into `deny` with
+/// this message. Policies never grant.
+pub fn tool_denial<'a>(policies: &'a [Statement], action: &str, resources: &[String], aliases: Aliases) -> Option<&'a Statement> {
     resources
         .iter()
-        .map(|r| {
-            let ignore_case = ignores_case(action, r);
-            let resource = format!("{action}:{r}");
-            policies.iter().rev().find(|p| p.action == PolicyAction::ToolUse && wildcard_match_case(&resource, &p.resource, ignore_case))
-        })
+        .map(|r| tool_match(policies, PolicyAction::ToolUse, action, r, aliases))
         .find(|p| p.is_some_and(|p| p.effect == PolicyEffect::Deny))
         .flatten()
 }
 
-/// The last statement for `action` matching `` `${tool}:${resource}` ``, without case where file systems ignore it.
-fn tool_match<'a>(policies: &'a [Statement], action: PolicyAction, tool: &str, resource: &str) -> Option<&'a Statement> {
-    let ignore_case = ignores_case(tool, resource);
-    let input = format!("{tool}:{resource}");
-    policies.iter().rev().find(|p| p.action == action && wildcard_match_case(&input, &p.resource, ignore_case))
+/// `matchTool`: the last statement for `action` matching `` `${tool}:${candidate}` `` for the resource or one of its
+/// aliases, each without case where its file system ignores it.
+fn tool_match<'a>(policies: &'a [Statement], action: PolicyAction, tool: &str, resource: &str, aliases: Aliases) -> Option<&'a Statement> {
+    let values: Vec<(String, bool)> =
+        candidates(tool, resource, aliases).into_iter().map(|c| (format!("{tool}:{}", c.value), c.ignore_case)).collect();
+    policies
+        .iter()
+        .rev()
+        .find(|p| p.action == action && values.iter().any(|(value, ignore_case)| wildcard_match_case(value, &p.resource, *ignore_case)))
 }
 
 /// What the managed policy decides for a permission request (`ManagedPolicy.toolPolicy`, 2.4.5 #67687).
@@ -271,13 +307,13 @@ pub enum ToolPolicy {
 
 /// `ManagedPolicy.toolPolicy`: a `tool.use` deny outranks an `experimental.tool.auto` deny. A shell command the
 /// scanner could not analyze (`metadata.reason`) needs approval unless a later broad allow lifts earlier shell denies.
-pub fn tool_policy(policies: &[Statement], action: &str, resources: &[String], unanalyzed: bool) -> Option<ToolPolicy> {
-    if let Some(denied) = tool_denial(policies, action, resources) {
+pub fn tool_policy(policies: &[Statement], action: &str, resources: &[String], unanalyzed: bool, aliases: Aliases) -> Option<ToolPolicy> {
+    if let Some(denied) = tool_denial(policies, action, resources, aliases) {
         return Some(ToolPolicy::Deny(denied.message.clone()));
     }
     let auto_denied = resources
         .iter()
-        .any(|r| tool_match(policies, PolicyAction::ExperimentalToolAuto, action, r).is_some_and(|p| p.effect == PolicyEffect::Deny));
+        .any(|r| tool_match(policies, PolicyAction::ExperimentalToolAuto, action, r, aliases).is_some_and(|p| p.effect == PolicyEffect::Deny));
     if auto_denied {
         return Some(ToolPolicy::Ask);
     }
@@ -307,12 +343,13 @@ fn opaque_shell_denied(policies: &[Statement], action: PolicyAction) -> bool {
 }
 
 /// `ManagedPolicy.saveDenied`: `experimental.permission.save` denies saving or replaying approvals for one of the
-/// request's resources or the patterns it would save.
-pub fn save_denied(policies: &[Statement], action: &str, resources: &[String], save: &[String]) -> bool {
-    resources
-        .iter()
-        .chain(save)
-        .any(|r| tool_match(policies, PolicyAction::ExperimentalPermissionSave, action, r).is_some_and(|p| p.effect == PolicyEffect::Deny))
+/// request's resources or the patterns it would save. `save` holds wildcard patterns, not resolved resources, so only
+/// the resources are matched with their aliases (2.7.0, #75588).
+pub fn save_denied(policies: &[Statement], action: &str, resources: &[String], save: &[String], aliases: Aliases) -> bool {
+    let denied = |r: &String, aliases: Aliases| {
+        tool_match(policies, PolicyAction::ExperimentalPermissionSave, action, r, aliases).is_some_and(|p| p.effect == PolicyEffect::Deny)
+    };
+    resources.iter().any(|r| denied(r, aliases)) || save.iter().any(|r| denied(r, &no_aliases))
 }
 
 /// `decodePolicy(text)` from the CLI updater.
@@ -415,9 +452,9 @@ mod tests {
             pol(PolicyAction::ToolUse, "shell:git push *", PolicyEffect::Deny),
         ])];
         let s = statements(&entries);
-        assert!(tool_denial(&s, "shell", &["git status".into()]).is_none());
-        assert!(tool_denial(&s, "shell", &["git push origin".into()]).is_some());
-        assert!(tool_denial(&s, "shell", &["ls".into()]).is_some());
+        assert!(tool_denial(&s, "shell", &["git status".into()], &no_aliases).is_none());
+        assert!(tool_denial(&s, "shell", &["git push origin".into()], &no_aliases).is_some());
+        assert!(tool_denial(&s, "shell", &["ls".into()], &no_aliases).is_some());
         assert_eq!(decision(&s, PolicyAction::ToolUse, "read:x"), PolicyEffect::Allow);
     }
 
@@ -430,8 +467,71 @@ mod tests {
             pol(PolicyAction::ToolUse, "shell:git push*", PolicyEffect::Deny),
         ])]);
         let files = cfg!(any(target_os = "macos", windows));
-        assert_eq!(tool_denial(&s, "read", &["secrets.ENV".into()]).is_some(), files);
-        assert_eq!(tool_denial(&s, "shell", &["GIT PUSH origin dev".into()]).is_some(), cfg!(windows));
+        assert_eq!(tool_denial(&s, "read", &["secrets.ENV".into()], &no_aliases).is_some(), files);
+        assert_eq!(tool_denial(&s, "shell", &["GIT PUSH origin dev".into()], &no_aliases).is_some(), cfg!(windows));
+    }
+
+    /// policy.test.ts "matches toolPolicy and saveDenied against resource aliases without aliasing save patterns"
+    /// (2.7.0, #75588).
+    #[test]
+    fn matches_tool_policy_and_save_denied_against_resource_aliases_without_aliasing_save_patterns() {
+        let aliases = |resource: &str| -> Vec<String> {
+            match resource {
+                "secret.json" => vec!["/project/secret.json".into()],
+                "public/note.md" => vec!["/project/public/note.md".into()],
+                "../other/secret.json" => vec!["/other/secret.json".into()],
+                "id_rsa" => vec!["/home/user/.ssh/id_rsa".into()],
+                "win.txt" => vec!["C:/project/win.txt".into()],
+                "*" => vec!["/project/*".into()],
+                "gpu:*" => vec!["/project/gpu:*".into()],
+                _ => vec![],
+            }
+        };
+        let one = |resource: &str| vec![resource.to_string()];
+        let statements_of = statements(&[doc(vec![
+            pol(PolicyAction::ToolUse, "edit:/project/*", PolicyEffect::Deny),
+            pol(PolicyAction::ToolUse, "edit:/project/public/*", PolicyEffect::Allow),
+            pol(PolicyAction::ToolUse, "read:*/.ssh/*", PolicyEffect::Deny),
+            pol(PolicyAction::ToolUse, "read:c:/PROJECT/win.txt", PolicyEffect::Deny),
+            pol(PolicyAction::ExperimentalToolAuto, "read:/project/secret.json", PolicyEffect::Deny),
+            pol(PolicyAction::ExperimentalToolAuto, "read:/other/secret.json", PolicyEffect::Deny),
+            pol(PolicyAction::ExperimentalPermissionSave, "edit:/project/*", PolicyEffect::Deny),
+            pol(PolicyAction::ExperimentalPermissionSave, "edit:/project/public/*", PolicyEffect::Allow),
+            pol(PolicyAction::ExperimentalPermissionSave, "edit:literal-save", PolicyEffect::Deny),
+        ])]);
+        let s = &statements_of;
+        let tool = |action: &str, resource: &str| tool_policy(s, action, &one(resource), false, &aliases);
+        assert!(matches!(tool("edit", "secret.json"), Some(ToolPolicy::Deny(_))));
+        assert_eq!(tool("edit", "public/note.md"), None);
+        assert!(matches!(tool("read", "id_rsa"), Some(ToolPolicy::Deny(_))));
+        // A Windows alias ignores case on any host.
+        assert!(matches!(tool("read", "win.txt"), Some(ToolPolicy::Deny(_))));
+        assert_eq!(tool("read", "secret.json"), Some(ToolPolicy::Ask));
+        assert_eq!(tool("read", "../other/secret.json"), Some(ToolPolicy::Ask));
+        // Without the aliases none of them matches.
+        assert_eq!(tool_policy(s, "edit", &one("secret.json"), false, &no_aliases), None);
+        let save = |resource: &str, save: &str| save_denied(s, "edit", &one(resource), &one(save), &aliases);
+        assert!(save("secret.json", "*"));
+        assert!(save("*", "*"));
+        // `save` entries stay verbatim, so wildcard patterns are not rewritten through resource aliases.
+        assert!(!save("other.md", "*"));
+        assert!(!save("other.md", "gpu:*"));
+        assert!(!save("other.md", "secret.json"));
+        assert!(save("other.md", "literal-save"));
+        assert!(!save("public/note.md", "*"));
+
+        // An organization's deny outranks a later document's allows, by either form.
+        let ordered = statements(&[
+            console(vec![pol(PolicyAction::ToolUse, "edit:/project/*", PolicyEffect::Deny)], Some("Acme")),
+            doc(vec![
+                pol(PolicyAction::ToolUse, "edit:secret.json", PolicyEffect::Allow),
+                pol(PolicyAction::ToolUse, "edit:/project/secret.json", PolicyEffect::Allow),
+            ]),
+        ]);
+        assert_eq!(
+            tool_policy(&ordered, "edit", &one("secret.json"), false, &aliases),
+            Some(ToolPolicy::Deny("Blocked by Acme's policy".into()))
+        );
     }
 
     fn plugin(resource: &str, effect: PolicyEffect) -> Statement {

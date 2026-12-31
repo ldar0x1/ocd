@@ -31,6 +31,31 @@ pub struct PermissionRequest {
     pub save: Option<Vec<String>>,
     pub metadata: Option<Metadata>,
     pub source: PermissionSource,
+    /// `AssertOptions.aliases` (2.7.0, #75588): exact alternate forms of `resources`, from a tool that resolved its
+    /// targets ([`crate::file_access::aliases`]). `None` leaves relative `read`/`edit` resources to resolve against
+    /// the session's working directory.
+    pub aliases: Option<Aliases>,
+    /// `AssertOptions.directory`: the directory relative `read`/`edit` resources resolve against when `aliases` is
+    /// omitted, for a caller that resolves against its location whatever the session's working directory (a plugin's
+    /// `ctx.permission.assert`).
+    pub directory: Option<String>,
+}
+
+/// `Permission.Aliases`: the other forms of each resource a rule may name, such as a relative file's absolute path.
+pub type Aliases = std::collections::HashMap<String, Vec<String>>;
+
+impl PermissionRequest {
+    /// The request with its resources' exact aliases.
+    pub fn with_aliases(mut self, aliases: Aliases) -> Self {
+        self.aliases = Some(aliases);
+        self
+    }
+
+    /// The request with the directory its relative `read`/`edit` resources resolve against.
+    pub fn in_directory(mut self, directory: &std::path::Path) -> Self {
+        self.directory = Some(directory.to_string_lossy().into_owned());
+        self
+    }
 }
 
 /// `Permission.assert` failures.

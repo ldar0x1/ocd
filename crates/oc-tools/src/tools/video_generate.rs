@@ -278,7 +278,7 @@ impl Tool for VideoGenerateTool {
         if let Some(target) = &target {
             file_access::authorize_external(&ctx, &[target], None).await.map_err(|e| e.into_tool_error(LEAF))?;
             ctx.host
-                .ask_permission(ctx.permission("edit", vec![target.resource.clone()], Some(vec!["*".into()]), None))
+                .ask_permission(ctx.permission("edit", vec![target.resource.clone()], Some(vec!["*".into()]), None).with_aliases(file_access::aliases(&[target])))
                 .await
                 .map_err(|e| e.into_tool_error(LEAF))?;
         }

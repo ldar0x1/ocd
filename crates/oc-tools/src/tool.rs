@@ -327,6 +327,8 @@ impl ToolContext {
             save,
             metadata,
             source: self.permission_source(),
+            aliases: None,
+            directory: None,
         }
     }
 }

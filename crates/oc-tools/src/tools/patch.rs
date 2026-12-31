@@ -300,7 +300,7 @@ impl PatchTool {
                 save.push(always);
             }
         }
-        super::assert(ctx, "edit", resources, Some(save), Some(metadata)).await.map_err(super::perm("Unable to apply patch"))?;
+        super::assert_targets(ctx, "edit", &targets, resources, Some(save), Some(metadata)).await.map_err(super::perm("Unable to apply patch"))?;
 
         let fail = |operation: String, error: FileError, applied: &Vec<Applied>| {
             let completed = applied.iter().map(|a| a.resource.as_str()).collect::<Vec<_>>().join(", ");

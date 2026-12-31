@@ -876,7 +876,7 @@ async fn reroot(ctx: &ToolContext, input: &str, requested: &Target) -> Vec<Strin
     if std::fs::metadata(&target.absolute).is_err() {
         return Vec::new();
     }
-    let request = ctx.permission("read", vec![target.resource.clone()], Some(vec!["*".into()]), None);
+    let request = ctx.permission("read", vec![target.resource.clone()], Some(vec!["*".into()]), None).with_aliases(file_access::aliases(&[&target]));
     if !ctx.host.permission_allows(request).await {
         return Vec::new();
     }
@@ -1218,7 +1218,8 @@ impl ReadTool {
         };
         let (resources, save) = skill.approval();
         super::assert(ctx, "skill", resources, Some(save), None).await.map_err(super::perm(leaf.clone()))?;
-        super::assert(ctx, "read", vec![parsed.uri.clone()], Some(vec!["*".into()]), None).await.map_err(super::perm(leaf))?;
+        // A skill address is no path: it has no aliases.
+        super::assert_targets(ctx, "read", &[], vec![parsed.uri.clone()], Some(vec!["*".into()]), None).await.map_err(super::perm(leaf))?;
         // Only the requested file is loaded (an MCP skill's files load on demand); the rest stay empty, which is enough
         // for directory listings.
         let requested = parsed.target.trim_start_matches('/');

@@ -97,6 +97,24 @@ impl CoreHost {
         Ok(())
     }
 
+    /// A tool's permission request as the service takes it. A tool that resolved its targets names their aliases;
+    /// otherwise relative `read`/`edit` resources resolve against the session's own working directory when it has one
+    /// on this server (`Environment.CurrentWorkingDirectory`), else its location's (2.7.0, #75588).
+    fn assert_input(&self, r: PermissionRequest) -> AssertInput {
+        let cwd = self.environments.as_ref().and_then(|e| e.cwd.as_ref()).filter(|cwd| cwd.is_local()).map(|cwd| cwd.absolute.clone());
+        AssertInput {
+            id: None,
+            session_id: r.session_id,
+            action: r.action,
+            resources: r.resources,
+            save: r.save,
+            metadata: r.metadata,
+            source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
+            agent: r.agent,
+            options: crate::permission::AssertOptions { aliases: r.aliases, directory: r.directory.or(cwd) },
+        }
+    }
+
     /// The MCP skills of the session's Location, while `mcp_skills` is on.
     fn mcp_skills(&self) -> Option<Arc<crate::mcp_skills::McpSkills>> {
         crate::mcp_skills::active(&self.app.plugins, self.location.as_deref()?)
@@ -142,16 +160,7 @@ impl ToolHost for CoreHost {
     }
 
     async fn check_permission(&self, r: PermissionRequest) -> Result<(), PermissionError> {
-        let input = AssertInput {
-            id: None,
-            session_id: r.session_id,
-            action: r.action,
-            resources: r.resources,
-            save: r.save,
-            metadata: r.metadata,
-            source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
-            agent: r.agent,
-        };
+        let input = self.assert_input(r);
         self.app.permissions.assert_not_denied(input).await.map_err(|e| match e {
             CoreError::Declined => PermissionError::Declined,
             CoreError::Cancelled => PermissionError::LocationClosed,
@@ -165,30 +174,12 @@ impl ToolHost for CoreHost {
     }
 
     async fn permission_allows(&self, r: PermissionRequest) -> bool {
-        let input = AssertInput {
-            id: None,
-            session_id: r.session_id,
-            action: r.action,
-            resources: r.resources,
-            save: r.save,
-            metadata: r.metadata,
-            source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
-            agent: r.agent,
-        };
+        let input = self.assert_input(r);
         self.app.permissions.allows(input).await
     }
 
     async fn ask_permission(&self, r: PermissionRequest) -> Result<(), PermissionError> {
-        let input = AssertInput {
-            id: None,
-            session_id: r.session_id,
-            action: r.action,
-            resources: r.resources,
-            save: r.save,
-            metadata: r.metadata,
-            source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
-            agent: r.agent,
-        };
+        let input = self.assert_input(r);
         // A running step still borrows its location after a reload: only a new prompt needs the location open.
         let location_closed = self.location_closed.clone();
         let closed = move || location_closed.as_ref().is_some_and(|closed| closed());

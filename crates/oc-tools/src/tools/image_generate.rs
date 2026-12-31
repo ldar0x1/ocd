@@ -274,7 +274,8 @@ async fn save(host: &Arc<dyn ToolHost>, ctx: &ToolContext, target: Option<&Targe
     {
         let actual = file_access::resolve(ctx, &file.to_string_lossy(), Some(Kind::File));
         let replaces = tokio::fs::metadata(file).await.is_ok();
-        let request = ctx.permission("edit", vec![actual.resource], None, None);
+        let aliases = file_access::aliases(&[&actual]);
+        let request = ctx.permission("edit", vec![actual.resource], None, None).with_aliases(aliases);
         let result = if replaces {
             host.ask_permission(crate::host::PermissionRequest { save: Some(vec!["*".into()]), ..request }).await
         } else {
@@ -454,7 +455,7 @@ impl Tool for ImageGenerateTool {
         if let Some(target) = &target {
             file_access::authorize_external(&ctx, &[target], None).await.map_err(|e| e.into_tool_error(LEAF))?;
             ctx.host
-                .ask_permission(ctx.permission("edit", vec![target.resource.clone()], Some(vec!["*".into()]), None))
+                .ask_permission(ctx.permission("edit", vec![target.resource.clone()], Some(vec!["*".into()]), None).with_aliases(file_access::aliases(&[target])))
                 .await
                 .map_err(|e| e.into_tool_error(LEAF))?;
         }

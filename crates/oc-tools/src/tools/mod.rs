@@ -51,6 +51,20 @@ pub(crate) async fn assert(
     ctx.host.ask_permission(ctx.permission(action, resources, save, metadata)).await
 }
 
+/// [`assert`] for resolved file targets: rules that name a target's absolute path match its relative resource
+/// (`{ aliases: FileAccess.aliases(targets) }`, 2.7.0 #75588).
+pub(crate) async fn assert_targets(
+    ctx: &ToolContext,
+    action: &str,
+    targets: &[&crate::file_access::Target],
+    resources: Vec<String>,
+    save: Option<Vec<String>>,
+    metadata: Option<oc_schema::Metadata>,
+) -> Result<(), PermissionError> {
+    let request = ctx.permission(action, resources, save, metadata).with_aliases(crate::file_access::aliases(targets));
+    ctx.host.ask_permission(request).await
+}
+
 pub(crate) fn perm(leaf: impl Into<String>) -> impl FnOnce(PermissionError) -> ToolError {
     let leaf = leaf.into();
     move |error| error.into_tool_error(leaf)

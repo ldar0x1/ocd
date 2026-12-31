@@ -416,9 +416,10 @@ impl EditTool {
         let replace_all = input.replace_all == Some(true);
         let replaced = apply_planned(source, &planned, replace_all);
         let preview = (replacements > 0 && (replacements == 1 || replace_all)).then(|| file_diff(&target.resource, source, &replaced, "modified"));
-        super::assert(
+        super::assert_targets(
             ctx,
             "edit",
+            &[&target],
             vec![target.resource.clone()],
             Some(vec![file_access::always(&target)]),
             preview.map(|p| meta(vec![("files", json!([p.to_json()]))])),
@@ -427,7 +428,8 @@ impl EditTool {
         .map_err(super::perm(leaf.clone()))?;
         if replacements == 0 {
             // The hint shows file contents, so only when reading this file is already allowed.
-            let readable = ctx.host.permission_allows(ctx.permission("read", vec![target.resource.clone()], Some(vec!["*".into()]), None)).await;
+            let request = ctx.permission("read", vec![target.resource.clone()], Some(vec!["*".into()]), None).with_aliases(file_access::aliases(&[&target]));
+            let readable = ctx.host.permission_allows(request).await;
             let hint = if readable { miss_hint(source, &input.old_string, &input.new_string) } else { None };
             return Err(ToolError::new(format!(
                 "Could not find oldString in {}. It must match exactly, including whitespace and indentation.{}",

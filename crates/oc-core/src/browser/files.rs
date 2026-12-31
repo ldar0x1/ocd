@@ -252,7 +252,8 @@ pub async fn authorize(ctx: &oc_tools::ToolContext, action: &str, paths: &[PathB
         })
         .collect();
     let save = if !outside.is_empty() || resources.iter().any(|r| r.contains(['*', '?'])) { vec![] } else { resources.clone() };
-    let request = ctx.permission(action, resources, Some(save), Some(metadata()));
+    // The plugin host resolves relative resources against its location (`{ directory: location.directory }`, 2.7.0).
+    let request = ctx.permission(action, resources, Some(save), Some(metadata())).in_directory(&ctx.directory);
     ctx.host.ask_permission(request).await.map_err(permission_error)
 }
 

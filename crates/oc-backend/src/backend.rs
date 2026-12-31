@@ -1320,6 +1320,7 @@ impl Backend for Engine {
                 metadata: Some(metadata),
                 source: None,
                 agent: None,
+                options: Default::default(),
             })
             .await?;
         }
@@ -1355,6 +1356,7 @@ impl Backend for Engine {
             metadata: Some(serde_json::Map::from_iter([("input".to_string(), args.clone()), ("app".to_string(), json!(true))])),
             source: None,
             agent: None,
+            options: Default::default(),
         })
         .await?;
         match m.call_tool(&tool.server, &tool.name, Some(args), Some(&session_id)).await {
@@ -1615,6 +1617,7 @@ impl Backend for Engine {
             metadata: b.metadata.map(conv).transpose()?,
             source: b.source.map(conv).transpose()?,
             agent: b.agent,
+            options: Default::default(),
         };
         let (id, effect) = self.app.permissions.ask(input).await.map_err(|e| {
             let message = e.to_string();
@@ -1657,7 +1660,11 @@ impl Backend for Engine {
             .permissions
             .reply(&req.request_id, reply, req.body.message)
             .await
-            .map_err(|_| ApiError::permission_not_found(&req.request_id))
+            .map_err(|error| match error {
+                oc_core::permission::ReplyError::NotFound(_) => ApiError::permission_not_found(&req.request_id),
+                // The reply is out and the tool released; only saving the "Allow always" rules failed.
+                oc_core::permission::ReplyError::Save(message) => defect(message),
+            })
     }
 
     // ---- filesystem ---------------------------------------------------------------------------

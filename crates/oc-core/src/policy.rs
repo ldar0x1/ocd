@@ -107,19 +107,19 @@ mod tests {
     /// before the evaluate hooks, through `ManagedPolicy.toolPolicy`.
     #[test]
     fn denies_tool_use_with_the_statement_message() {
-        use oc_config::policy::{tool_policy, ToolPolicy};
+        use oc_config::policy::{no_aliases, tool_policy, ToolPolicy};
         let entries = vec![doc(
             json!([{ "action": "tool.use", "resource": "shell:rm *", "effect": "deny" }]),
         )];
         let statements = statements(&entries);
         let resources = |r: &[&str]| r.iter().map(|r| r.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            tool_policy(&statements, "shell", &resources(&["ls", "rm -rf x"]), false),
+            tool_policy(&statements, "shell", &resources(&["ls", "rm -rf x"]), false, &no_aliases),
             Some(ToolPolicy::Deny("Blocked by configuration policy".into()))
         );
-        assert_eq!(tool_policy(&statements, "shell", &resources(&["ls"]), false), None);
+        assert_eq!(tool_policy(&statements, "shell", &resources(&["ls"]), false, &no_aliases), None);
         // An unanalyzable shell command asks while a shell deny exists.
-        assert_eq!(tool_policy(&statements, "shell", &resources(&["eval $CMD"]), true), Some(ToolPolicy::Ask));
+        assert_eq!(tool_policy(&statements, "shell", &resources(&["eval $CMD"]), true, &no_aliases), Some(ToolPolicy::Ask));
     }
 
     #[test]

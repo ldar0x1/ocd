@@ -69,8 +69,12 @@ impl BunHost {
         }
     }
 
-    async fn ask(&self, action: &str, resource: &str, metadata: Option<oc_schema::Metadata>) -> Result<(), HostValue> {
-        let request = self.ctx.permission(action, vec![resource.to_string()], Some(vec!["*".into()]), metadata);
+    /// Asks `action` for a resolved target; a rule naming its absolute path matches its relative resource (2.7.0).
+    async fn ask(&self, action: &str, target: &Target, metadata: Option<oc_schema::Metadata>) -> Result<(), HostValue> {
+        let request = self
+            .ctx
+            .permission(action, vec![target.resource.clone()], Some(vec!["*".into()]), metadata)
+            .with_aliases(file_access::aliases(&[target]));
         self.ctx.host.ask_permission(request).await.map_err(|e| self.permission(e))
     }
 
@@ -372,7 +376,7 @@ async fn remove(host: &BunHost, handle: &Handle) -> Outcome {
     if meta.is_dir() {
         return Err(node_error(&FileError::WrongKind("directory".into()), "unlink", &handle.name));
     }
-    host.ask("edit", &target.resource, None).await?;
+    host.ask("edit", &target, None).await?;
     file_mutation::remove(&target.absolute).map_err(|e| node_error(&e, "unlink", &handle.name))?;
     host.ctx.host.files_changed(&host.ctx.session_id, std::slice::from_ref(&target.absolute)).await;
     // Removing a file builds no diff, so the change is recorded without counts.
@@ -471,7 +475,7 @@ async fn put(host: &BunHost, to: &Dest, bytes: Vec<u8>, options: Put) -> Outcome
         m.insert("files".into(), Value::Array(vec![p.to_json()]));
         m
     });
-    host.ask("edit", &target.resource, metadata).await?;
+    host.ask("edit", &target, metadata).await?;
     let written = if options.append { append(&target.absolute, &bytes) } else { file_mutation::write_bytes(&target.absolute, &bytes) };
     written.map_err(|e| node_error(&e, "open", &name))?;
     host.ctx.host.files_changed(&host.ctx.session_id, std::slice::from_ref(&target.absolute)).await;
@@ -743,7 +747,7 @@ async fn glob(host: &BunHost, given: &str, cwd: &str, dot: bool) -> Result<Vec<E
     host.external(&target).await?;
     let mut metadata = oc_schema::Metadata::new();
     metadata.insert("root".into(), Value::String(cwd.to_string()));
-    host.ask("read", &target.resource, Some(metadata)).await?;
+    host.ask("read", &target, Some(metadata)).await?;
     let root = target.absolute.clone();
     let Some(wild) = wild else {
         let Some(kind) = kind_of(&root) else { return Ok(Vec::new()) };

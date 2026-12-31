@@ -195,12 +195,12 @@ impl Tool for MachineTransferTool {
         }
         file_access::authorize_external(&ctx, &[&source, &target], None).await.map_err(super::perm(leaf.clone()))?;
         let perm = super::perm(leaf.clone());
-        super::assert(&ctx, "read", vec![source.resource.clone()], Some(vec![file_access::always(&source)]), None).await.map_err(perm)?;
-        super::assert(&ctx, "edit", vec![target.resource.clone()], Some(vec![file_access::always(&target)]), None)
+        super::assert_targets(&ctx, "read", &[&source], vec![source.resource.clone()], Some(vec![file_access::always(&source)]), None).await.map_err(perm)?;
+        super::assert_targets(&ctx, "edit", &[&target], vec![target.resource.clone()], Some(vec![file_access::always(&target)]), None)
             .await
             .map_err(super::perm(leaf.clone()))?;
         if self.remove {
-            super::assert(&ctx, "edit", vec![source.resource.clone()], Some(vec![file_access::always(&source)]), None)
+            super::assert_targets(&ctx, "edit", &[&source], vec![source.resource.clone()], Some(vec![file_access::always(&source)]), None)
                 .await
                 .map_err(super::perm(leaf.clone()))?;
         }

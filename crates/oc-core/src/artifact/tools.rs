@@ -362,7 +362,8 @@ async fn authorize(ctx: &ToolContext, folder: &FileTarget, targets: &[FileTarget
         targets.iter().map(|t| t.resource.clone()).collect(),
         Some(vec![file_access::always(folder)]),
         None,
-    );
+    )
+    .with_aliases(file_access::aliases(&targets.iter().collect::<Vec<_>>()));
     ctx.host.ask_permission(request).await?;
     Ok(())
 }

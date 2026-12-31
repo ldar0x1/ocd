@@ -230,6 +230,9 @@ fn assert_input(
         metadata,
         source: invocation.map(|i| i.source.clone()),
         agent: Some(invocation.map(|i| i.agent.clone()).unwrap_or_else(|| agent.to_string())),
+        // `resources` holds wildcard rule patterns (not concrete file paths), so they stay verbatim, without path
+        // aliases (2.7.0, #75588).
+        options: crate::permission::AssertOptions::verbatim(),
     }
 }
 

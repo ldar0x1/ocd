@@ -121,6 +121,12 @@ fn escape_reserved(relative: String) -> String {
     relative
 }
 
+/// `formatPath`: a path as a permission resource writes it: `/` separators on Windows, and as it is elsewhere, where
+/// a backslash is part of a name.
+fn format_path(value: &str) -> String {
+    if cfg!(windows) { util::slash(value) } else { value.to_string() }
+}
+
 /// `FileAccess.resolve({path, kind?})`.
 pub fn resolve(ctx: &ToolContext, path: &str, kind: Option<Kind>) -> Target {
     resolve_in(&ctx.directory, &ctx.worktree, &ctx.global.home, path, kind)
@@ -197,6 +203,19 @@ pub fn always(target: &Target) -> String {
         Some(machine) => oc_machine::path::format(&machine.id, "*"),
         None => "*".into(),
     }
+}
+
+/// `FileAccess.aliases` (2.7.0, #75588): the absolute path of each target on this server whose permission resource is
+/// relative, as resources are written (`/` separators), so a rule naming the absolute path matches the request.
+pub fn aliases(targets: &[&Target]) -> crate::host::Aliases {
+    targets
+        .iter()
+        .filter(|target| target.machine.is_none())
+        .filter_map(|target| {
+            let formatted = format_path(&target.absolute.to_string_lossy());
+            (formatted != target.resource).then(|| (target.resource.clone(), vec![formatted]))
+        })
+        .collect()
 }
 
 /// `FileAccess.parent`: the parent directory of a target, for resolving sibling paths in the same environment.
@@ -381,7 +400,8 @@ pub async fn authorize_read_at(ctx: &ToolContext, file: &str, sibling_of: Option
     if !sibling {
         authorize_external(ctx, &[&target], None).await?;
     }
-    ctx.host.ask_permission(ctx.permission("read", vec![target.resource.clone()], Some(vec![always(&target)]), None)).await?;
+    let request = ctx.permission("read", vec![target.resource.clone()], Some(vec![always(&target)]), None).with_aliases(aliases(&[&target]));
+    ctx.host.ask_permission(request).await?;
     Ok(target)
 }
 
@@ -415,7 +435,7 @@ pub async fn authorize_read(ctx: &ToolContext, file: &str, sibling_of: Option<&T
         authorize_external(ctx, &[&target], None).await?;
     }
     ctx.host
-        .ask_permission(ctx.permission("read", vec![target.resource.clone()], Some(vec!["*".into()]), None))
+        .ask_permission(ctx.permission("read", vec![target.resource.clone()], Some(vec!["*".into()]), None).with_aliases(aliases(&[&target])))
         .await?;
     Ok(target)
 }
@@ -449,6 +469,31 @@ mod tests {
         let refused = Failed { message: "EACCES".into(), machine: false }.into_tool_error("Unable to read gpu:/x");
         let session = refused.to_session_error();
         assert_eq!((session.kind.as_str(), session.message.as_str()), ("tool.execution", "Unable to read gpu:/x"));
+    }
+
+    /// permission.test.ts "resolves local POSIX paths through FileAccess when machines is off" (2.7.0, #75588): a
+    /// file inside the project is asked for by its relative resource, with its absolute path as the alias a rule or a
+    /// managed policy naming the absolute path matches.
+    #[cfg(unix)]
+    #[test]
+    fn aliases_are_the_absolute_paths_of_relative_resources() {
+        let resolve = |path: &str| resolve_in(Path::new("/project"), Path::new("/project"), Path::new("/home/me"), path, Some(Kind::File));
+        let paths = ["src/a.ts", "gpu:/work/a", "gpu:~/a", "gpu:C:/a", "gpu:*", "__proto__", "./gpu:/work/a", "wrk_other:C:/a", "C:/secret.json", "*", "*.env"];
+        for raw in paths {
+            let target = resolve(raw);
+            let found = aliases(&[&target]);
+            assert_eq!(found.get(&target.resource), Some(&vec![format!("/project/{}", raw.trim_start_matches("./"))]), "{raw}");
+        }
+        // A file outside the project is asked for by its absolute path already.
+        let outside = resolve("/etc/hosts");
+        assert_eq!(outside.resource, "/etc/hosts");
+        assert!(aliases(&[&outside]).is_empty());
+        // Several targets, each under its own resource.
+        let (a, b) = (resolve("a.txt"), resolve("sub/b.txt"));
+        let both = aliases(&[&a, &b, &outside]);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both["sub/b.txt"], vec!["/project/sub/b.txt".to_string()]);
+        assert!(aliases(&[]).is_empty());
     }
 
     /// `machine-path.test.ts`: only text the model typed, on this server's own Location, can name an environment.

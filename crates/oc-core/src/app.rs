@@ -98,18 +98,29 @@ impl PermissionContext for PermCtx {
             .unwrap_or_default()
     }
 
-    fn save(&self, session_id: &str, action: &str, resources: &[String]) {
-        let Some(project) = self.project_of(Some(session_id)) else { return };
+    fn save(&self, session_id: &str, action: &str, resources: &[String]) -> Result<(), String> {
+        let Some(project) = self.project_of(Some(session_id)) else { return Ok(()) };
         let now = oc_schema::id::now_ms() as i64;
-        let _ = self.db.with(|c| {
-            for r in resources {
-                c.execute(
-                    "INSERT INTO permission (id, project_id, action, resource, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    params![oc_schema::id::permission_saved(), project, action, r, now, now],
-                )?;
-            }
-            Ok(())
-        });
+        self.db
+            .with(|c| {
+                for r in resources {
+                    c.execute(
+                        "INSERT INTO permission (id, project_id, action, resource, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                        params![oc_schema::id::permission_saved(), project, action, r, now, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// The session's location: its directory, and whether a resource there may name another environment (`machines`
+    /// on, on this server's own Location).
+    fn location(&self, session_id: &str) -> Option<crate::permission::PermissionLocation> {
+        let session = self.db.session_get(session_id).ok().flatten()?;
+        let cross_environment = session.location.workspace_id.is_none()
+            && self.plugins.entries(&session.location.directory).is_some_and(|entries| oc_config::flag::enabled(&entries, "machines"));
+        Some(crate::permission::PermissionLocation { directory: session.location.directory, windows: cfg!(windows), cross_environment })
     }
 
     fn evaluate_hook(&self, session_id: &str, event: Value) -> futures::future::BoxFuture<'static, Value> {

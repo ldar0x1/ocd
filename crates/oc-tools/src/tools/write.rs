@@ -69,9 +69,10 @@ impl Tool for WriteTool {
             &next.text,
             if current.is_some() { "modified" } else { "added" },
         );
-        super::assert(
+        super::assert_targets(
             &ctx,
             "edit",
+            &[&target],
             vec![target.resource.clone()],
             Some(vec![file_access::always(&target)]),
             Some(meta(vec![("files", json!([preview.to_json()]))])),

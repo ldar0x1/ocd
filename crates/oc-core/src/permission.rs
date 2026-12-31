@@ -12,36 +12,125 @@ use oc_schema::types::{Effect, PermissionRule, Ruleset};
 
 use crate::wildcard;
 
+use oc_config::policy::{candidates, no_aliases};
 pub use oc_config::policy::{ignores_case, PATH_ACTIONS};
 pub use oc_tools::policy::{matches_action, EXPLICIT_ACTIONS};
 
 pub fn evaluate(action: &str, resource: &str, rules: &[PermissionRule]) -> PermissionRule {
-    let ignore_case = ignores_case(action, resource);
-    rules
-        .iter()
-        .rev()
-        .find(|r| matches_action(r, action) && wildcard::matches_case(resource, &r.resource, ignore_case))
+    evaluate_with(action, resource, rules, &no_aliases)
+}
+
+/// `matchLast`: the last rule for `action` that matches the resource or one of its aliases, each by its own case rule.
+fn match_last<'a>(rules: &'a [PermissionRule], action: &str, resource: &str, aliases: oc_config::policy::Aliases) -> Option<&'a PermissionRule> {
+    let values = candidates(action, resource, aliases);
+    rules.iter().rev().find(|r| {
+        matches_action(r, action) && values.iter().any(|c| wildcard::matches_case(&c.value, &r.resource, c.ignore_case))
+    })
+}
+
+/// [`evaluate`] with the resource's aliases (2.7.0, #75588): a rule that names the absolute path of a relative file
+/// resource matches it too.
+pub fn evaluate_with(action: &str, resource: &str, rules: &[PermissionRule], aliases: oc_config::policy::Aliases) -> PermissionRule {
+    match_last(rules, action, resource, aliases)
         .cloned()
         .unwrap_or(PermissionRule { action: action.into(), resource: "*".into(), effect: Effect::Ask })
 }
 
 /// `PermissionPolicy.evaluate(fallback(fromRules(base), fromRules(saved)), …)`: saved approvals settle only an `ask`.
-fn fallback(action: &str, resource: &str, base: &[PermissionRule], saved: &[PermissionRule]) -> PermissionRule {
-    let matching = |rules: &[PermissionRule]| {
-        let ignore_case = ignores_case(action, resource);
-        rules
-            .iter()
-            .rev()
-            .find(|r| matches_action(r, action) && wildcard::matches_case(resource, &r.resource, ignore_case))
-            .cloned()
-    };
-    let primary = matching(base);
+fn fallback(action: &str, resource: &str, base: &[PermissionRule], saved: &[PermissionRule], aliases: oc_config::policy::Aliases) -> PermissionRule {
+    let primary = match_last(base, action, resource, aliases).cloned();
     if let Some(rule) = primary.as_ref().filter(|r| r.effect != Effect::Ask) {
         return rule.clone();
     }
-    matching(saved)
+    match_last(saved, action, resource, aliases)
+        .cloned()
         .or(primary)
         .unwrap_or(PermissionRule { action: action.into(), resource: "*".into(), effect: Effect::Ask })
+}
+
+/// `Permission.Aliases`: exact alternate forms for the resources of one request.
+pub type Aliases = HashMap<String, Vec<String>>;
+
+/// `Permission.AssertOptions` (2.7.0, #75588).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AssertOptions {
+    /// Exact alternate forms for `resources`; when omitted, relative `read`/`edit` resources resolve lexically.
+    pub aliases: Option<Aliases>,
+    /// Base directory for resolving relative `read`/`edit` resources when `aliases` is omitted: the session's own
+    /// working directory when it has one here, else its location's.
+    pub directory: Option<String>,
+}
+
+impl AssertOptions {
+    /// No aliases at all: the resources are patterns or addresses, not file paths.
+    pub fn verbatim() -> Self {
+        AssertOptions { aliases: Some(Aliases::new()), directory: None }
+    }
+}
+
+/// Where a session's relative `read`/`edit` resources resolve when a request names no directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermissionLocation {
+    /// The location's directory.
+    pub directory: String,
+    /// Its path rules are Windows'.
+    pub windows: bool,
+    /// `machines` is on and the location is this server's own, so a resource may name another environment.
+    pub cross_environment: bool,
+}
+
+/// The aliases of one request's resources, kept with a pending request for when it is evaluated again.
+#[derive(Debug, Clone, PartialEq)]
+enum Resolved {
+    Exact(Arc<Aliases>),
+    Path { windows: bool, directory: String, cross_environment: bool },
+}
+
+impl Resolved {
+    fn of(&self, resource: &str) -> Vec<String> {
+        match self {
+            Resolved::Exact(aliases) => aliases.get(resource).cloned().unwrap_or_default(),
+            Resolved::Path { windows, directory, cross_environment } => {
+                path_alias(*windows, directory, *cross_environment, resource).into_iter().collect()
+            }
+        }
+    }
+}
+
+fn aliases_of<'a>(resolved: &'a Option<Resolved>) -> impl Fn(&str) -> Vec<String> + 'a {
+    move |resource| resolved.as_ref().map(|r| r.of(resource)).unwrap_or_default()
+}
+
+/// `URI_SCHEME`: `/^[A-Za-z][A-Za-z0-9+.-]*:\/\//`
+fn uri_scheme(resource: &str) -> bool {
+    let Some(end) = resource.find("://") else { return false };
+    let scheme = &resource[..end];
+    scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+/// `pathAliases` (2.7.0, #75588): the absolute form of a relative `read`/`edit` resource, as `FileAccess.resolve`
+/// formats it (`/` separators on Windows), for callers that pass no exact aliases. Nothing for an empty resource, a
+/// pattern that matches everything, a URI, an absolute or drive-relative path, or, where a resource may name another
+/// environment, an environment path. The request keeps its relative resource.
+pub fn path_alias(windows: bool, directory: &str, cross_environment: bool, resource: &str) -> Option<String> {
+    let rules = oc_machine::path::Rules { windows };
+    if resource.is_empty()
+        || oc_tools::policy::is_universal_pattern(resource)
+        || uri_scheme(resource)
+        || rules.is_absolute(resource)
+        || (windows && rules.root_len(resource) == 2)
+    {
+        return None;
+    }
+    if cross_environment
+        && (oc_machine::path::parse(resource).is_some() || oc_config::policy::is_windows_environment_resource(resource))
+    {
+        return None;
+    }
+    let resolved = rules.resolve(directory, resource);
+    let formatted = if windows { resolved.replace('\\', "/") } else { resolved };
+    (formatted != resource).then_some(formatted)
 }
 
 pub fn merge(sets: &[&[PermissionRule]]) -> Ruleset {
@@ -162,6 +251,17 @@ pub enum PermissionError {
     Cancelled,
 }
 
+/// Why a reply failed.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ReplyError {
+    /// `Permission.NotFoundError`: no pending request has this ID (it was answered, or never asked).
+    #[error("Permission request not found: {0}")]
+    NotFound(String),
+    /// The "Allow always" rules could not be saved; the request is settled and its tool released.
+    #[error("{0}")]
+    Save(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct AssertInput {
     pub id: Option<String>,
@@ -172,6 +272,8 @@ pub struct AssertInput {
     pub metadata: Option<serde_json::Map<String, Value>>,
     pub source: Option<Source>,
     pub agent: Option<String>,
+    /// `AssertOptions`: how the resources' aliases are found.
+    pub options: AssertOptions,
 }
 
 /// What the permission service needs from the rest of core.
@@ -180,8 +282,14 @@ pub trait PermissionContext: Send + Sync {
     fn configured(&self, session_id: &str, agent: Option<&str>) -> Option<Ruleset>;
     /// Saved "always" rules for the project of `session_id`.
     fn saved(&self, session_id: &str) -> Vec<PermissionRule>;
-    /// Save "always" rules for the project of `session_id`.
-    fn save(&self, session_id: &str, action: &str, resources: &[String]);
+    /// Save "always" rules for the project of `session_id`. A failure is the reply's failure; the waiting tool is
+    /// released all the same (2.7.0, #75987).
+    fn save(&self, session_id: &str, action: &str, resources: &[String]) -> Result<(), String>;
+    /// The session's location, for resolving its relative `read`/`edit` resources (2.7.0, #75588). `None` leaves a
+    /// request without a directory of its own with no aliases.
+    fn location(&self, _session_id: &str) -> Option<PermissionLocation> {
+        None
+    }
     fn publish(&self, kind: &str, data: Value);
     /// [`PermissionContext::publish`] from a given location's permission service, for a session that may already be
     /// gone or have moved away.
@@ -203,7 +311,19 @@ pub trait PermissionContext: Send + Sync {
 struct Pending {
     request: Request,
     agent: Option<String>,
+    /// The patterns the caller asked to save; the request's own may have been dropped by
+    /// `experimental.permission.save`, and evaluating it again must start from these (2.7.0).
+    save: Option<Vec<String>>,
+    /// The aliases it was evaluated with.
+    aliases: Option<Resolved>,
     tx: oneshot::Sender<Result<(), PermissionError>>,
+}
+
+/// What a pending request keeps of its input for when it is evaluated again.
+#[derive(Default)]
+struct Kept {
+    save: Option<Vec<String>>,
+    aliases: Option<Resolved>,
 }
 
 pub struct Permissions {
@@ -226,11 +346,13 @@ struct Hooked {
     required: bool,
     /// The patterns an Allow always may save; none when `experimental.permission.save` denies saving.
     save: Option<Vec<String>>,
+    /// The aliases the resources were matched with.
+    aliases: Option<Resolved>,
 }
 
 impl Hooked {
     fn new(evaluated: Evaluated, message: Option<String>) -> Self {
-        Hooked { evaluated, message, required: false, save: None }
+        Hooked { evaluated, message, required: false, save: None, aliases: None }
     }
 }
 
@@ -239,12 +361,30 @@ impl Permissions {
         Permissions { ctx, pending: Mutex::new(Default::default()), closed: Mutex::new(false) }
     }
 
+    /// `resolveAliases`: only `read` and `edit` resources have aliases. Exact ones when the caller resolved its targets;
+    /// otherwise each relative resource resolves against the request's directory, or the session's location.
+    fn resolve_aliases(&self, input: &AssertInput) -> Option<Resolved> {
+        if input.action != "read" && input.action != "edit" {
+            return None;
+        }
+        if let Some(aliases) = &input.options.aliases {
+            return Some(Resolved::Exact(Arc::new(aliases.clone())));
+        }
+        let location = self.ctx.location(&input.session_id);
+        let directory = input.options.directory.clone().or_else(|| location.as_ref().map(|l| l.directory.clone()))?;
+        Some(Resolved::Path {
+            windows: location.as_ref().map_or(cfg!(windows), |l| l.windows),
+            directory,
+            cross_environment: location.is_some_and(|l| l.cross_environment),
+        })
+    }
+
     /// `evaluateInput`'s rules: configured denies first, then saved approvals settle only what would ask
     /// (`PermissionPolicy.fallback(base, saved)`, 2.4.3), unless `experimental.permission.save` turns them off. The
     /// rules carried are those `PermissionPolicy.relevant` lists.
-    fn evaluate_rules(&self, input: &AssertInput, rules: Ruleset, use_saved: bool) -> Evaluated {
+    fn evaluate_rules(&self, input: &AssertInput, rules: Ruleset, use_saved: bool, aliases: oc_config::policy::Aliases) -> Evaluated {
         let saved = if use_saved { self.ctx.saved(&input.session_id) } else { Vec::new() };
-        let ask = input.resources.iter().any(|r| fallback(&input.action, r, &rules, &saved).effect == Effect::Ask);
+        let ask = input.resources.iter().any(|r| fallback(&input.action, r, &rules, &saved, aliases).effect == Effect::Ask);
         // `relevant(fallback(base, saved))`: saved rules come first, and only while the base can still ask.
         let all = if saved.is_empty() {
             rules
@@ -260,21 +400,29 @@ impl Permissions {
 
     /// `evaluateInput`: configured denies, then the managed policy (`tool.use` denies, `experimental.tool.auto` asks,
     /// `experimental.permission.save` drops saved approvals and Allow always, 2.4.5 #67687), then the
-    /// `permission.evaluate` hook (not run for denies before it), then the unattended rules.
-    async fn evaluate_hooked(&self, input: &AssertInput) -> Option<Hooked> {
+    /// `permission.evaluate` hook (not run for denies before it), then the unattended rules. Rules and statements are
+    /// matched against each resource and its aliases (2.7.0, #75588); `resolved` are a pending request's own.
+    async fn evaluate_hooked(&self, input: &AssertInput, resolved: Option<Resolved>) -> Option<Hooked> {
+        let resolved = resolved.or_else(|| self.resolve_aliases(input));
+        let aliases = aliases_of(&resolved);
         let base = self.ctx.configured(&input.session_id, input.agent.as_deref())?;
-        if input.resources.iter().any(|r| evaluate(&input.action, r, &base).effect == Effect::Deny) {
+        if input.resources.iter().any(|r| evaluate_with(&input.action, r, &base, &aliases).effect == Effect::Deny) {
             return Some(Hooked::new(Evaluated::Deny(base), None));
         }
         let statements = self.ctx.policies(&input.session_id);
         let unanalyzed = input.metadata.as_ref().is_some_and(|m| m.get("reason").is_some_and(Value::is_string));
-        let policy = oc_config::policy::tool_policy(&statements, &input.action, &input.resources, unanalyzed);
+        let policy = oc_config::policy::tool_policy(&statements, &input.action, &input.resources, unanalyzed, &aliases);
         if let Some(oc_config::policy::ToolPolicy::Deny(message)) = policy {
             return Some(Hooked::new(Evaluated::Deny(base), Some(message)));
         }
-        let save_denied =
-            oc_config::policy::save_denied(&statements, &input.action, &input.resources, input.save.as_deref().unwrap_or_default());
-        let (effect, rules) = match self.evaluate_rules(input, base, !save_denied) {
+        let save_denied = oc_config::policy::save_denied(
+            &statements,
+            &input.action,
+            &input.resources,
+            input.save.as_deref().unwrap_or_default(),
+            &aliases,
+        );
+        let (effect, rules) = match self.evaluate_rules(input, base, !save_denied, &aliases) {
             Evaluated::Deny(rules) => ("deny", rules),
             Evaluated::Allow(rules) => ("allow", rules),
             Evaluated::Ask(rules) => ("ask", rules),
@@ -308,7 +456,7 @@ impl Permissions {
                 Evaluated::Deny(rules) | Evaluated::Allow(rules) | Evaluated::Ask(rules) => rules,
             };
             if unattended.is_none() {
-                return Some(Hooked { evaluated: Evaluated::Ask(rules), message, required: true, save: None });
+                return Some(Hooked { evaluated: Evaluated::Ask(rules), message, required: true, save: None, aliases: resolved.clone() });
             }
             let message = format!("Permission {} needs approval, and nobody is present to give it", input.action);
             return Some(Hooked::new(Evaluated::Deny(rules), Some(message)));
@@ -321,12 +469,9 @@ impl Permissions {
             let base = if asked { self.ctx.configured(&input.session_id, input.agent.as_deref()).unwrap_or_default() } else { vec![] };
             let saved = if asked && !save_denied { self.ctx.saved(&input.session_id) } else { vec![] };
             // `override(effective, unattended)`: the last matching unattended rule, else the configured and saved ones.
-            let settled = |r: &str| match unattended.iter().rev().find(|u| {
-                matches_action(u, &input.action)
-                    && wildcard::matches_case(r, &u.resource, ignores_case(&input.action, r))
-            }) {
+            let settled = |r: &str| match match_last(&unattended, &input.action, r, &aliases) {
                 Some(rule) => rule.effect,
-                None if asked => fallback(&input.action, r, &base, &saved).effect,
+                None if asked => fallback(&input.action, r, &base, &saved, &aliases).effect,
                 None => Effect::Ask,
             };
             if (asked || !input.resources.is_empty()) && input.resources.iter().all(|r| settled(r) == Effect::Allow) {
@@ -335,7 +480,7 @@ impl Permissions {
             let message = format!("Permission {} needs approval, and nobody is present to give it", input.action);
             return Some(Hooked::new(Evaluated::Deny(rules.clone()), Some(message)));
         }
-        Some(Hooked { evaluated, message, required: false, save })
+        Some(Hooked { evaluated, message, required: false, save, aliases: resolved.clone() })
     }
 
     /// `request(input, result)`: the request a result asks with. A required one says so in its metadata, and its
@@ -363,8 +508,8 @@ impl Permissions {
     }
 
     /// `create`: fails with `Permission.AlreadyExistsError` (the request's ID) while a request with its ID is pending.
-    fn create(&self, request: Request, agent: Option<String>) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
-        self.create_at(request, agent, false)
+    fn create(&self, request: Request, agent: Option<String>, kept: Kept) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
+        self.create_at(request, agent, kept, false)
     }
 
     /// [`Self::create`] for a caller whose location may have closed (`location_closed`): only creating a prompt needs
@@ -373,6 +518,7 @@ impl Permissions {
         &self,
         request: Request,
         agent: Option<String>,
+        kept: Kept,
         location_closed: bool,
     ) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
         let (tx, rx) = oneshot::channel();
@@ -388,7 +534,7 @@ impl Permissions {
             if pending.contains_key(&request.id) {
                 return Err(AlreadyExists { request_id: request.id });
             }
-            pending.insert(request.id.clone(), Pending { request, agent, tx });
+            pending.insert(request.id.clone(), Pending { request, agent, save: kept.save, aliases: kept.aliases, tx });
         }
         self.ctx.publish("permission.asked", event);
         Ok(rx)
@@ -403,7 +549,7 @@ impl Permissions {
     /// location after a reload, so the rules keep being evaluated, and only an `ask` of a closed location is
     /// cancelled (`Permission.CancelledError`, 2.6.4, #71748).
     pub async fn assert_at(&self, input: AssertInput, location_closed: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), PermissionError> {
-        let Some(hooked) = self.evaluate_hooked(&input).await else {
+        let Some(hooked) = self.evaluate_hooked(&input, None).await else {
             return Err(PermissionError::Blocked {
                 rules: vec![],
                 permission: input.action.clone(),
@@ -412,6 +558,7 @@ impl Permissions {
             });
         };
         let request = Self::request_for(Self::request(&input), &hooked);
+        let kept = Kept { save: input.save.clone(), aliases: hooked.aliases.clone() };
         match hooked.evaluated {
             Evaluated::Deny(rules) => Err(PermissionError::Blocked {
                 rules: rules.into_iter().filter(|r| matches_action(r, &input.action)).collect(),
@@ -423,7 +570,7 @@ impl Permissions {
             Evaluated::Ask(_) => {
                 let id = request.id.clone();
                 // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
-                let rx = match self.create_at(request, input.agent.clone(), location_closed()) {
+                let rx = match self.create_at(request, input.agent.clone(), kept, location_closed()) {
                     Ok(rx) => rx,
                     Err(error) => {
                         tracing::error!(%error, "permission request ID reused");
@@ -441,7 +588,7 @@ impl Permissions {
     /// `assertNotDenied`: fails only when the rules (or the `permission.evaluate` hook) deny;
     /// `ask` and `allow` both pass without creating a request.
     pub async fn assert_not_denied(&self, input: AssertInput) -> Result<(), PermissionError> {
-        let Some(hooked) = self.evaluate_hooked(&input).await else {
+        let Some(hooked) = self.evaluate_hooked(&input, None).await else {
             return Err(PermissionError::Blocked {
                 rules: vec![],
                 permission: input.action.clone(),
@@ -468,7 +615,7 @@ impl Permissions {
     }
 
     pub async fn allows(&self, input: AssertInput) -> bool {
-        matches!(self.evaluate_hooked(&input).await, Some(Hooked { evaluated: Evaluated::Allow(_), .. }))
+        matches!(self.evaluate_hooked(&input, None).await, Some(Hooked { evaluated: Evaluated::Allow(_), .. }))
     }
 
     /// `ask`: returns the request id and effect without waiting.
@@ -480,14 +627,15 @@ impl Permissions {
         if *self.closed.lock() {
             return Ok((id, Effect::Deny));
         }
-        let evaluated = self.evaluate_hooked(&input).await;
+        let evaluated = self.evaluate_hooked(&input, None).await;
         let request = match &evaluated {
             Some(hooked) => Self::request_for(request, hooked),
             None => request,
         };
+        let kept = Kept { save: input.save.clone(), aliases: evaluated.as_ref().and_then(|hooked| hooked.aliases.clone()) };
         Ok(match evaluated.map(|hooked| hooked.evaluated) {
             Some(Evaluated::Ask(_)) => {
-                drop(self.create(request, input.agent.clone())?);
+                drop(self.create(request, input.agent.clone(), kept)?);
                 (id, Effect::Ask)
             }
             Some(Evaluated::Allow(_)) => (id, Effect::Allow),
@@ -498,14 +646,18 @@ impl Permissions {
     /// `reply`. After an "always" reply with rules to save, every other pending request is
     /// re-evaluated like a new ask, including the `permission.evaluate` hook, and the ones now
     /// allowed are approved (`core/src/permission.ts` `reply`).
-    pub async fn reply(&self, request_id: &str, reply: Reply, message: Option<String>) -> Result<(), String> {
+    ///
+    /// A request is settled once (2.7.0, #75987): it is taken from the pending set and its reply announced under
+    /// one lock, so of two replies that arrive together the second finds nothing. When saving an "Allow always" fails
+    /// the reply is already out, so the waiting tool is released and the failure is the reply's.
+    pub async fn reply(&self, request_id: &str, reply: Reply, message: Option<String>) -> Result<(), ReplyError> {
         let publish = |sid: &str, rid: &str, r: &str| {
             self.ctx.publish("permission.replied", serde_json::json!({"sessionID": sid, "requestID": rid, "reply": r}))
         };
-        let candidates: Vec<(String, AssertInput)> = {
+        let candidates: Vec<(String, AssertInput, Option<Resolved>)> = {
             let mut pending = self.pending.lock();
             let Some(existing) = pending.shift_remove(request_id) else {
-                return Err(request_id.to_string());
+                return Err(ReplyError::NotFound(request_id.to_string()));
             };
             publish(&existing.request.session_id, &existing.request.id, reply_str(reply));
             let fail = || match &message {
@@ -532,10 +684,14 @@ impl Permissions {
                 return Ok(());
             }
             let save = existing.request.save.clone().unwrap_or_default();
-            if reply == Reply::Always && !save.is_empty() {
-                self.ctx.save(&existing.request.session_id, &existing.request.action, &save);
-            }
+            let saved = if reply == Reply::Always && !save.is_empty() {
+                self.ctx.save(&existing.request.session_id, &existing.request.action, &save)
+            } else {
+                Ok(())
+            };
+            // The reply is out, so a failure to save it must not leave the tool waiting.
             let _ = existing.tx.send(Ok(()));
+            saved.map_err(ReplyError::Save)?;
             if reply != Reply::Always || save.is_empty() {
                 return Ok(());
             }
@@ -551,18 +707,21 @@ impl Permissions {
                             session_id: item.request.session_id.clone(),
                             action: item.request.action.clone(),
                             resources: item.request.resources.clone(),
-                            save: item.request.save.clone(),
+                            // The patterns it asked to save, not the request's, which a save policy may have dropped.
+                            save: item.save.clone(),
                             metadata: item.request.metadata.clone(),
                             source: item.request.source.clone(),
                             agent: item.agent.clone(),
+                            options: AssertOptions::default(),
                         },
+                        item.aliases.clone(),
                     )
                 })
                 .collect()
         };
-        for (id, input) in candidates {
+        for (id, input, aliases) in candidates {
             // A missing session is skipped (upstream catches `Session.NotFoundError`).
-            if !matches!(self.evaluate_hooked(&input).await, Some(Hooked { evaluated: Evaluated::Allow(_), .. })) {
+            if !matches!(self.evaluate_hooked(&input, aliases).await, Some(Hooked { evaluated: Evaluated::Allow(_), .. })) {
                 continue;
             }
             // Still pending? It may have been answered or abandoned while the hook ran.
@@ -748,6 +907,7 @@ mod tests {
             metadata: None,
             source: None,
             agent: None,
+            options: AssertOptions::default(),
         };
         assert!(!permissions.allows(publish()).await);
         ctx.saved.lock().push(PermissionRule { action: "artifact_publish".into(), resource: "console:org_1:private".into(), effect: Effect::Allow });
@@ -764,7 +924,9 @@ mod tests {
         fn saved(&self, _session_id: &str) -> Vec<PermissionRule> {
             vec![]
         }
-        fn save(&self, _session_id: &str, _action: &str, _resources: &[String]) {}
+        fn save(&self, _session_id: &str, _action: &str, _resources: &[String]) -> Result<(), String> {
+            Ok(())
+        }
         fn publish(&self, _kind: &str, _data: Value) {}
         fn evaluate_hook(&self, _session_id: &str, mut event: Value) -> futures::future::BoxFuture<'static, Value> {
             event["effect"] = "ask".into();
@@ -799,8 +961,9 @@ mod tests {
         fn saved(&self, _session_id: &str) -> Vec<PermissionRule> {
             self.saved.lock().clone()
         }
-        fn save(&self, _session_id: &str, action: &str, resources: &[String]) {
+        fn save(&self, _session_id: &str, action: &str, resources: &[String]) -> Result<(), String> {
             self.saved.lock().extend(resources.iter().map(|r| PermissionRule { action: action.into(), resource: r.clone(), effect: Effect::Allow }));
+            Ok(())
         }
         fn publish(&self, kind: &str, data: Value) {
             if kind == "permission.replied" {
@@ -832,6 +995,7 @@ mod tests {
             metadata: Some(metadata),
             source: None,
             agent: Some("build".into()),
+            options: AssertOptions::default(),
         }
     }
 
@@ -850,8 +1014,9 @@ mod tests {
         fn saved(&self, _session_id: &str) -> Vec<PermissionRule> {
             self.saved.lock().clone()
         }
-        fn save(&self, _session_id: &str, action: &str, resources: &[String]) {
+        fn save(&self, _session_id: &str, action: &str, resources: &[String]) -> Result<(), String> {
             self.saved.lock().extend(resources.iter().map(|r| PermissionRule { action: action.into(), resource: r.clone(), effect: Effect::Allow }));
+            Ok(())
         }
         fn publish(&self, _kind: &str, _data: Value) {}
         fn policies(&self, _session_id: &str) -> Vec<oc_config::policy::Statement> {
@@ -888,6 +1053,7 @@ mod tests {
             }),
             source: None,
             agent: None,
+            options: AssertOptions::default(),
         }
     }
 
@@ -1119,7 +1285,7 @@ mod tests {
             if session == "ses_gone" {
                 // A pending request whose session disappeared is skipped by the re-check.
                 let request = Permissions::request(&input(id, session, resource, save));
-                waits.push(perms.create(request, Some("build".into())).unwrap());
+                waits.push(perms.create(request, Some("build".into()), Kept::default()).unwrap());
                 continue;
             }
             let p = perms.clone();
@@ -1152,3 +1318,7 @@ mod tests {
         assert!(waits.next().unwrap().await.unwrap().is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "permission_path_tests.rs"]
+mod path_tests;
