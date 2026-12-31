@@ -155,7 +155,21 @@ fn select(file: Option<&str>, compat: bool, bin: Option<&Path>) -> String {
     fallback(bin)
 }
 
-static CACHE: LazyLock<Mutex<[Option<(Option<PathBuf>, String)>; 2]>> = LazyLock::new(|| Mutex::new([None, None]));
+/// A default shell found before, with what it was found from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cached {
+    bin: Option<PathBuf>,
+    /// `SHELL` when it was found.
+    shell: Option<String>,
+    /// `COMSPEC` when it was found (Windows only).
+    comspec: Option<String>,
+    value: String,
+}
+
+/// One cached default per priority: `config`, then `compat`.
+type Cache = Mutex<[Option<Cached>; 2]>;
+
+static CACHE: LazyLock<Cache> = LazyLock::new(|| Mutex::new([None, None]));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
@@ -163,27 +177,45 @@ pub enum Priority {
     Compat,
 }
 
-/// `ShellSelect.resolve({priority}, configShell, options, bin)`.
-pub fn resolve(priority: Priority, config_shell: Option<&str>, bin: Option<&Path>) -> String {
-    let compat = priority == Priority::Compat;
-    if let Some(shell) = config_shell.filter(|s| !s.is_empty()) {
-        return select(Some(shell), compat, bin);
+/// `exists(file, bin)`: whether a shell found before is still there.
+fn exists(file: &str, bin: Option<&Path>) -> bool {
+    if Path::new(&crate::file_access::windows_path(file)).is_absolute() {
+        return crate::util::is_app_execution_alias(Path::new(file)) || std::fs::metadata(file).is_ok_and(|m| m.is_file());
     }
-    let slot = if compat { 1 } else { 0 };
-    let key = bin.map(Path::to_path_buf);
-    if let Some((cached_bin, value)) = &CACHE.lock()[slot] {
-        if *cached_bin == key {
-            return value.clone();
-        }
-    }
-    let env_shell = std::env::var("SHELL").ok();
-    let value = select(env_shell.as_deref(), compat, bin);
-    CACHE.lock()[slot] = Some((key, value.clone()));
-    value
+    find(file, bin).is_some()
 }
 
-pub fn reset() {
-    *CACHE.lock() = [None, None];
+/// `ShellSelect.resolve({priority}, configShell, options, bin)`.
+///
+/// The default shell is cached, and the cached one is used only while `SHELL` and (on Windows) `COMSPEC` are what they
+/// were and its file still exists (2.7.0, #75515, #75525, #75526): changing either, or removing the shell, drops the
+/// cached path without probing `PATH` and Git on Windows for every command.
+pub fn resolve(priority: Priority, config_shell: Option<&str>, bin: Option<&Path>) -> String {
+    if let Some(shell) = config_shell.filter(|s| !s.is_empty()) {
+        return select(Some(shell), priority == Priority::Compat, bin);
+    }
+    let shell = std::env::var("SHELL").ok();
+    let comspec = if cfg!(windows) { std::env::var("COMSPEC").ok() } else { None };
+    resolve_default(&CACHE, priority, bin, shell, comspec)
+}
+
+/// [`resolve`] without a configured shell, from the given `SHELL` and `COMSPEC`.
+fn resolve_default(cache: &Cache, priority: Priority, bin: Option<&Path>, shell: Option<String>, comspec: Option<String>) -> String {
+    let compat = priority == Priority::Compat;
+    let slot = if compat { 1 } else { 0 };
+    let key = bin.map(Path::to_path_buf);
+    let cached = cache.lock()[slot].clone();
+    if let Some(cached) = cached
+        && cached.bin == key
+        && cached.shell == shell
+        && cached.comspec == comspec
+        && exists(&cached.value, bin)
+    {
+        return cached.value;
+    }
+    let value = select(shell.as_deref(), compat, bin);
+    cache.lock()[slot] = Some(Cached { bin: key, shell, comspec, value: value.clone() });
+    value
 }
 
 #[cfg(test)]
@@ -214,6 +246,76 @@ mod tests {
         for shell in ["pwsh", "powershell", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"] {
             assert_eq!(args(shell, "Write-Output hi"), vec!["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output hi"]);
         }
+    }
+
+    /// A file a default shell can be: any regular file with a name no rule excludes.
+    fn shell_file(dir: &Path, name: &str) -> String {
+        let file = dir.join(name);
+        std::fs::write(&file, "").unwrap();
+        file.to_string_lossy().into_owned()
+    }
+
+    /// shell.test.ts (2.7.0, #75515): the cached default follows `SHELL`. Upstream's tests no longer reset the cache
+    /// between cases, and neither can anything else.
+    #[test]
+    fn the_cached_default_shell_follows_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (shell_file(dir.path(), "one-shell"), shell_file(dir.path(), "two-shell"));
+        let cache: Cache = Mutex::new([None, None]);
+        for priority in [Priority::Config, Priority::Compat] {
+            let resolve = |shell: &str| resolve_default(&cache, priority, None, Some(shell.to_string()), None);
+            assert_eq!(resolve(&one), one);
+            assert_eq!(resolve(&one), one);
+            // 2.6.7 kept answering with the first shell until the process restarted.
+            assert_eq!(resolve(&two), two);
+            assert_eq!(resolve(&one), one);
+        }
+        // Each priority keeps its own.
+        let cached = cache.lock().clone();
+        assert_eq!(cached[0].as_ref().map(|c| c.value.clone()), Some(one.clone()));
+        assert_eq!(cached[1].as_ref().map(|c| c.shell.clone()), Some(Some(one)));
+    }
+
+    /// 2.7.0 (#75526): a cached shell that was removed is dropped, and found again once it is back.
+    #[test]
+    fn a_removed_shell_drops_the_cached_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_file(dir.path(), "gone-shell");
+        let cache: Cache = Mutex::new([None, None]);
+        let resolve = || resolve_default(&cache, Priority::Config, None, Some(shell.clone()), None);
+        assert_eq!(resolve(), shell);
+        std::fs::remove_file(&shell).unwrap();
+        let fallback = resolve();
+        assert_ne!(fallback, shell);
+        assert_eq!(fallback, select(None, false, None));
+        std::fs::write(&shell, "").unwrap();
+        assert_eq!(resolve(), shell);
+    }
+
+    /// 2.7.0 (#75525): the cached default is also keyed by `COMSPEC` (read on Windows only) and by the bin
+    /// directory, so a change of either looks again.
+    #[test]
+    fn the_cached_default_shell_is_keyed_by_comspec_and_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_file(dir.path(), "kept-shell");
+        let cache: Cache = Mutex::new([None, None]);
+        let resolve = |comspec: Option<&str>, bin: Option<&Path>| {
+            resolve_default(&cache, Priority::Config, bin, Some(shell.clone()), comspec.map(String::from))
+        };
+        let stored = || cache.lock()[0].clone().unwrap();
+        assert_eq!(resolve(Some("C:\\Windows\\system32\\cmd.exe"), None), shell);
+        assert_eq!(stored().comspec.as_deref(), Some("C:\\Windows\\system32\\cmd.exe"));
+        // A hit leaves the entry as it was.
+        let before = stored();
+        assert_eq!(resolve(Some("C:\\Windows\\system32\\cmd.exe"), None), shell);
+        assert_eq!(stored(), before);
+        assert_eq!(resolve(Some("D:\\tools\\cmd.exe"), None), shell);
+        assert_eq!(stored().comspec.as_deref(), Some("D:\\tools\\cmd.exe"));
+        assert_eq!(resolve(Some("D:\\tools\\cmd.exe"), Some(dir.path())), shell);
+        assert_eq!(stored().bin.as_deref(), Some(dir.path()));
+        // A relative cached value exists while it is found on the search path.
+        assert!(!exists("no-such-shell-anywhere", None));
+        assert!(exists(&shell, None));
     }
 
     #[test]
