@@ -246,7 +246,9 @@ async fn git_discover(dot_git: &Path) -> (Option<Resolved>, bool) {
                 .lines()
                 .next()
                 .and_then(|l| l.strip_prefix("worktree "))
-                .map(PathBuf::from)
+                // Upstream resolves the line against the worktree (`path.resolve`), which also gives it the
+                // platform's separators: Git for Windows prints `C:/dir`, and the stored path is `C:\dir`.
+                .map(|line| repo.worktree.join(line.trim()).components().collect::<PathBuf>())
                 .unwrap_or_else(|| repo.worktree.clone()),
             None => {
                 cacheable = false;
