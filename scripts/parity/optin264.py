@@ -1,15 +1,14 @@
 """opencode 2.6.4's core opt-ins (batch S20 of the 2.6.4 catch-up): `media_blob` on the blob store (#67909: session
 media as read-only files under `<data>/blobs` with a `blob_v2` row per session linked through `blob_ref_v2`, text kept
-inline, the request naming each pasted attachment's stored file, and a referenced blob refusing deletion with 409), and
-`no_project`'s scratch folders (#71430: `experimental.location.scratch` makes `<data>/scratch/<uuid>`, which is its
-own hidden project, and a session there moves into a listed project).
+inline, the request naming each pasted attachment's stored file, and a referenced blob refusing deletion with 409).
+`no_project`'s scratch folders (#71430) were compared here until 2.7.0 removed the flag and its route (#75716): what is
+left of them is `foundation270_scratch`.
 
 Compared against the official 2.6.4 binary. `idle_compaction` was never compared here (it needs an hour of cache
 lifetime to pass) and is gone as in 2.6.7; `console_watches` would need the Console; and the `machines` home key check
 is never run here: no scenario turns `machines` on."""
 import base64
 import os
-import re
 import sqlite3
 import time
 
@@ -21,7 +20,6 @@ ON = {"experimental": {"media_blob": True}}
 TEXT_URI = "data:text/plain;base64," + base64.b64encode(b"workspace notes\n").decode()
 # The blob store removes released files every 5 seconds.
 RECLAIM = 6.5
-UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def blob_folder(ctx):
@@ -105,69 +103,3 @@ def optin264_media_blob_in_use(ctx):
         ctx.rec("get.cancelled", status)
     time.sleep(RECLAIM)
     blobs(ctx, "blobs.cancelled")
-
-
-def scratch(ctx, label, headers):
-    """POST experimental.location.scratch, the folder recorded relative to `<data>/scratch` with its UUID replaced,
-    plus its permission bits."""
-    status, _, body = ctx.server.request("POST", "/api/experimental/location/scratch", headers=headers)
-    directory = (body or {}).get("directory") if isinstance(body, dict) else None
-    shown = body
-    if directory:
-        root = os.path.join(ctx.state, "data", "opencode", "scratch")
-        rel = os.path.relpath(directory, os.path.realpath(root))
-        shown = {**body, "directory": UUID.sub("<uuid>", rel)}
-        shown["mode"] = oct(os.stat(directory).st_mode & 0o777)
-    ctx.rec(label, {"status": status, "body": shown})
-    return directory
-
-
-@scenario("optin264")
-def optin264_no_project_scratch(ctx):
-    """no_project on: each scratch location is a new private folder under `<data>/scratch` whose session belongs to its
-    own `scratch-<uuid>` project, never listed or editable as a project; a session there moves into a listed folder."""
-    ctx.set_script([])
-    ctx.make_project(config_extra={"experimental": {"no_project": True}})
-    target = os.path.join(ctx.work, "target")
-    os.makedirs(target, exist_ok=True)
-    target = os.path.realpath(target)
-    ctx.start()
-    ctx.booted()
-    headers = {"x-opencode-directory": ctx.project}
-    first = scratch(ctx, "scratch.first", headers)
-    second = scratch(ctx, "scratch.second", headers)
-    ctx.rec("scratch.distinct", first != second)
-    sessions = []
-    for directory in (first, second):
-        if not directory:
-            continue
-        status, _, body = ctx.server.request("POST", "/api/session", {"location": {"directory": directory}}, headers=headers)
-        info = (body or {}).get("data", {}) if isinstance(body, dict) else {}
-        project = info.get("projectID", "")
-        ctx.rec("session.create", {"status": status, "scratch": project.startswith("scratch-"),
-                                   "project-matches-folder": project == "scratch-" + os.path.basename(directory),
-                                   "location": info.get("location", {}).get("directory") == directory})
-        sessions.append(info)
-    _, _, projects = ctx.server.request("GET", "/api/project?archived=true", headers=headers)
-    ctx.rec("project.list.scratch", [p.get("id", "").startswith("scratch-") for p in projects or [] if isinstance(p, dict)])
-    if sessions:
-        pid = sessions[0].get("projectID")
-        status, _, body = ctx.server.request("PATCH", f"/api/project/{pid}", {"name": "x"}, headers=headers)
-        if isinstance(body, dict) and isinstance(body.get("data"), dict):
-            body["data"] = {k: (v.replace(pid, "<project>") if isinstance(v, str) else v) for k, v in body["data"].items()}
-        ctx.rec("project.update", {"status": status, "body": body})
-        sid = sessions[0].get("id")
-        status, _, _ = ctx.server.request("POST", f"/api/session/{sid}/move", {"directory": target}, headers=headers)
-        ctx.rec("move", status)
-        moved = {}
-        for _ in range(100):
-            _, _, got = ctx.server.request("GET", f"/api/session/{sid}", headers=headers)
-            moved = (got or {}).get("data", {}) if isinstance(got, dict) else {}
-            if moved.get("location", {}).get("directory") == target:
-                break
-            time.sleep(0.1)
-        ctx.rec("moved", {"location": moved.get("location", {}).get("directory") == target,
-                          "scratch": str(moved.get("projectID", "")).startswith("scratch-")})
-        _, _, projects = ctx.server.request("GET", "/api/project", headers=headers)
-        ctx.rec("project.list.target", any(isinstance(p, dict) and target in (p.get("worktree"), p.get("canonical"))
-                                           for p in projects or []))
