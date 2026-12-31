@@ -5,7 +5,7 @@ usage:
                  [--key 2:hello] [--key 3:<CR>] [--snap 5] [--snap 9.5] [--duration 30] [--mini] [--config JSON]
                  [--seed-session ses_…:TITLE] [--project-config JSON]
                  [--seed-prompt ses_…:JSON] [--session ses_…] [--no-standalone] [--file NAME:BASE64]
-                 [--env K=V] [--terminal kitty|sixel|plain] [--pixels WxH]
+                 [--git] [--env K=V] [--terminal kitty|sixel|plain] [--pixels WxH]
                  [--state-file NAME:BASE64[:HOURS]] [--arg ARG ...]
 
 Everything runs isolated: DIR/project holds `opencode.json` (provider `mock` → the mock on a free port),
@@ -21,7 +21,8 @@ Terminal graphics: `--terminal` answers the startup queries like such a terminal
 graphics escape written (Kitty APC `ESC _ G`, Sixel DCS `ESC P ... q`) with the cursor move before it and its payload
 summarized (length and SHA-256), image ids replaced by their order of first use so two programs compare.
 `--seed-prompt` sends a prompt (JSON body, `$PROJECT` replaced) to a seeded session and waits for its turn; `--file`
-writes a project file (`shot.png:<base64>`); `--session` opens the TUI on a session.
+writes a project file (`shot.png:<base64>`, folders in the name are created); `--git` commits the project's files
+to a new repository (file snapshots need one); `--session` opens the TUI on a session.
 
 TUI state: `--state-file` writes a file under the TUI's state directory (`prompt-media/x.png:<base64>:48`, its
 modification time HOURS ago; `$STATE` in the content is replaced by the directory). At the end DIR/state.txt lists the
@@ -146,6 +147,7 @@ def main():
     ap.add_argument("--no-standalone", action="store_true",
                     help="leave out `--standalone` (the background service stays disabled, so the TUI still runs its own server)")
     ap.add_argument("--file", action="append", default=[], metavar="NAME:BASE64", help="a project file")
+    ap.add_argument("--git", action="store_true", help="make the project a git repository with one commit")
     ap.add_argument("--env", action="append", default=[], metavar="K=V", help="set a variable for the TUI")
     ap.add_argument("--terminal", default=None, choices=["kitty", "sixel", "plain"],
                     help="answer the graphics capability queries like this terminal")
@@ -173,8 +175,14 @@ def main():
         f.write("hi\n")
     for spec in a.file:
         name, data = spec.split(":", 1)
+        os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
         with open(os.path.join(project, name), "wb") as f:
             f.write(base64.b64decode(data))
+    if a.git:
+        from parity.harness import git  # noqa: E402
+        git(project, "init", "-q")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "initial")
     env = isolated_env(state)
     env.update({"TERM": "xterm-256color", "COLORTERM": "truecolor"})
     env.pop("NO_COLOR", None)

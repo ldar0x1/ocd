@@ -234,7 +234,7 @@ fn page_and_half_page_commands_scroll_by_a_page_and_half_a_page() {
     assert!(contains(&lines, "Answer 19"), "{}", joined(&lines));
     let page = a.transcript_rect.height as isize;
     assert!(page > 4 && (a.transcript_lines as isize) > page * 4, "page {page}, lines {}", a.transcript_lines);
-    let mut step = |a: &mut App, command: &str| {
+    let step = |a: &mut App, command: &str| {
         let before = a.view(&sid).scroll_from_bottom as isize;
         assert!(a.run_command(command, None));
         let _ = render(a, 100, 30);
@@ -315,7 +315,7 @@ async fn side_runs_the_side_question_and_the_footer_counts_pending_questions() {
     assert_eq!(a.btw_pending, 0);
     assert_eq!(log.calls().iter().filter(|c| c.ends_with("/generate")).count(), 2);
     let screen = joined(&render(&mut a, 100, 30));
-    assert!(screen.contains("/btw") && screen.contains("Because E=mc²."), "{screen}");
+    assert!(screen.contains("/btw") && screen.contains("Because E = mc²."), "{screen}");
     a.dialogs.clear();
     assert!(!footer(&mut a).contains("/btw"));
 }
@@ -344,7 +344,7 @@ async fn a_failed_side_question_clears_its_chip() {
 fn the_side_thread_back_keybind_does_nothing_outside_a_side_thread() {
     let mut a = app();
     let sid = session(&mut a);
-    assert_eq!(a.keybinds.shortcut("session.side.back"), "esc");
+    assert_eq!(a.keybinds.shortcut("session.side.back"), "escape");
     assert!(!a.commands().iter().any(|c| c.id == "session.side.back"));
     a.on_key(Stroke::key("escape"));
     assert_eq!(a.session_id(), Some(sid.as_str()));
@@ -374,7 +374,7 @@ fn reasoning_renders_inline_and_display_math() {
     .unwrap();
     a.store.messages.insert(sid, msgs);
     let rendered = joined(&render(&mut a, 80, 40));
-    assert!(rendered.contains("Energy is E=mc²."), "{rendered}");
+    assert!(rendered.contains("Energy is E = mc²."), "{rendered}");
     assert!(rendered.contains("a² + b² = c²"), "{rendered}");
     assert!(!rendered.contains("$E=mc^2$") && !rendered.contains("a^2 + b^2 = c^2") && !rendered.contains("$$"), "{rendered}");
     // Source mode keeps the reasoning's Markdown source.
@@ -386,7 +386,7 @@ fn reasoning_renders_inline_and_display_math() {
     a.config.set("session.markdown", Some(json!("rendered")));
     a.disabled_builtins.insert("opencode.latex".into());
     let plain = joined(&render(&mut a, 80, 40));
-    assert!(plain.contains("$E=mc^2$") && !plain.contains("E=mc²"), "{plain}");
+    assert!(plain.contains("$E=mc^2$") && !plain.contains("mc²"), "{plain}");
 }
 
 // The `/btw` answer draws inline math through the plugin as well (`Answer`'s `createInlineMath`).
@@ -398,7 +398,7 @@ fn the_btw_answer_renders_inline_and_display_math() {
     let d = super::commands::btw_answer(&a, "why?", "Energy is $E=mc^2$.\n\n$$\na^2 + b^2 = c^2\n$$", false);
     a.open_dialog(d);
     let screen = joined(&render(&mut a, 100, 40));
-    assert!(screen.contains("Energy is E=mc².") && screen.contains("a² + b² = c²"), "{screen}");
+    assert!(screen.contains("Energy is E = mc².") && screen.contains("a² + b² = c²"), "{screen}");
     assert!(!screen.contains("$E=mc^2$"), "{screen}");
 }
 
