@@ -162,8 +162,36 @@ impl Tool for CreateTool {
             directory.as_deref().map(str::trim).unwrap_or("."),
             &app.global.home,
         );
+        // The destination becomes the new session's internal directory, so leaving the project is authorized before
+        // checking whether it exists. Project worktrees are exempt (2.7.0, #77050).
+        let shown = directory.display().to_string();
+        let target = oc_tools::file_access::resolve(&ctx, &shown, Some(oc_tools::file_access::Kind::Directory));
+        if target.external_directory.is_some() {
+            let worktrees = ctx.host.worktree_list(&ctx.project_id).await.map_err(|e| leaf(UNABLE, e))?;
+            let in_worktree = worktrees.as_array().into_iter().flatten().any(|worktree| {
+                worktree.get("directory").and_then(Value::as_str).is_some_and(|dir| oc_tools::util::contains(std::path::Path::new(dir), &directory))
+            });
+            if !in_worktree {
+                oc_tools::file_access::authorize_external(&ctx, &[&target], None).await.map_err(|e| e.into_tool_error(UNABLE))?;
+            }
+        }
+        // 2.7.0 (#77044): creating a session is asked, for its directory, with what the call gave.
+        let mut given = Map::new();
+        given.insert("directory".into(), json!(shown));
+        for key in ["title", "agent", "model", "prompt"] {
+            if let Some(value) = input.get(key).filter(|v| !v.is_null()) {
+                given.insert(key.into(), value.clone());
+            }
+        }
+        let request = ctx.permission(
+            "opencode_session_create",
+            vec![shown.clone()],
+            Some(vec!["*".into()]),
+            Some(oc_tools::tool::meta(vec![("input", Value::Object(given))])),
+        );
+        ctx.host.ask_permission(request).await.map_err(|e| e.into_tool_error(UNABLE))?;
         if !directory.is_dir() {
-            return Err(ToolError::new(format!("Directory does not exist: {}", directory.display())));
+            return Err(ToolError::new(format!("Directory does not exist: {shown}")));
         }
         let wanted = non_empty(&input, "agent")?;
         let agent = app.agents.read().select(wanted.as_deref()).cloned();
@@ -253,9 +281,19 @@ impl Tool for PromptTool {
             let message = if matches!(e, crate::session::SessionError::NotFound(_)) { String::new() } else { e.to_string() };
             leaf(&unable, message)
         })?;
+        // 2.7.0 (#77044): prompting another session is asked, for that session.
+        let text = input["text"].as_str().unwrap_or_default().to_string();
+        let asked = input["sessionID"].as_str().unwrap_or_default().to_string();
+        let request = ctx.permission(
+            "opencode_session_prompt",
+            vec![asked.clone()],
+            Some(vec!["*".into()]),
+            Some(oc_tools::tool::meta(vec![("input", json!({ "sessionID": asked, "text": text }))])),
+        );
+        ctx.host.ask_permission(request).await.map_err(|e| e.into_tool_error(unable.clone()))?;
         let queue = input.get("queue").and_then(Value::as_bool).unwrap_or(false);
         let prompt = crate::session::PromptInput {
-            text: input["text"].as_str().unwrap_or_default().to_string(),
+            text,
             delivery: Some(if queue { Delivery::Queue } else { Delivery::Steer }),
             metadata: Some(metadata(&from.id)),
             ..Default::default()

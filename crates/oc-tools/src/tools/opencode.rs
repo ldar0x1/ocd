@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::file_access::{self, Kind};
 use crate::host::{ModelSummary, WorktreeRemoveError};
-use crate::tool::{DefinitionContext, ErrorCause, Namespace, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode};
+use crate::tool::{DefinitionContext, ErrorCause, Namespace, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util::js;
 use crate::validate::{Issue, PathSegment};
 
@@ -225,7 +225,9 @@ impl Tool for OpenCodeTool {
         let namespace = if matches!(self.kind, Kind2::SessionRename | Kind2::SessionMove) { "opencode.session" } else { "opencode" };
         ToolOptions {
             namespace: Some(namespace.into()),
-            permission: (self.kind == Kind2::WorktreeRemove).then(|| "edit".into()),
+            // Creating a worktree writes files and removing one deletes them, so an agent that may not edit sees
+            // neither (create since 2.7.0, #77048).
+            permission: matches!(self.kind, Kind2::WorktreeCreate | Kind2::WorktreeRemove).then(|| "edit".into()),
             codemode: true,
             pinned,
             // Listing worktrees and models is safe to repeat (2.4.5).
@@ -262,6 +264,12 @@ impl Tool for OpenCodeTool {
                 if title.is_empty() {
                     return Err(ToolError::new("Session title must not be empty"));
                 }
+                let leaf = format!("Unable to rename session {session}");
+                // 2.7.0 (#77044): renaming a session is asked like any other action.
+                let metadata = meta(vec![("input", json!({"sessionID": session, "title": title}))]);
+                super::assert(&ctx, "opencode_session_rename", vec![session.clone()], Some(vec!["*".into()]), Some(metadata))
+                    .await
+                    .map_err(super::perm(leaf))?;
                 host.session_rename(&session, &title).await.map_err(|m| err(format!("Unable to rename session {session}"), m))?;
                 Ok(ToolResult::text(format!("Renamed session {session} to {title}.")).with_output(json!({"sessionID": session, "title": title})))
             }
@@ -286,12 +294,23 @@ impl Tool for OpenCodeTool {
                 if !in_worktree {
                     file_access::authorize_external(&ctx, &[&target], None).await.map_err(super::perm(leaf.clone()))?;
                 }
+                // 2.7.0 (#77044): the move itself is asked too, for the destination.
+                let metadata = meta(vec![("input", json!({"sessionID": session, "directory": directory}))]);
+                super::assert(&ctx, "opencode_session_move", vec![directory.clone()], Some(vec!["*".into()]), Some(metadata))
+                    .await
+                    .map_err(super::perm(leaf.clone()))?;
                 host.session_move(&session, &directory).await.map_err(|m| err(leaf, m))?;
                 Ok(ToolResult::text(format!("Moved session {session} to {directory}.")).with_output(json!({"sessionID": session, "directory": directory})))
             }
             Kind2::WorktreeCreate => {
                 let name = js::trim(args.name.as_deref().unwrap_or("")).to_string();
-                let output = host.worktree_create(&ctx.project_id, &name).await.map_err(|m| err(format!("Unable to create worktree {name}"), m))?;
+                let leaf = format!("Unable to create worktree {name}");
+                // Creating a worktree writes files, so it requires the same approval as editing them (2.7.0, #77048).
+                let target = file_access::resolve(&ctx, &ctx.worktree.to_string_lossy(), Some(Kind::Directory));
+                super::assert_targets(&ctx, "edit", &[&target], vec![target.resource.clone()], Some(vec![file_access::always(&target)]), None)
+                    .await
+                    .map_err(super::perm(leaf.clone()))?;
+                let output = host.worktree_create(&ctx.project_id, &name).await.map_err(|m| err(leaf, m))?;
                 let directory = output.get("directory").and_then(Value::as_str).unwrap_or("").to_string();
                 Ok(ToolResult::text(format!("Created worktree in {directory}.")).with_output(output))
             }
@@ -305,7 +324,9 @@ impl Tool for OpenCodeTool {
                 let directory = args.directory.unwrap_or_default();
                 let leaf = format!("Unable to remove worktree {directory}");
                 let target = file_access::resolve(&ctx, &directory, Some(Kind::Directory));
-                super::assert(&ctx, "edit", vec![target.resource.clone()], Some(vec!["*".into()]), None).await.map_err(super::perm(leaf))?;
+                super::assert_targets(&ctx, "edit", &[&target], vec![target.resource.clone()], Some(vec![file_access::always(&target)]), None)
+                    .await
+                    .map_err(super::perm(leaf))?;
                 let absolute = target.absolute.to_string_lossy().into_owned();
                 host.worktree_remove(&ctx.project_id, &absolute, args.force.unwrap_or(false))
                     .await
@@ -358,6 +379,10 @@ mod tests {
         let names: Vec<String> = tools.iter().map(|t| t.definition(&DefinitionContext::default()).name).collect();
         assert_eq!(names[0], "opencode_session_rename");
         assert_eq!(tools[4].options().permission.as_deref(), Some("edit"));
+        // 2.7.0 (#77048): `worktree_create` is hidden with `worktree_remove` when `edit` is denied.
+        assert_eq!(names[2], "opencode_worktree_create");
+        assert_eq!(tools[2].options().permission.as_deref(), Some("edit"));
+        assert_eq!(tools[3].options().permission, None);
         assert!(tools[1].options().pinned);
         assert!(!tools[5].options().pinned);
     }
@@ -415,6 +440,119 @@ mod tests {
         let result = tool.execute(json!({ "type": "decision" }), ctx).await.unwrap();
         assert_eq!(*host.0.lock(), vec![vec!["decision".to_string()]]);
         assert_eq!(result.output.unwrap()["providers"][0]["models"][0]["id"], json!("test/judge"));
+    }
+
+    /// 2.7.0 (#77044, #77048): renaming and moving a session and creating a worktree ask before they act, each with
+    /// upstream's request: the session or directory as the resource, `*` to save, the call's input as metadata; a
+    /// worktree asks `edit` for the project directory, with its absolute path as an alias.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_and_worktree_tools_ask_before_they_act() {
+        use crate::host::{PermissionError, PermissionRequest, SessionSummary, ToolHost};
+        #[derive(Default)]
+        struct Host {
+            asked: parking_lot::Mutex<Vec<PermissionRequest>>,
+            denied: parking_lot::Mutex<Option<&'static str>>,
+            done: parking_lot::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ToolHost for Host {
+            async fn ask_permission(&self, request: PermissionRequest) -> Result<(), PermissionError> {
+                let denied = *self.denied.lock() == Some(request.action.as_str());
+                self.asked.lock().push(request);
+                if denied { Err(PermissionError::Declined) } else { Ok(()) }
+            }
+            async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
+                Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model: None, directory: "/project".into() })
+            }
+            async fn session_rename(&self, session_id: &str, title: &str) -> Result<(), String> {
+                self.done.lock().push(format!("rename {session_id} {title}"));
+                Ok(())
+            }
+            async fn session_move(&self, session_id: &str, directory: &str) -> Result<(), String> {
+                self.done.lock().push(format!("move {session_id} {directory}"));
+                Ok(())
+            }
+            async fn worktree_create(&self, _project_id: &str, name: &str) -> Result<Value, String> {
+                self.done.lock().push(format!("worktree {name}"));
+                Ok(json!({ "directory": format!("/worktrees/{name}") }))
+            }
+            async fn worktree_list(&self, _project_id: &str) -> Result<Value, String> {
+                Ok(json!([{ "directory": "/worktrees/side" }]))
+            }
+        }
+        let host = Arc::new(Host::default());
+        let ctx = || ToolContext {
+            codemode: true,
+            parent_call_id: None,
+            calls: None,
+            session_id: "ses_test".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_1".into(),
+            agent: "build".into(),
+            directory: "/project/sub".into(),
+            worktree: "/project".into(),
+            project_id: "prj".into(),
+            workspace_id: None,
+            global: Arc::new(oc_util::Global::resolve()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            stop: Default::default(),
+            progress: Arc::new(|_| {}),
+            config: Arc::new(crate::tool::ToolConfig::default()),
+            host: host.clone(),
+        };
+        let run = |kind: Kind2, input: Value| {
+            let ctx = ctx();
+            async move { OpenCodeTool { kind }.execute(input, ctx).await.map(|r| r.output.unwrap()).map_err(|e| e.model_message()) }
+        };
+        let asked = || {
+            std::mem::take(&mut *host.asked.lock())
+                .into_iter()
+                .map(|r| json!({ "action": r.action, "resources": r.resources, "save": r.save, "metadata": r.metadata, "aliases": r.aliases }))
+                .collect::<Vec<_>>()
+        };
+        let ask = |action: &str, resource: &str, input: Value| {
+            json!({ "action": action, "resources": [resource], "save": ["*"], "metadata": { "input": input }, "aliases": null })
+        };
+
+        // Rename: the current session when none is named; an empty title fails before anything is asked.
+        assert_eq!(run(Kind2::SessionRename, json!({ "title": "  " })).await, Err("Session title must not be empty".into()));
+        assert!(asked().is_empty());
+        run(Kind2::SessionRename, json!({ "title": " New name " })).await.unwrap();
+        assert_eq!(asked(), [ask("opencode_session_rename", "ses_test", json!({ "sessionID": "ses_test", "title": "New name" }))]);
+        run(Kind2::SessionRename, json!({ "sessionID": "ses_other", "title": "Other" })).await.unwrap();
+        assert_eq!(asked(), [ask("opencode_session_rename", "ses_other", json!({ "sessionID": "ses_other", "title": "Other" }))]);
+
+        // Move: inside the project only the move is asked; outside it `external_directory` comes first, except for a
+        // worktree of the project.
+        run(Kind2::SessionMove, json!({ "directory": "lib" })).await.unwrap();
+        assert_eq!(asked(), [ask("opencode_session_move", "/project/lib", json!({ "sessionID": "ses_test", "directory": "/project/lib" }))]);
+        run(Kind2::SessionMove, json!({ "directory": "/elsewhere" })).await.unwrap();
+        let outside = asked();
+        assert_eq!(outside.iter().map(|r| r["action"].as_str().unwrap()).collect::<Vec<_>>(), ["external_directory", "opencode_session_move"]);
+        assert_eq!(outside[1]["resources"], json!(["/elsewhere"]));
+        run(Kind2::SessionMove, json!({ "directory": "/worktrees/side/src" })).await.unwrap();
+        assert_eq!(asked().iter().map(|r| r["action"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["opencode_session_move"]);
+
+        // Worktree: `edit` for the project directory, by its relative resource, with nothing but `*` to save.
+        run(Kind2::WorktreeCreate, json!({ "name": " side " })).await.unwrap();
+        assert_eq!(
+            asked(),
+            [json!({ "action": "edit", "resources": [".."], "save": ["*"], "metadata": null, "aliases": { "..": ["/project"] } })]
+        );
+        assert_eq!(*host.done.lock(), ["rename ses_test New name", "rename ses_other Other", "move ses_test /project/lib", "move ses_test /elsewhere", "move ses_test /worktrees/side/src", "worktree side"]);
+
+        // A refusal stops each one before it acts.
+        host.done.lock().clear();
+        for (action, kind, input) in [
+            ("opencode_session_rename", Kind2::SessionRename, json!({ "title": "No" })),
+            ("opencode_session_move", Kind2::SessionMove, json!({ "directory": "lib" })),
+            ("edit", Kind2::WorktreeCreate, json!({ "name": "no" })),
+        ] {
+            *host.denied.lock() = Some(action);
+            assert_eq!(run(kind, input).await, Err("The user declined this tool call".into()), "{action}");
+        }
+        assert!(host.done.lock().is_empty());
     }
 
     #[test]

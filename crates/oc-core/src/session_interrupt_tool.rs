@@ -100,6 +100,14 @@ impl Tool for SessionInterruptTool {
             }
             current = app.sessions.get(&id).map_err(failed)?.parent_id;
         }
+        // 2.7.0 (#77044): interrupting another session is asked, for that session.
+        let request = ctx.permission(
+            "opencode_session_interrupt",
+            vec![target.clone()],
+            Some(vec!["*".into()]),
+            Some(oc_tools::tool::meta(vec![("input", json!({ "sessionID": target }))])),
+        );
+        ctx.host.ask_permission(request).await.map_err(|e| e.into_tool_error(leaf.clone()))?;
         stop(&app, &target).await;
         let text = format!("Interrupted session {target}.");
         Ok(ToolResult { content: vec![oc_schema::ToolContent::Text { text: text.clone() }], output: Some(Value::String(text)), metadata: None })

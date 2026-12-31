@@ -23,10 +23,22 @@ use serde_json::{json, Value};
 
 struct NoHost;
 
+/// The `opencode_session_interrupt` requests asked, and whether they are refused.
+static INTERRUPT_ASKS: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+static INTERRUPT_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn interrupt_asks() -> Vec<Value> {
+    std::mem::take(&mut *INTERRUPT_ASKS.lock().unwrap())
+}
+
 #[async_trait]
 impl ToolHost for NoHost {
-    async fn ask_permission(&self, _request: PermissionRequest) -> Result<(), PermissionError> {
-        Ok(())
+    async fn ask_permission(&self, request: PermissionRequest) -> Result<(), PermissionError> {
+        if request.action != "opencode_session_interrupt" {
+            return Ok(());
+        }
+        INTERRUPT_ASKS.lock().unwrap().push(json!({ "resources": request.resources, "save": request.save, "metadata": request.metadata }));
+        if INTERRUPT_DENIED.load(std::sync::atomic::Ordering::SeqCst) { Err(PermissionError::Declined) } else { Ok(()) }
     }
 }
 
@@ -294,6 +306,8 @@ async fn the_cancel_tool_cancels_the_callers_own_background_work() {
     // A missing session's error has no message of its own, so a script sees the leaf too (as 2.4.6 shows it).
     let missing = interrupt.execute(json!({ "sessionID": "ses_missing" }), context(&on, &caller)).await.unwrap_err();
     assert_eq!(missing.model_message(), "Unable to interrupt session ses_missing");
+    // None of those got as far as asking (2.7.0, #77044).
+    assert!(interrupt_asks().is_empty());
     let target = session(None).await;
     let below = {
         let app = app.clone();
@@ -308,7 +322,15 @@ async fn the_cancel_tool_cancels_the_callers_own_background_work() {
     let top = start(&app.jobs, "cm_target", codemode(&target, "cm_target"), true);
     let nested = start(&app.jobs, "cm_below", codemode(&below, "cm_below"), true);
     tokio::task::yield_now().await;
+    // 2.7.0 (#77044): interrupting another session is asked, for that session; refused, nothing stops.
+    INTERRUPT_DENIED.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(call(&caller, &target).await, Err("The user declined this tool call".to_string()));
+    assert!(app.jobs.get("cm_target").is_some() && app.jobs.get("cm_below").is_some());
+    INTERRUPT_DENIED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let asked = json!({ "resources": [target], "save": ["*"], "metadata": { "input": { "sessionID": target } } });
+    assert_eq!(interrupt_asks(), [asked.clone()]);
     assert_eq!(call(&caller, &target).await, Ok(format!("Interrupted session {target}.")));
+    assert_eq!(interrupt_asks(), [asked]);
     tokio::time::timeout(Duration::from_secs(30), top).await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(30), nested).await.unwrap().unwrap();
     assert!(app.jobs.get("cm_target").is_none() && app.jobs.get("cm_below").is_none());

@@ -3,7 +3,7 @@
 //! whose folder is gone (session-create.test.ts, #70244).
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use oc_core::app::App;
@@ -15,16 +15,37 @@ use oc_tools::tool::{Tool, ToolConfig};
 use oc_tools::ToolContext;
 use serde_json::{json, Value};
 
-struct NoHost;
+/// Allows every permission but the actions in `denied`, and keeps what was asked.
+#[derive(Default)]
+struct Asked {
+    requests: Mutex<Vec<PermissionRequest>>,
+    denied: Mutex<Vec<&'static str>>,
+}
 
-#[async_trait]
-impl ToolHost for NoHost {
-    async fn ask_permission(&self, _request: PermissionRequest) -> Result<(), PermissionError> {
-        Ok(())
+impl Asked {
+    /// What was asked since the last call: action, resources, save patterns and metadata.
+    fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+            .into_iter()
+            .map(|r| json!({ "action": r.action, "resources": r.resources, "save": r.save, "metadata": r.metadata }))
+            .collect()
     }
 }
 
-fn context(dir: &Path, session: &str, depth: Option<u64>) -> ToolContext {
+#[async_trait]
+impl ToolHost for Asked {
+    async fn ask_permission(&self, request: PermissionRequest) -> Result<(), PermissionError> {
+        let denied = self.denied.lock().unwrap().contains(&request.action.as_str());
+        self.requests.lock().unwrap().push(request);
+        if denied { Err(PermissionError::Declined) } else { Ok(()) }
+    }
+
+    async fn worktree_list(&self, _project_id: &str) -> Result<Value, String> {
+        Ok(json!([]))
+    }
+}
+
+fn context(dir: &Path, session: &str, depth: Option<u64>, host: &Arc<Asked>) -> ToolContext {
     ToolContext {
         codemode: true,
         parent_call_id: None,
@@ -42,7 +63,7 @@ fn context(dir: &Path, session: &str, depth: Option<u64>) -> ToolContext {
         stop: Default::default(),
         progress: Arc::new(|_| {}),
         config: Arc::new(ToolConfig { subagent_depth: depth, ..Default::default() }),
-        host: Arc::new(NoHost),
+        host: host.clone(),
     }
 }
 
@@ -68,6 +89,7 @@ async fn cross_session_tools() {
     assert!(create.options().pinned && create.options().codemode);
     assert!(!prompt.options().pinned && prompt.options().codemode);
 
+    let host = Arc::new(Asked::default());
     let session = |parent: Option<&str>| {
         let app = app.clone();
         let location = parent.is_none().then(|| LocationRef { directory: dir.display().to_string(), workspace_id: None });
@@ -76,7 +98,7 @@ async fn cross_session_tools() {
     };
     let run = |tool: &Arc<dyn Tool>, caller: &str, input: Value, depth: Option<u64>| {
         let tool = tool.clone();
-        let ctx = context(&dir, caller, depth);
+        let ctx = context(&dir, caller, depth, &host);
         async move { tool.execute(input, ctx).await.map(|r| r.output.unwrap()).map_err(|e| e.model_message()) }
     };
     let origin = |session: &str| -> Vec<Value> {
@@ -90,9 +112,39 @@ async fn cross_session_tools() {
     let new = created["sessionID"].as_str().unwrap().to_string();
     assert_eq!(origin(&new), [json!({ "sessionID": caller })]);
     assert_eq!(app.sessions.get(&new).unwrap().agent.as_deref(), Some("build"));
-    // A directory that doesn't exist is refused.
+    // 2.7.0 (#77044): creating a session is asked, for its directory, with what the call gave and `*` to save.
+    let here = dir.display().to_string();
+    let ask = |action: &str, resource: &str, input: Value| json!({ "action": action, "resources": [resource], "save": ["*"], "metadata": { "input": input } });
+    assert_eq!(host.take(), [ask("opencode_session_create", &here, json!({ "directory": here, "prompt": "hi" }))]);
+    let full = json!({ "directory": ".", "title": "side", "agent": "build", "model": { "providerID": "none", "id": "none" }, "prompt": "go" });
+    let _ = run(&create, &caller, full, None).await;
+    let asked = host.take();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&asked[0]["metadata"]["input"]).unwrap(),
+        serde_json::to_string(&json!({ "directory": here, "title": "side", "agent": "build", "model": { "providerID": "none", "id": "none" }, "prompt": "go" })).unwrap()
+    );
+    // A directory that doesn't exist is refused, after the ask.
     let missing = run(&create, &caller, json!({ "directory": "nowhere" }), None).await.unwrap_err();
-    assert_eq!(missing, format!("Directory does not exist: {}", dir.join("nowhere").display()));
+    let nowhere = dir.join("nowhere").display().to_string();
+    assert_eq!(missing, format!("Directory does not exist: {nowhere}"));
+    assert_eq!(host.take(), [ask("opencode_session_create", &nowhere, json!({ "directory": nowhere }))]);
+    // 2.7.0 (#77050): a directory outside the project asks `external_directory` first; a refusal of either stops it.
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside = outside.canonicalize().unwrap().display().to_string();
+    let made = run(&create, &caller, json!({ "directory": outside }), None).await.unwrap();
+    assert_eq!(made["directory"], json!(outside));
+    let asked = host.take();
+    assert_eq!(asked.iter().map(|r| r["action"].as_str().unwrap()).collect::<Vec<_>>(), ["external_directory", "opencode_session_create"]);
+    assert_eq!(asked[1], ask("opencode_session_create", &outside, json!({ "directory": outside })));
+    for (denied, asks) in [("external_directory", 1), ("opencode_session_create", 2)] {
+        *host.denied.lock().unwrap() = vec![denied];
+        let refused = run(&create, &caller, json!({ "directory": outside }), None).await.unwrap_err();
+        assert_eq!(refused, "The user declined this tool call", "{denied}");
+        assert_eq!(host.take().len(), asks, "{denied}");
+    }
+    host.denied.lock().unwrap().clear();
 
     // "create refuses an agent that can't run a session"
     let refused = run(&create, &caller, json!({ "agent": "compaction" }), None).await.unwrap_err();
@@ -104,15 +156,26 @@ async fn cross_session_tools() {
     let caller = session(None).await;
     let subagent = session(Some(&caller)).await;
     let to = |target: &str| json!({ "sessionID": target, "text": "hi" });
+    host.take();
     assert_eq!(run(&prompt, &caller, to(&caller), None).await, Ok(json!({ "delivered": true })));
     assert_eq!(origin(&caller), [json!({ "sessionID": caller })]);
+    // 2.7.0 (#77044): prompting a session is asked, for that session.
+    assert_eq!(host.take(), [ask("opencode_session_prompt", &caller, json!({ "sessionID": caller, "text": "hi" }))]);
+    *host.denied.lock().unwrap() = vec!["opencode_session_prompt"];
+    assert_eq!(run(&prompt, &caller, to(&subagent), None).await, Err("The user declined this tool call".to_string()));
+    assert!(oc_core::inbox::list(&app.bus, &subagent).unwrap().is_empty());
+    host.denied.lock().unwrap().clear();
+    host.take();
     assert_eq!(run(&prompt, &caller, to(&subagent), None).await, Ok(json!({ "delivered": true })));
     // `queue` waits for the session's current work.
     run(&prompt, &caller, json!({ "sessionID": subagent, "text": "later", "queue": true }), None).await.unwrap();
     let deliveries: Vec<_> = oc_core::inbox::list(&app.bus, &subagent).unwrap().into_iter().map(|row| row.delivery).collect();
     assert_eq!(deliveries, [oc_schema::event::Delivery::Steer, oc_schema::event::Delivery::Queue]);
+    host.take();
     let unknown = run(&prompt, &caller, to("ses_missing"), None).await.unwrap_err();
     assert_eq!(unknown, "Unable to prompt session ses_missing");
+    // A session that isn't there fails before anything is asked.
+    assert!(host.take().is_empty());
 
     // "prompt from a subagent reaches its parent and another top-level session"
     let parent = session(None).await;
