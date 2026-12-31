@@ -1200,10 +1200,11 @@ pub fn step(rt: &Rt) {
 
 /// After a job waited for a blocking host call: a step of its own, and the turn that follows the wait.
 pub fn after_block(rt: &Rt) {
+    // The step is counted whether or not the clock is in use, so a place means the same in a run and its re-run.
+    rt.interrupt.counter.set(rt.interrupt.counter.get() + 1);
     if !rt.interrupt.timers.get() {
         return;
     }
-    rt.interrupt.counter.set(rt.interrupt.counter.get() + 1);
     let tag = crate::interp::runner::tag();
     if let Some(recorder) = rt.recorders.borrow().get(&tag) {
         recorder.publish(rt.interrupt.counter.get());

@@ -11,7 +11,8 @@ globals the host adds through extensions (core adds `fetch`, and with the opt-in
 `require` load those globals by Node module name (see Modules). Getters and setters and classes are supported since
 2.4.1 (see Getters and setters, Classes). BigInt is supported since 2.4.3. Private class members, decorators, arbitrary symbols, timers,
 exports, `eval`/`Function`, and TypeScript with runtime meaning are rejected with the same diagnostics as upstream.
-Since 2.6.4 programs are TypeScript: type-only syntax is erased before they run (see TypeScript). The exact support matrix is upstream's `interpreter-support.md`; behaviour, diagnostics, and model-visible
+Since 2.6.4 programs are TypeScript: type-only syntax is erased before they run (see TypeScript). Since 2.7.0
+`AbortController`, `AbortSignal` and `DOMException` are globals (see Abort signals and DOMException). The exact support matrix is upstream's `interpreter-support.md`; behaviour, diagnostics, and model-visible
 strings match upstream byte for byte (verified by replaying upstream's recorded test executions, see Tests).
 
 ## Architecture
@@ -386,15 +387,38 @@ execution is interrupted.
 - `tests/parser_acorn.rs` — parser vs acorn (with `allowImportExportEverywhere`) on 2 243 snippets (acorn 8.16, since
   2.6.4's catch-up) and all 15 008 vendored test262 files (acorn 8.15; AST and exact errors; regenerate with
   `node tests/fixtures/parser/gen.js`).
-- `tests/parser_typescript.rs` — TypeScript mode and parse diagnostics vs psychoscript 0.20.0 on 2 700 programs (the
-  snippets and `tests/fixtures/parser/ts-snippets.js`; `tests/recorder/estree-ts.ts` records them), and 43 TypeScript
-  programs and parse errors run and compiled as 2.6.4's Code Mode does (`tests/recorder/ts-cases.ts`).
+- `tests/parser_typescript.rs` — TypeScript mode and parse diagnostics vs psychoscript 0.22.0 (2.7.0) on 3 114
+  programs (the snippets and `tests/fixtures/parser/ts-snippets.js`, 414 of them written for 0.22.0;
+  `tests/recorder/estree-ts.ts` records them into `typescript-0.22.0.json`), and 43 TypeScript programs and parse
+  errors run and compiled as 2.6.4's Code Mode does (`tests/recorder/ts-cases.ts`). Of the 2 700 programs recorded
+  from 0.20.0, 0.22.0 answers 8 differently (see TypeScript).
+- `tests/psychoscript_0_22_0.rs` — 2.7.0's move to `psychoscript` 0.22.0 beyond the parser
+  (`psychoscript-0.22.0.json`, 276 programs recorded with `tests/recorder/cases-2.7.0.ts`): `DOMException`,
+  `AbortController` and `AbortSignal` (reasons, listeners and their order, `onabort`, `once`, `capture` and `signal`
+  options, listeners that throw, `AbortSignal.abort`, `any` and `timeout`, programs that wait on a timeout alone and
+  programs nothing can wake), what the console, JSON, `structuredClone` and a result make of them, signals and
+  DOMExceptions crossing to host functions and tools and back, the two messages for a template literal a backtick
+  closed early, and TypeScript programs. The older corpora give the same results under 0.22.0 (each was re-run
+  through 2.7.0's package; none needed re-recording).
+- `tests/fetch_signal.rs` — `fetch(url, { signal })` over a mock client that holds requests: upstream's "fetch
+  signal" tests (`core/test/codemode/fetch.test.ts`: a timeout and a controller giving up a request in flight, a
+  signal that aborted before the call, the 30 s limit skipped for a call with a signal, the signal kept across
+  redirects, what is no signal refused before the permission is asked), the reason the program gave as the
+  rejection, a body that is still arriving, and the order of the checks.
+- `tests/replay_timers.rs` — resume by replay with `AbortSignal.timeout`: a timeout that fired before a restart
+  fires at the same place of the re-run (while waiting on host work, while waiting on nothing else, in the middle of
+  a loop, in a session cell), one that had not fired keeps its deadline, and a re-run that can't follow its recording
+  is reported as gone another way.
 - `tests/upstream_2_2_7.rs` — the 2.2.6–2.2.7 module support: the 80 programs of
   `tests/fixtures/language-2.6.4/modules-2.2.7.json` (2.6.4's results), upstream's new `errors.test.ts`/
   `extensions.test.ts` cases, and `scanTools` on module code. The two `errors.test.ts` recordings of the replay corpus
   whose behaviour 2.2.7 changed (`import x from "y"`, `export const x = 1`) carry 2.2.7's results.
 - `tests/signatures.rs` — every recorded tool signature, catalog read, schema-rendering call, `toolExpression`, and
-  `searchSignature` against upstream (both corpora; 2.3.0's freeform tool signature waits for batch P1).
+  `searchSignature` against upstream (both corpora; 2.3.0's freeform tool signature waits for batch P1), and 2.7.0's
+  rendering of nullable and alternative schemas (`tests/fixtures/signatures-2.7.0.json`, recorded by
+  `tests/recorder/signature-cases.ts`): a nullable field documented on its one non-null `anyOf`/`oneOf` member takes
+  that member's description and JSDoc tags, and an `anyOf`/`oneOf` whose members only carry `required` no longer
+  hides the properties beside it.
 - `tests/search_ranking.rs` — `search` over a generated catalog of 400 tools (camelCase, kebab and snake names,
   plurals, nested namespaces with descriptions, parameter names): 272 programs (queries, namespace filters, paging,
   exact paths, unknown tools and namespace calls) with the results upstream 2.6.4 gives
@@ -666,7 +690,7 @@ About 1 in 5 000 generated nonsense patterns still differs (a run of six stars a
 Private class members, class static blocks, decorators, constructors other than classes (`new f()` on a program
 function), arbitrary `Symbol()` values and symbol-keyed properties (only `Symbol.iterator`/`asyncIterator`),
 exports and `import.meta`, `new.target`, `super()` in arrow functions, `with`, `debugger`, `eval`/`Function`, timers (`setTimeout`,
-`queueMicrotask`), `Proxy`/`Reflect`, `__defineGetter__` and friends, `for...in` skipping keys deleted during the loop,
+`queueMicrotask`; `AbortSignal.timeout` is the one thing that follows the clock), `Proxy`/`Reflect`, `__defineGetter__` and friends, `for...in` skipping keys deleted during the loop,
 `Request`/`Response`/`Blob`, `crypto.subtle`, non-UTF-8
 `TextDecoder`, a global `Intl` (see Intl), `Iterator.concat`/`zip`, array methods on array-likes (`Array.prototype.slice.call(arguments)`),
 TypeScript with runtime meaning (see TypeScript). Unsupported syntax is reported lazily (when reached) as
@@ -674,8 +698,8 @@ TypeScript with runtime meaning (see TypeScript). Unsupported syntax is reported
 
 ## TypeScript (2.6.4)
 
-`CodeMode` parses programs as TypeScript, as 2.6.4's `Language.make({ typescript: true })` does (psychoscript 0.20.0's
-acorn plugin, ported in `parser/typescript.rs`); `CodeMode::with_typescript(false)` keeps plain JavaScript, as the
+`CodeMode` parses programs as TypeScript, as 2.6.4's `Language.make({ typescript: true })` does (psychoscript's acorn
+plugin, ported in `parser/typescript.rs`; as of 0.22.0 since 2.7.0); `CodeMode::with_typescript(false)` keeps plain JavaScript, as the
 older upstream corpora replay. Type-only syntax leaves nothing behind: annotations, `interface`, `type`, `declare` and
 other ambient code, type-only namespaces, `import type` and type-only specifiers and exports, overload signatures,
 member modifiers (`public`, `readonly`, `abstract`, `declare`, `override`), optional and definite members, index
@@ -691,8 +715,24 @@ Parse errors follow 2.6.4: acorn's bare "Unexpected token" names the token as V8
 `Unexpected token ':'`, `Unexpected number`, `Unexpected string`, `Unexpected template string`, `Unexpected end of
 input`), and the message ends with a Babel-style code frame: the line before, the error's line (120 UTF-16 units of a
 longer one around the column, `…` marking cut sides) and a caret under the column. "Exports aren't available" and an
-oversized BigInt literal get the frame too. `tests/parser_typescript.rs` compares 2,700 programs (the acorn corpus and
-`ts-snippets.js`) with psychoscript 0.20.0's ESTree or diagnostic, and TypeScript programs with 2.6.4's results.
+oversized BigInt literal get the frame too. `tests/parser_typescript.rs` compares 3,114 programs (the acorn corpus and
+`ts-snippets.js`) with psychoscript 0.22.0's ESTree or diagnostic, and TypeScript programs with 2.6.4's results.
+
+What 0.22.0 (2.7.0) reads differently from 0.20.0:
+
+- `"use strict"` after declarations that are erased (`type A = 1; "use strict"`) still makes the program or function
+  body strict, so a legacy octal escape or `with` after it is a parse error; a string unwrapped from `as`,
+  `satisfies` or `!` is no directive.
+- An instantiation expression is not followed by a property access: `f<number>.call(...)` and `f<number>?.call(...)`
+  are parse errors at the `.` or `?.` (`f<number>?.(x)` and `f<number>(x)` are calls), and so is
+  `class A extends B<T>.C {}`.
+- `asserts is T` after a parameter list reads a parameter named `asserts`.
+- A namespace is type-only, and so erased, only if all it holds is: an export list (`export { type A }`,
+  `export type { A }`), a lone `;` or a declared value (`declare const x: number`) make it a namespace with runtime
+  values, which is refused; `declare const enum`, `declare namespace` and exported interfaces inside one are erased.
+- `export default interface` is erased like any interface, and `export import a = b.c` is refused as `import =` is.
+- A class member modifier ends at a line break (`public` then `x = 1` on the next line are two fields), and a second
+  `static` is the member's name.
 
 ### Automation code
 
@@ -701,7 +741,9 @@ oversized BigInt literal get the frame too. `tests/parser_typescript.rs` compare
   module name) with `import`/`require`, a syntax error or empty code (cases captured from upstream 2.3.1, re-recorded
   on 2.6.4 by `tests/recorder/scan-cases.ts`, in `tests/fixtures/scan_tools.jsonl`). The diagnostics say "Automation
   code must …" as in 2.3.1, located as 2.4.5 locates them, and a syntax error reads as 2.6.4's TypeScript parser
-  words it, with its code frame.
+  words it, with its code frame. Since 2.7.0 the cases of a `switch` share one scope that its discriminant is outside
+  of, and a class static block is a scope of its own whose `var` declarations stay inside it, so a `tools` or global
+  reference there is no longer taken for a local (or a local for the global).
 - `scan::scan_program(code, globals, forwarding)` is 2.4.1's `CodeMode.scanProgram` (#65236): the tools, plus each
   unshadowed reference to one of `globals` (its member, and the members later read on a call's result, through
   `forwarding` members such as `slice`; `None` when the value escapes) and the literal modules loaded. Core reads it
@@ -709,6 +751,75 @@ oversized BigInt literal get the frame too. `tests/parser_typescript.rs` compare
 - `CodeMode::with_bindings(vec![(name, json)])` binds read-only JSON globals (upstream `execute(code, bindings)`),
   which top-level declarations may shadow.
 - `parser::validate_regexp(pattern, flags)` exposes acorn's regular expression validation.
+
+## Abort signals and DOMException (2.7.0, psychoscript 0.22.0)
+
+`DOMException`, `AbortController` and `AbortSignal` are globals of every program and session cell
+(`stdlib/abort.rs`), with upstream's messages.
+
+- `DOMException(message = "", name = "Error")` inherits from `Error`, has the 25 legacy names with their codes
+  (`AbortError` 20, `TimeoutError` 23, `DataCloneError` 25, ...) as `code` and as constants on the constructor and
+  its prototype, can be extended by a class, and survives `structuredClone` with its name. As a result or a tool's
+  argument it is `{ name, message }` and its own enumerable fields.
+- `AbortController` has `signal` and `abort(reason)`. `AbortSignal` has `aborted`, `reason`, `throwIfAborted()`,
+  `onabort`, `addEventListener("abort", listener, { once, capture, signal })` and `removeEventListener`, and the
+  static `abort(reason)`, `any(iterable)` and `timeout(ms)`: exactly what 0.22.0 has. A listener is a function
+  (called with the signal as `this`) or an object with `handleEvent`; all listeners of one signal get the same
+  event object. They run inside `abort()`, the sources of an `AbortSignal.any` composite before the composite. A
+  listener that throws ends nothing: what it threw is a warning of the run, after its unhandled rejections.
+  Neither class can be extended or cloned, and `new AbortSignal()` is refused.
+- Programs have no timers, and `AbortSignal.timeout(ms)` is the one thing that follows the wall clock. A timeout
+  does not abort when its time passes but at the next *turn* of the clock after it: when the program has run for a
+  millisecond without stopping (looked at every 256 steps), when a blocking host call returns, when the program
+  wakes from waiting on host work, and when it waits on nothing but a timeout signal that has a listener (it then
+  sleeps until that timeout, instead of failing as a program that waits on a promise nothing can settle). Between
+  turns nothing changes, so no signal aborts in the middle of a step, and `timeout(0)` is not aborted in the
+  statement that makes it. The console shows a signal as it stands, without asking the clock.
+- A signal crosses to a host function as `HostValue::Signal` (a `HostSignal`: `aborted()`, `reason()`,
+  `cancelled()`), the same handle each time, aborted with a copy of the program's reason when the signal aborts (the
+  default `AbortError` when the reason can't be copied). A tool gets `{}` for one. A controller can't cross, and a
+  host can't hand a signal back. A host `DOMException` (`HostValue::DomException`) arrives as a program
+  `DOMException` and one crosses out as one, `name` kept.
+- `fetch(url, { signal })` (core's `fetch`, `web.rs`): the signal must be an `AbortSignal`, `null` or absent, checked
+  before anything else (`TypeError: fetch signal must be an AbortSignal.`), then a `file:` URL, credentials in the
+  URL and the body, in 2.7.0's order. A call with a signal has no 30 s limit: the signal alone gives up the request
+  in flight (at every redirect hop) and a body that is still arriving, and the call or the read rejects with the
+  signal's reason, a `DOMException` `AbortError` or `TimeoutError` unless the program gave another. A signal that
+  already aborted sends nothing, after the permission was asked. Without a signal the 30 s limit now rejects with a
+  `DOMException` `TimeoutError` (an `Error` before 2.7.0, when a host DOMException crossed as one).
+
+Sessions save signals (snapshot revision 4, see `snapshot.rs`): a saved signal keeps its state, listeners and
+deadline. Like psychoscript 0.22.0, which moved its snapshot format on for them, 2.7.0 reads no session saved by an
+older release.
+
+### Timeouts and resume by replay
+
+Upstream resumes a suspended script from a snapshot of its VM, clock included. ocd runs the script again from its
+recording (`replay.rs`), so the recording also holds the clock: the time each timeout was made at is a clock draw,
+and every turn that let a timeout pass is kept as a `Turn` with the wall-clock time it saw and its place in the
+program (the count of the interpreter's steps: its checks, the jobs it started, the blocking host calls it waited
+for). A re-run takes the same turns at the same places and no others until its recording is used up. So:
+
+- a timeout that fired before the restart fires again at the same step of the re-run, with the listeners running in
+  the same order, however long the script was down; it is not armed again from the wall clock;
+- a timeout that had not fired keeps the deadline it was made with: if that passed while the script was down it
+  fires at the first turn after the re-run goes live, as it would have had the script kept running;
+- a re-run that never reaches the place of a recorded turn went another way than the run it replays, and is
+  reported lost like one whose draws or settlements differ.
+
+Differences from upstream this leaves:
+
+- Upstream's clock turns after every millisecond slice of a long job; ocd looks at the clock every 256 steps, so a
+  busy loop sees its timeout a fraction of a millisecond later or earlier than upstream would. No program can tell
+  the two apart except by counting its own iterations.
+- A session's cells share one clock. A cell replays the turns of its own recording; when several cells run at once
+  and only some are replayed, a timeout of another cell can be seen to pass at another place than before the
+  restart.
+- The places are steps of this interpreter, so a recording is replayed faithfully by the build that made it. After
+  an upgrade that changes how many steps a program takes, a re-run with recorded turns can be reported as gone
+  another way instead of resuming.
+- A request `fetch` had sent and the program gave up through its signal is not sent again on a re-run (core's
+  journal keeps that it was given up); upstream's snapshot has no request to repeat either.
 
 ## Known differences from upstream
 
@@ -723,7 +834,8 @@ oversized BigInt literal get the frame too. `tests/parser_typescript.rs` compare
   levels, member/call chain links included) fails with upstream's "Execution exceeded the maximum nesting depth."
   before running, where upstream fails when its evaluation overflows Bun's stack.
 - Upstream's runner yields to the host every millisecond of a long job (so other Effect fibers keep running); here
-  each execution has its own thread, so there is nothing to yield to. A synchronous generator body that awaits
+  each execution has its own thread, so there is nothing to yield to (the clock of `AbortSignal.timeout` still turns
+  there, see Abort signals and DOMException). A synchronous generator body that awaits
   across its caller (only possible through `search(...)` arguments holding promises inside a generator) is not
   supported.
 - `scan_tools` walks the parser's ESTree JSON (classes whole since 2.4.1), where `new.target` and `import.meta`

@@ -118,6 +118,78 @@ async fn a_session_without_a_store_cannot_unload_and_an_idle_one_saves() {
     assert!(saved.0.ends_with(" bytes, more than the 10-byte limit, so it couldn't be saved."), "{}", saved.0);
 }
 
+/// 2.7.0: signals are saved with their state, listeners and deadlines, and DOMExceptions with their names.
+#[tokio::test(flavor = "current_thread")]
+async fn signals_and_dom_exceptions_are_kept() {
+    let runtime = runtime();
+    let session = runtime.session(SessionOptions::default());
+    let made = value(
+        &session,
+        r#"
+        const seen = []
+        const controller = new AbortController(), signal = controller.signal
+        const stop = new AbortController()
+        signal.addEventListener('abort', (event) => seen.push(['listener', event.type]))
+        signal.onabort = () => seen.push('onabort')
+        signal.addEventListener('abort', () => seen.push('once'), { once: true })
+        signal.addEventListener('abort', () => seen.push('tied'), { signal: stop.signal })
+        const any = AbortSignal.any([signal, new AbortController().signal])
+        any.addEventListener('abort', () => seen.push(['any', any.reason]))
+        const done = AbortSignal.abort('earlier')
+        const spent = AbortSignal.timeout(1)
+        const far = AbortSignal.timeout(3600000)
+        const dom = new DOMException('gone', 'NetworkError')
+        class Mine extends DOMException {}
+        const mine = new Mine('mine', 'AbortError')
+        0
+        "#,
+    )
+    .await;
+    assert_eq!(made["ok"], json!(true), "{made}");
+    let saved = session.save(None).await.unwrap();
+    // The timeout of one millisecond runs out while the session is saved.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let restored = runtime.restore_session(&saved, SessionOptions::default()).unwrap();
+    let after = value(
+        &restored,
+        r#"
+        const before = [signal.aborted, any.aborted, done.aborted, done.reason, far.aborted, typeof signal.onabort,
+            controller.signal === signal, signal instanceof AbortSignal, String(controller)]
+        stop.abort()
+        controller.abort('now')
+        controller.abort('again')
+        const out = [before, seen, signal.reason, any.reason, spent.aborted, spent.reason.name,
+            [dom.name, dom.message, dom.code, dom instanceof DOMException, dom instanceof Error],
+            [mine.name, mine.code, mine instanceof Mine, mine instanceof DOMException]]
+        out
+        "#,
+    )
+    .await;
+    assert_eq!(
+        after["value"],
+        json!([
+            [false, false, true, "earlier", false, "function", true, true, "[object AbortController]"],
+            [["listener", "abort"], "onabort", "once", ["any", "now"]],
+            "now",
+            "now",
+            true,
+            "TimeoutError",
+            ["NetworkError", "gone", 19, true, true],
+            ["AbortError", 20, true, true],
+        ]),
+        "{after}"
+    );
+    // The far timeout still waits for its hour, and a listener on it keeps a cell that waits on it alone from
+    // stalling: the cell runs into its own time limit instead.
+    let extensions = vec![oc_codemode::web::extension(Arc::new(Mock))];
+    let limits = ExecutionLimits { timeout_ms: Some(300.0), ..Default::default() };
+    let quick = CodeMode::new(Vec::new(), Arc::new(NoTools), extensions, limits).unwrap();
+    let restored = quick.restore_session(&saved, SessionOptions::default()).unwrap();
+    let waiting = value(&restored, "await new Promise((resolve) => far.addEventListener('abort', resolve))").await;
+    assert_eq!(waiting["ok"], json!(false));
+    assert!(waiting["error"]["message"].as_str().unwrap().contains("timed out"), "{waiting}");
+}
+
 /// An in-memory store for the shape test.
 #[derive(Default)]
 struct Blobs(std::sync::Mutex<Vec<Vec<u8>>>);
@@ -185,17 +257,19 @@ fn shape(doc: &serde_json::Value) -> String {
 /// format alone keeps every saved session (as psychoscript 0.16.0's build id does).
 #[tokio::test(flavor = "current_thread")]
 async fn the_snapshot_shape_is_pinned_to_its_revision() {
-    const BUILD: &str = "ocd-codemode session-3";
+    const BUILD: &str = "ocd-codemode session-4";
     const SHAPE: &str = "\
         binding [6]\n\
         cell h\n\
         cell u\n\
         cell v\n\
         changed path,props,proto,x,items\n\
-        doc format,build,globalObject,counter,sources,bindings,orphans,islands,changed,console,heap\n\
+        doc format,build,globalObject,counter,sources,bindings,orphans,islands,changed,console,clock,heap\n\
         env p,src,v\n\
         island key,names,cells,summaries,externs\n\
         obj A p,x,props,k\n\
+        obj Ac p,x,props,k,s\n\
+        obj As p,x,props,k,ab,r,on,ls,nl,src,dep,rm,at,rt,ct\n\
         obj B p,x,props,k,len,target,this,args\n\
         obj D p,x,props,k,t\n\
         obj Hd p,x,props,k,map,cookies\n\
@@ -269,6 +343,8 @@ async fn the_snapshot_shape_is_pinned_to_its_revision() {
         const url = new URL("https://example.test/p?q=1");
         const ab = new ArrayBuffer(4); const u8 = new Uint8Array(ab, 1, 2); const dv = new DataView(ab);
         const buf = Buffer.from("hi");
+        const controller = new AbortController(); controller.signal.onabort = () => {};
+        const timed = AbortSignal.timeout(60000); const dom = new DOMException("m", "AbortError");
         const args = (function () { return arguments })(1, 2);
         Math.custom = { added: true }; delete Math.custom2; Object.preventExtensions(JSON);
         list[0] = 2;
