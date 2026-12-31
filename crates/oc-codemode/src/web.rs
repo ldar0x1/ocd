@@ -193,14 +193,15 @@ impl HostFunction for Fetch {
                 Err(HostValue::error("TypeError", "fetch cannot be used with credentials in the URL."))
             }));
         }
-        if refused_body(&args) {
-            return HostCall::Pending(Box::pin(async { Err(type_error(BODY_REFUSED)) }));
-        }
         // `fetchOpencode`: a valid URL is checked as the `opencode api` command that would make the call (2.4.3,
-        // #65931); ocd has no in-process OpenCode API, so it is then refused.
+        // #65931); ocd has no in-process OpenCode API, so it is then refused. Its body is looked at after its URL,
+        // and only by a call that has an API to go on to (2.7.0: where there is none, that is the answer).
         if let Some(api) = parsed.as_ref().filter(|u| u.scheme() == "opencode") {
             if let Some(error) = opencode_path_error(&url, parsed.as_ref()) {
                 return HostCall::Pending(Box::pin(async move { Err(error) }));
+            }
+            if self.api_authorize.is_some() && refused_body(&args) {
+                return HostCall::Pending(Box::pin(async { Err(type_error(BODY_REFUSED)) }));
             }
             let path = opencode_api_path(api);
             let method = args
@@ -218,6 +219,9 @@ impl HostFunction for Fetch {
                 }
                 Err(refusal)
             }));
+        }
+        if refused_body(&args) {
+            return HostCall::Pending(Box::pin(async { Err(type_error(BODY_REFUSED)) }));
         }
         let client = self.client.clone();
         let authorize = self.authorize.clone();

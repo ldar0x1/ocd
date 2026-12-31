@@ -782,7 +782,8 @@ What 0.22.0 (2.7.0) reads differently from 0.20.0:
   `DOMException` and one crosses out as one, `name` kept.
 - `fetch(url, { signal })` (core's `fetch`, `web.rs`): the signal must be an `AbortSignal`, `null` or absent, checked
   before anything else (`TypeError: fetch signal must be an AbortSignal.`), then a `file:` URL, credentials in the
-  URL and the body, in 2.7.0's order. A call with a signal has no 30 s limit: the signal alone gives up the request
+  URL and the body, in 2.7.0's order (an `opencode:` URL's body is looked at only by a call that has an API to go
+  on to, after its URL). A call with a signal has no 30 s limit: the signal alone gives up the request
   in flight (at every redirect hop) and a body that is still arriving, and the call or the read rejects with the
   signal's reason, a `DOMException` `AbortError` or `TimeoutError` unless the program gave another. A signal that
   already aborted sends nothing, after the permission was asked. Without a signal the 30 s limit now rejects with a

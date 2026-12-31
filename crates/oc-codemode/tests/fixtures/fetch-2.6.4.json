@@ -2092,7 +2092,7 @@
   {
    "code": "try { await fetch(\"opencode:///api/session\", { method: \"POST\", body: { a: 1 } }); return \"sent\" } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"Error\",\"opencode:// URLs are unavailable in this environment.\"]",
     "toolCalls": [
      {
       "tool": "fetch",
