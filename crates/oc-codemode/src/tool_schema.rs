@@ -311,9 +311,33 @@ fn types_of(schema: &Map<String, Json>) -> Vec<String> {
     }
 }
 
+/// Generators such as Effect and Pydantic describe a nullable field on its one non-null `anyOf`/`oneOf` member, not
+/// on the field itself: that member's metadata documents the field, the field's own annotations taking precedence
+/// (2.7.0, #76186).
+fn documented(schema: &Map<String, Json>) -> std::borrow::Cow<'_, Map<String, Json>> {
+    let listed = match schema.get("anyOf") {
+        Some(Json::Null) | None => schema.get("oneOf"),
+        some => some,
+    };
+    let Some(Json::Array(listed)) = listed else { return std::borrow::Cow::Borrowed(schema) };
+    let mut members = listed.iter().filter(|item| {
+        let item = obj(item);
+        type_str(item) != Some("null") && !effect_number_sentinel(item)
+    });
+    let (Some(member), None) = (members.next(), members.next()) else { return std::borrow::Cow::Borrowed(schema) };
+    let mut merged = obj(member).clone();
+    for (key, value) in schema {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged.shift_remove("anyOf");
+    merged.shift_remove("oneOf");
+    std::borrow::Cow::Owned(merged)
+}
+
 // Neutralize `*/` so model-provided schema text cannot terminate generated documentation.
-fn jsdoc(schema: &Json, pad: &str) -> String {
-    let s = obj(schema);
+fn jsdoc(field: &Json, pad: &str) -> String {
+    let documented = documented(obj(field));
+    let s = &*documented;
     let mut content = doc_lines(s, pad.len());
     let types = types_of(s);
     let mut append = |label: &str, child: &Json| {
@@ -433,6 +457,12 @@ fn render(schema: &Json, ctx: &Ctx, depth: usize, seen: &HashSet<String>) -> Str
         };
         if items.iter().any(|i| type_str(obj(i)) == Some("number")) {
             items.retain(|i| !effect_number_sentinel(obj(i)));
+        }
+        // `anyOf: [{ required: ["id"] }, { required: ["name"] }]` only says which of the sibling properties must be
+        // present; its members are not types of their own, so the signature is the object without the union (2.7.0,
+        // #76487).
+        if !items.is_empty() && items.iter().all(|i| !obj(i).is_empty() && obj(i).keys().all(|key| key == "required")) {
+            return render(&without(s, &["anyOf", "oneOf"]), nested, depth, seen);
         }
         if items.iter().any(|i| type_str(obj(i)) == Some("number"))
             && items.iter().all(|i| type_str(obj(i)) == Some("number") || effect_number_sentinel(obj(i)))
@@ -590,7 +620,7 @@ pub fn input_properties(input: &ToolSchema) -> Vec<InputProperty> {
             .into_iter()
             .map(|(name, value)| InputProperty {
                 name: name.clone(),
-                description: obj(value).get("description").and_then(|d| d.as_str()).map(String::from),
+                description: documented(obj(value)).get("description").and_then(|d| d.as_str()).map(String::from),
                 required: required.contains(name),
             })
             .collect(),

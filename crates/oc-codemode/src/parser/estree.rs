@@ -13,6 +13,17 @@ use serde_json::{Map, Value, json};
 thread_local! {
     /// Whether classes are emitted whole (for `scan`) rather than as bare nodes (for the parser comparison).
     static FULL_CLASSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a class static block carries its statements (for `scan`; the parser comparison leaves it empty).
+    static STATIC_BODIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`to_estree_full`] with the statements of class static blocks, which `scan` walks (2.7.0: a static block is a
+/// scope of its own).
+pub fn to_estree_scan(program: &Program) -> Value {
+    STATIC_BODIES.with(|f| f.set(true));
+    let out = to_estree_full(program);
+    STATIC_BODIES.with(|f| f.set(false));
+    out
 }
 
 /// ESTree JSON with class declarations and expressions in full, as acorn gives them (2.4.1: classes run, so `scan`
@@ -66,9 +77,9 @@ fn class(c: &Class, ty: &str) -> Value {
                 m.insert("value".into(), opt(value, expr));
                 Value::Object(m)
             }
-            ClassMember::StaticBlock { loc } => {
+            ClassMember::StaticBlock { loc, body } => {
                 let mut m = node("StaticBlock", *loc);
-                m.insert("body".into(), json!([]));
+                m.insert("body".into(), if STATIC_BODIES.with(|f| f.get()) { stmts(body) } else { json!([]) });
                 Value::Object(m)
             }
         });

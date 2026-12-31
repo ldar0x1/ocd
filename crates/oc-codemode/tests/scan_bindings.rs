@@ -98,3 +98,29 @@ fn ignores_tools_shadowed_by_a_loop_variable() {
         assert_eq!(oc_codemode::scan::scan_tools(code).map_err(|d| d.message), Ok(Vec::<String>::new()), "{code}");
     }
 }
+
+// scan.test.ts (2.7.0, #74426) "ignores tools shadowed inside a switch or a class static block": the cases of a
+// switch share one scope, which its discriminant is outside of, and a static block keeps its `var`s.
+#[test]
+fn ignores_tools_shadowed_inside_a_switch_or_a_class_static_block() {
+    use oc_codemode::scan::scan_tools;
+    for code in [
+        "switch (1) { case 1: const tools = { a: { b() {} } }; tools.a.b() }\nreturn []",
+        "switch (1) { case 0: let tools = { a: { b() {} } }; break; default: tools.a.b() }\nreturn []",
+        "class C { static { const tools = { a: { b() {} } }; tools.a.b() } }\nreturn []",
+        "class C { static { if (true) { var tools = { a: { b() {} } } } tools.a.b() } }\nreturn []",
+    ] {
+        assert_eq!(scan_tools(code).map_err(|d| d.message), Ok(Vec::<String>::new()), "{code}");
+    }
+    assert_eq!(
+        scan_tools(
+            "switch (1) { case 1: { const tools = 1 } await tools.slack.post({}) }\nclass C { static { var tools = 1 } }\nreturn await tools.files.read({})"
+        )
+        .map_err(|d| d.message),
+        Ok(vec!["slack.post".to_string(), "files.read".to_string()])
+    );
+    assert_eq!(
+        scan_tools("switch (await tools.files.delete({})) { case 1: const tools = 1 }\nreturn 1").map_err(|d| d.message),
+        Ok(vec!["files.delete".to_string()])
+    );
+}

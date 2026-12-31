@@ -234,3 +234,75 @@ fn all_of_checks_refs_shared_across_branches() {
         "{ count?: number } & { again?: { count?: number } }"
     );
 }
+
+// signature.test.ts (2.7.0, #76186) "nullable fields documented on their non-null anyOf or oneOf member get that
+// JSDoc".
+#[test]
+fn nullable_fields_take_the_jsdoc_of_their_non_null_member() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "timeoutMs": {
+                "anyOf": [{ "type": "number", "description": "Maximum wait time", "minimum": 0 }, { "type": "null" }],
+                "default": 30000
+            },
+            "cursor": { "oneOf": [{ "type": "null" }, { "type": "string", "description": "Page cursor" }] },
+            "label": { "anyOf": [{ "type": "string", "description": "Inner" }, { "type": "null" }], "description": "Outer" },
+            "either": {
+                "anyOf": [{ "type": "string", "description": "Text" }, { "type": "number", "description": "Count" }]
+            }
+        }
+    });
+    assert_eq!(
+        json_schema_to_typescript(&schema, true),
+        [
+            "{",
+            "  /** Maximum wait time. @default 30000 @minimum 0 */",
+            "  timeoutMs?: number | null,",
+            "  /** Page cursor */",
+            "  cursor?: null | string,",
+            "  /** Outer */",
+            "  label?: string | null,",
+            "  either?: string | number,",
+            "}",
+        ]
+        .join("\n")
+    );
+    let descriptions: Vec<Option<String>> =
+        input_properties(&ToolSchema::json(schema)).into_iter().map(|property| property.description).collect();
+    assert_eq!(
+        descriptions,
+        vec![Some("Maximum wait time".to_string()), Some("Page cursor".to_string()), Some("Outer".to_string()), None]
+    );
+}
+
+// signature.test.ts (2.7.0, #76487) "keeps properties beside an anyOf or oneOf of required-only members".
+#[test]
+fn required_only_alternatives_keep_the_properties_beside_them() {
+    let properties = json!({ "id": { "type": "string" }, "name": { "type": "string" } });
+    let members = json!([{ "required": ["id"] }, { "required": ["name"] }]);
+    for key in ["anyOf", "oneOf"] {
+        let mut schema = json!({ "type": "object", "properties": properties });
+        schema[key] = members.clone();
+        assert_eq!(json_schema_to_typescript(&schema, false), "{ id?: string; name?: string }", "{key}");
+    }
+}
+
+/// `fixtures/signatures-2.7.0.json`: schemas around 2.7.0's two rendering rules, with what upstream's
+/// `jsonSchemaToTypeScript` gives compact and pretty and the descriptions `inputProperties` reads
+/// (`tests/recorder/signature-cases.ts`).
+#[test]
+fn signatures_match_upstream_2_7_0() {
+    let cases: Vec<Json> = serde_json::from_str(include_str!("fixtures/signatures-2.7.0.json")).unwrap();
+    assert!(cases.len() >= 16);
+    for case in &cases {
+        let schema = &case["schema"];
+        assert_eq!(json!(json_schema_to_typescript(schema, false)), case["compact"], "compact {schema}");
+        assert_eq!(json!(json_schema_to_typescript(schema, true)), case["pretty"], "pretty {schema}");
+        let properties: Vec<Json> = input_properties(&ToolSchema::json(schema.clone()))
+            .into_iter()
+            .map(|property| json!([property.name, property.description, property.required]))
+            .collect();
+        assert_eq!(Json::Array(properties), case["properties"], "properties {schema}");
+    }
+}

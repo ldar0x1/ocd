@@ -44,13 +44,23 @@ impl StmtContext {
 
 impl Parser {
     pub(super) fn parse_top_level(&mut self) -> R<ast::Program> {
+        // TypeScript (psychoscript 0.22.0): a `"use strict"` after erased declarations (`type A = 1; "use strict"`)
+        // makes the program strict, which acorn's reading of the source text before the first token cannot see.
+        if self.typescript && !self.strict && self.ts_program_starts_strict() {
+            self.strict = true;
+            self.ts_relex_first_token()?;
+        }
         let mut body = Vec::new();
         while self.ty != TT::Eof {
             body.push(self.parse_statement(None, true)?);
         }
         self.adapt_directive_prologue(&mut body);
-        // TypeScript: erased declarations leave the body after its directives are read, as the plugin filters it.
-        drop_erased(&mut body);
+        // TypeScript: erased declarations leave the body after its directives are read, as the plugin filters it, and
+        // the directives are then read again over what is left.
+        if self.typescript {
+            drop_erased(&mut body);
+            self.adapt_directive_prologue(&mut body);
+        }
         self.next(false)?;
         let loc = ast::Loc { line: 1, column: 0, start: 0, end: self.last_tok_end as u32 };
         Ok(ast::Program { body, loc, oversized_bigint: self.oversized_bigint, typescript: self.typescript })
@@ -729,7 +739,7 @@ impl Parser {
                     .raise(key.loc.start as usize, &format!("Identifier '#{}' has already been declared", key.name)));
             }
             members.push(match element {
-                ClassElement { key: None, loc, .. } => crate::ast::ClassMember::StaticBlock { loc },
+                ClassElement { key: None, loc, block, .. } => crate::ast::ClassMember::StaticBlock { loc, body: block },
                 ClassElement { key: Some(key), method: Some(value), kind, is_static, loc, .. } => {
                     crate::ast::ClassMember::Method {
                         key,
@@ -841,7 +851,7 @@ impl Parser {
         if self.eat_contextual("static")? {
             // A static initialization block.
             if self.eat(TT::BraceL)? {
-                self.parse_class_static_block()?;
+                let block = self.parse_class_static_block()?;
                 let loc = self.finish_loc(start, start_loc);
                 return Ok(Some(ClassElement {
                     is_method: false,
@@ -851,6 +861,7 @@ impl Parser {
                     key: None,
                     method: None,
                     field: None,
+                    block,
                     loc,
                 }));
             }
@@ -909,11 +920,11 @@ impl Parser {
             let (value, _) =
                 self.parse_class_method(&key, kind, is_static, is_generator, is_async, allows_direct_super)?;
             let loc = self.finish_loc(start, start_loc);
-            Ok(Some(ClassElement { is_method: true, kind, is_static, start, key: Some(key), method: Some(value), field: None, loc }))
+            Ok(Some(ClassElement { is_method: true, kind, is_static, start, key: Some(key), method: Some(value), field: None, block: Vec::new(), loc }))
         } else {
             let field = self.parse_class_field(&key, is_static)?;
             let loc = self.finish_loc(start, start_loc);
-            Ok(Some(ClassElement { is_method: false, kind: "field", is_static, start, key: Some(key), method: None, field, loc }))
+            Ok(Some(ClassElement { is_method: false, kind: "field", is_static, start, key: Some(key), method: None, field, block: Vec::new(), loc }))
         }
     }
 
@@ -986,16 +997,18 @@ impl Parser {
         Ok(field)
     }
 
-    pub(super) fn parse_class_static_block(&mut self) -> R<()> {
+    pub(super) fn parse_class_static_block(&mut self) -> R<Vec<Stmt>> {
         let old_labels = std::mem::take(&mut self.labels);
         self.enter_scope(SCOPE_CLASS_STATIC_BLOCK | SCOPE_SUPER);
+        let mut body = Vec::new();
         while self.ty != TT::BraceR {
-            self.parse_statement(None, false)?;
+            body.push(self.parse_statement(None, false)?);
         }
+        drop_erased(&mut body);
         self.next(false)?;
         self.exit_scope();
         self.labels = old_labels;
-        Ok(())
+        Ok(body)
     }
 }
 

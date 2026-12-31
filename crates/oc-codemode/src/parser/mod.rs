@@ -39,7 +39,7 @@ mod unicode_data;
 use std::fmt;
 
 #[doc(hidden)]
-pub use estree::{to_estree, to_estree_full};
+pub use estree::{to_estree, to_estree_full, to_estree_scan};
 
 /// A syntax error, as acorn reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]

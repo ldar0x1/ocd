@@ -1,7 +1,7 @@
 //! Compares the parser's TypeScript mode, and the diagnostics a program's parse fails with, against psychoscript
-//! 0.20.0 (opencode 2.6.4's language).
+//! 0.22.0 (opencode 2.7.0's language).
 //!
-//! `tests/fixtures/parser/typescript-0.20.0.json` holds what `parseProgram(code, { typescript: true })` gives for each
+//! `tests/fixtures/parser/typescript-0.22.0.json` holds what `parseProgram(code, { typescript: true })` gives for each
 //! program of `snippets.js` (the JavaScript corpus) and `ts-snippets.js`: the erased ESTree, or the diagnostic with its
 //! code frame. `tests/recorder/estree-ts.ts` records it (see its header).
 //!
@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 const STACK: usize = 256 << 20;
 
-/// What 2.6.4 makes of a program: `{"ast": ...}`, or `{"error": <diagnostic>}`.
+/// What the parser makes of a program: `{"ast": ...}`, or `{"error": <diagnostic>}`.
 fn run(src: &str) -> Value {
     match oc_codemode::codemode::compile(src) {
         Err(diagnostic) => json!({ "error": diagnostic }),
@@ -31,11 +31,11 @@ fn run(src: &str) -> Value {
 }
 
 #[test]
-fn typescript_corpus_matches_psychoscript_0_20_0() {
+fn typescript_corpus_matches_psychoscript_0_22_0() {
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(|| {
-            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parser/typescript-0.20.0.json");
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parser/typescript-0.22.0.json");
             let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
             assert!(cases.len() > 2000, "the corpus is missing programs");
             let mut failures = Vec::new();

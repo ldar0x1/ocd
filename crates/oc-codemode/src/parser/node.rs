@@ -47,6 +47,8 @@ pub(super) struct ClassElement {
     /// A method's function, or a field's initializer.
     pub method: Option<std::rc::Rc<crate::ast::Function>>,
     pub field: Option<crate::ast::Expr>,
+    /// A static block's statements.
+    pub block: Vec<crate::ast::Stmt>,
     pub loc: crate::ast::Loc,
 }
 

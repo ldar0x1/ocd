@@ -68,7 +68,7 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
     let code = code.to_string();
     let worker = std::thread::Builder::new().name("codemode-scan".into()).stack_size(STACK_SIZE).spawn(move || {
         let program = crate::codemode::parse_source(&code, true)?;
-        Ok::<Value, Diagnostic>(crate::parser::to_estree_full(&program))
+        Ok::<Value, Diagnostic>(crate::parser::to_estree_scan(&program))
     });
     let tree = match worker.map(|w| w.join()) {
         Ok(Ok(result)) => result?,
@@ -83,7 +83,7 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
         referenced: Vec::new(),
         local_uses: std::collections::HashMap::new(),
         modules: Vec::new(),
-        scopes: vec![(0, collect_scope(&tree, true))],
+        scopes: vec![(0, collect_scope(body_of(&tree), true))],
         next_scope: 1,
         ancestors: Vec::new(),
     };
@@ -127,7 +127,7 @@ pub(crate) fn referenced_names(program: &crate::ast::Program, names: &[&str]) ->
         referenced: Vec::new(),
         local_uses: std::collections::HashMap::new(),
         modules: Vec::new(),
-        scopes: vec![(0, collect_scope(&tree, true))],
+        scopes: vec![(0, collect_scope(body_of(&tree), true))],
         next_scope: 1,
         ancestors: Vec::new(),
     };
@@ -278,12 +278,21 @@ impl<'a> Scanner<'a, '_> {
         }
         let pushed = enter_node_scope(node);
         let had = pushed.is_some();
+        self.ancestors.push(node);
+        // A switch's discriminant is evaluated outside the scope its cases share.
+        let switch = kind(node) == "SwitchStatement";
+        let outer = if switch { field(node, "discriminant").and_then(|d| self.visit(d)) } else { None };
         if let Some(scope) = pushed {
             self.scopes.push((self.next_scope, scope));
             self.next_scope += 1;
         }
-        self.ancestors.push(node);
-        let error = self.visit_children(node);
+        let error = if switch {
+            outer.or_else(|| {
+                node.get("cases").and_then(Value::as_array).into_iter().flatten().find_map(|case| self.visit(case))
+            })
+        } else {
+            self.visit_children(node)
+        };
         self.ancestors.pop();
         if had {
             self.scopes.pop();
@@ -430,11 +439,24 @@ fn enter_node_scope(node: &Value) -> Option<HashSet<String>> {
             if let Some(body) = field(node, "body")
                 && kind(body) == "BlockStatement"
             {
-                names.extend(collect_scope(body, true));
+                names.extend(collect_scope(body_of(body), true));
             }
             Some(names)
         }
-        "BlockStatement" => Some(collect_scope(node, false)),
+        "BlockStatement" => Some(collect_scope(body_of(node), false)),
+        // All cases of a switch share one lexical scope; a static block is function-like, so its `var`s stay inside
+        // it.
+        "SwitchStatement" => {
+            let consequents: Vec<Value> = node
+                .get("cases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|case| case.get("consequent").and_then(Value::as_array).cloned().unwrap_or_default())
+                .collect();
+            Some(collect_scope(&consequents, false))
+        }
+        "StaticBlock" => Some(collect_scope(body_of(node), true)),
         "CatchClause" => {
             let mut names = HashSet::new();
             if let Some(param) = field(node, "param") {
@@ -470,10 +492,14 @@ fn declared(declaration: &Value) -> HashSet<String> {
     names
 }
 
-fn collect_scope(container: &Value, include_var: bool) -> HashSet<String> {
+/// A node's `body` statements.
+fn body_of(container: &Value) -> &[Value] {
+    container.get("body").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+fn collect_scope(body: &[Value], include_var: bool) -> HashSet<String> {
     let mut names = HashSet::new();
-    let body = container.get("body").and_then(Value::as_array).cloned().unwrap_or_default();
-    for statement in &body {
+    for statement in body {
         match kind(statement) {
             "ImportDeclaration" => {
                 for specifier in statement.get("specifiers").and_then(Value::as_array).into_iter().flatten() {
@@ -494,7 +520,7 @@ fn collect_scope(container: &Value, include_var: bool) -> HashSet<String> {
         }
     }
     if include_var {
-        for statement in &body {
+        for statement in body {
             collect_nested_vars(statement, &mut names);
         }
     }
@@ -505,7 +531,7 @@ fn collect_nested_vars(node: &Value, names: &mut HashSet<String>) {
     if !is_node(node) {
         return;
     }
-    if matches!(kind(node), "FunctionDeclaration" | "FunctionExpression" | "ArrowFunctionExpression") {
+    if matches!(kind(node), "FunctionDeclaration" | "FunctionExpression" | "ArrowFunctionExpression" | "StaticBlock") {
         return;
     }
     if kind(node) == "VariableDeclaration" && node.get("kind").and_then(Value::as_str) == Some("var") {

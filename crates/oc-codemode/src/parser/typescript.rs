@@ -20,7 +20,7 @@ use super::chars::has_line_break;
 use super::node::InFor;
 use super::state::{Label, PErr, Parser, Pos, PrivateNameScope, R, Scope, TokVal};
 use super::tokentype::{Ctx, TT};
-use crate::ast::{self, ExportDecl, ExportSpec, Ident, Loc, ModuleName, Stmt};
+use crate::ast::{self, ExportDecl, ExportSpec, Expr, Ident, Loc, ModuleName, Stmt};
 use std::collections::{HashMap, HashSet};
 
 /// The type of the placeholder a statement parser returns for an erased declaration; statement lists drop it.
@@ -87,6 +87,44 @@ pub(super) struct TsFlags {
     pub expr_type_args_failed: HashSet<usize>,
     /// Whether the class method `parse_method` is about to parse may, or must, be a body-less signature.
     pub method_signature: Signature,
+    /// Whether a scan for a strict directive is running, in which function bodies are skipped instead of parsed.
+    pub scanning_strict_directives: bool,
+    /// Where the string literals unwrapped from `as`, `satisfies` or `!` start (`TS_WRAPPED`): they are no
+    /// directives. Part of a backtracking snapshot by its length.
+    pub wrapped: Vec<u32>,
+}
+
+/// Tokens that continue a string expression across a line break, so that a leading string before one is no directive
+/// (`LINE_BREAK_EXPRESSION_CONTINUATIONS`).
+fn continues_expression_after_line_break(ty: TT) -> bool {
+    matches!(
+        ty,
+        TT::ParenL
+            | TT::BracketL
+            | TT::BackQuote
+            | TT::Dot
+            | TT::QuestionDot
+            | TT::PlusMin
+            | TT::Star
+            | TT::Slash
+            | TT::Modulo
+            | TT::Starstar
+            | TT::LogicalAnd
+            | TT::LogicalOr
+            | TT::Coalesce
+            | TT::Question
+            | TT::Equality
+            | TT::Relational
+            | TT::BitShift
+            | TT::BitwiseAnd
+            | TT::BitwiseOr
+            | TT::BitwiseXor
+            | TT::In
+            | TT::Instanceof
+            | TT::Comma
+            | TT::Eq
+            | TT::Assign
+    )
 }
 
 /// The tokenizer's state, which is all a lookahead that only reads tokens changes.
@@ -124,15 +162,21 @@ pub(super) struct ParserState {
     last_class_id: Option<Ident>,
     oversized_bigint: Option<Loc>,
     noted: usize,
+    wrapped: usize,
 }
 
 /// Tokens that may follow an instantiation expression `expr<T>` without making `<` a comparison
 /// (`isInstantiationFollower`). `=` is left out, as tsc does: a `>=` never closes type arguments in an expression.
-pub(super) fn is_instantiation_follower(p: &Parser) -> bool {
-    if p.can_insert_semicolon() {
-        return true;
+/// Since psychoscript 0.22.0 a property access does not follow one (an optional call or index does), the
+/// multiplicative and bitwise operators, `<<` and `<=` do, and so do `as` and `satisfies` even after a line break.
+pub(super) fn is_instantiation_follower(p: &Parser, optional_chain_starts_call_or_index: bool) -> bool {
+    if p.ty == TT::Dot {
+        return false;
     }
-    matches!(
+    if p.ty == TT::QuestionDot {
+        return optional_chain_starts_call_or_index;
+    }
+    if matches!(
         p.ty,
         TT::Eof
             | TT::Semi
@@ -142,15 +186,38 @@ pub(super) fn is_instantiation_follower(p: &Parser) -> bool {
             | TT::BraceR
             | TT::Colon
             | TT::Question
-            | TT::Dot
-            | TT::QuestionDot
             | TT::Equality
             | TT::LogicalAnd
             | TT::LogicalOr
             | TT::Coalesce
             | TT::In
             | TT::Instanceof
-    ) || (p.ty == TT::Name && matches!(p.word_value(), Some("as" | "satisfies")))
+            | TT::Star
+            | TT::Slash
+            | TT::Modulo
+            | TT::Starstar
+            | TT::BitwiseAnd
+            | TT::BitwiseOr
+            | TT::BitwiseXor
+    ) || (p.ty == TT::BitShift && p.op_is("<<"))
+        || (p.ty == TT::Relational && p.op_is("<="))
+        || (p.ty == TT::Name && matches!(p.word_value(), Some("as" | "satisfies")))
+    {
+        return true;
+    }
+    if !p.can_insert_semicolon() {
+        return false;
+    }
+    // Even after a line break, tsc reads these as comparison operators (or rejects them), so `expr<T>` is no
+    // instantiation expression before them.
+    if p.ty == TT::PlusMin
+        || (p.ty == TT::Relational && !p.op_is("<="))
+        || (p.ty == TT::BitShift && !p.op_is("<<"))
+        || (p.ty == TT::Assign && (p.op_is(">>=") || p.op_is(">>>=")))
+    {
+        return false;
+    }
+    true
 }
 
 /// `isMemberNameFollowNotModifier`: after a word, a token that makes the word a member name rather than a modifier.
@@ -272,6 +339,7 @@ impl Parser {
             last_class_id: self.last_class_id.clone(),
             oversized_bigint: self.oversized_bigint,
             noted: super::noted_len(),
+            wrapped: self.ts.wrapped.len(),
         }
     }
 
@@ -291,6 +359,14 @@ impl Parser {
         self.last_class_id = s.last_class_id;
         self.oversized_bigint = s.oversized_bigint;
         super::truncate_noted(s.noted);
+        self.ts.wrapped.truncate(s.wrapped);
+    }
+
+    /// Marks an expression as unwrapped from `as`, `satisfies` or `!`. Only a string literal's mark is ever read.
+    pub(super) fn ts_mark_wrapped(&mut self, expr: &Expr) {
+        if let Expr::Lit(ast::Lit { value: ast::LitValue::String(_), loc }) = expr {
+            self.ts.wrapped.push(loc.start);
+        }
     }
 
     /// `tsTryParse`: runs `f`, and on a syntax error puts the parser back as it was and gives `None`.
@@ -386,28 +462,8 @@ impl Parser {
     }
 
     fn ts_skip_type_or_predicate(&mut self) -> R<()> {
-        // `asserts x [is T]` or `asserts this [is T]`
-        if self.is_contextual("asserts") {
-            let matched = self.ts_try(|p| {
-                p.next(false)?;
-                if p.ts_has_line_break_before() {
-                    return Err(p.unexpected());
-                }
-                if p.ty == TT::This || p.ty == TT::Name {
-                    p.next(false)?;
-                    if p.is_contextual("is") && !p.ts_has_line_break_before() {
-                        p.next(false)?;
-                        p.ts_skip_type(true)?;
-                    }
-                    return Ok(());
-                }
-                Err(p.unexpected())
-            })?;
-            if matched.is_some() {
-                return Ok(());
-            }
-        }
-        // `x is T` or `this is T`
+        // `x is T` or `this is T` (checked before `asserts x`, so a parameter named `asserts` parses as
+        // `asserts is T`, as tsc reads it; psychoscript 0.22.0).
         if self.ty == TT::This || self.ty == TT::Name {
             let is_pred = self.ts_peek(|p| {
                 p.next(false)?;
@@ -418,6 +474,21 @@ impl Parser {
                 self.next(false)?;
                 return self.ts_skip_type(true);
             }
+        }
+        // `asserts x [is T]` or `asserts this [is T]`
+        if self.is_contextual("asserts")
+            && self.ts_peek(|p| {
+                p.next(false)?;
+                Ok(!p.ts_has_line_break_before() && (p.ty == TT::This || p.ty == TT::Name))
+            })?
+        {
+            self.next(false)?; // `asserts`
+            self.next(false)?; // `x` / `this`
+            if self.is_contextual("is") {
+                self.next(false)?;
+                self.ts_skip_type(true)?;
+            }
+            return Ok(());
         }
         self.ts_skip_type(true)
     }
@@ -464,7 +535,7 @@ impl Parser {
         if self.is_contextual("abstract") {
             return self.ts_peek(|p| {
                 p.next(false)?;
-                Ok(!p.ts_has_line_break_before() && p.ty == TT::New)
+                Ok(p.ty == TT::New)
             });
         }
         Ok(false)
@@ -546,7 +617,7 @@ impl Parser {
             // `unique symbol`; otherwise `unique` is a type name.
             let is_op = self.ts_peek(|p| {
                 p.next(false)?;
-                Ok(p.is_contextual("symbol") && !p.ts_has_line_break_before())
+                Ok(p.is_contextual("symbol"))
             })?;
             if is_op {
                 self.next(false)?;
@@ -554,13 +625,11 @@ impl Parser {
             }
         }
         if self.is_contextual("keyof") || self.is_contextual("readonly") {
-            let is_readonly = self.word_value() == Some("readonly");
             let is_op = self.ts_peek(|p| {
                 p.next(false)?;
                 Ok(p.ty != TT::Eof
                     && p.ty != TT::Extends
                     && p.ty != TT::Dot
-                    && (is_readonly || p.ty != TT::BracketL)
                     && p.ty != TT::Comma
                     && p.ty != TT::ParenR
                     && p.ty != TT::BracketR
@@ -582,7 +651,7 @@ impl Parser {
         if self.is_contextual("infer") {
             let is_infer = self.ts_peek(|p| {
                 p.next(false)?;
-                Ok(!p.ts_has_line_break_before() && p.ty == TT::Name)
+                Ok(p.ty == TT::Name)
             })?;
             if is_infer {
                 self.next(false)?;
@@ -970,24 +1039,290 @@ impl Parser {
     }
 
     /// Skips a bracketed token run starting with `open`, whose brackets must each close with their own kind.
-    fn ts_skip_balanced(&mut self, open: TT) -> R<()> {
+    pub(super) fn ts_skip_balanced(&mut self, open: TT) -> R<()> {
         if self.ty != open {
             return Err(self.unexpected());
         }
         let mut closers: Vec<TT> = Vec::new();
+        let mut after_expr_start = true;
         loop {
-            if let Some(close) = closing_bracket(self.ty) {
+            let ty = self.ty;
+            // A postfix `!` is a non-null assertion: a `/` after it divides rather than starting a regexp
+            // (psychoscript 0.22.0).
+            if ty == TT::Prefix && self.op_is("!") && !after_expr_start && !self.ts_has_line_break_before() {
+                self.expr_allowed = false;
+            }
+            after_expr_start = self.expr_allowed;
+            if let Some(close) = closing_bracket(ty) {
                 closers.push(close);
-            } else if self.ty == TT::Eof {
+            } else if ty == TT::Eof {
                 return Err(self.unexpected());
-            } else if matches!(self.ty, TT::BraceR | TT::BracketR | TT::ParenR) && closers.pop() != Some(self.ty) {
+            } else if matches!(ty, TT::BraceR | TT::BracketR | TT::ParenR) && closers.pop() != Some(ty) {
                 return Err(self.unexpected());
             }
-            self.next(false)?;
+            // `void` and `>` may end a type before a division (`a as Box<T> / 2`, `a as void / 2`) or come before a
+            // real regexp (`a > /}/`, `void /[)]/`): the tokenizer reads a regexp first, so real ones keep their
+            // brackets, and the `/` divides only when that fails with a syntax error (an unterminated regexp).
+            let maybe_type_end = ty == TT::Void
+                || (matches!(ty, TT::Relational | TT::BitShift) && matches!(&self.value, TokVal::Op(op) if op.starts_with('>')));
+            if maybe_type_end {
+                let saved = self.ts_save();
+                if let Err(error) = self.next(false) {
+                    if !recoverable(&error) {
+                        return Err(error);
+                    }
+                    self.ts_restore(saved);
+                    self.expr_allowed = false;
+                    self.next(false)?;
+                }
+            } else {
+                self.next(false)?;
+            }
             if closers.is_empty() {
                 return Ok(());
             }
         }
+    }
+
+    // ## Strict directives
+
+    /// Whether the program starts strict by a `"use strict"` the source text before the first token does not show
+    /// (`parseTopLevel`'s scan, psychoscript 0.22.0). The parser is left as it was.
+    pub(super) fn ts_program_starts_strict(&mut self) -> bool {
+        let saved = self.ts_save();
+        let found = self.ts_scan_leading_use_strict(true);
+        self.ts_restore(saved);
+        found
+    }
+
+    /// At a function body's `{`: whether the body starts with a `"use strict"` that erased declarations come before
+    /// (the plugin's `strictDirective`). The parser is left as it was.
+    pub(super) fn ts_body_starts_strict(&mut self) -> R<bool> {
+        if self.ty != TT::BraceL {
+            return Ok(false);
+        }
+        let saved = self.ts_save();
+        let found = self.next(false).map(|()| self.ts_scan_leading_use_strict(false));
+        self.ts_restore(saved);
+        found
+    }
+
+    /// `tsScanLeadingUseStrict`: reads only standalone string directives and erased declarations, so it never parses
+    /// an expression or enters a function body. Anything it cannot read means no directive.
+    fn ts_scan_leading_use_strict(&mut self, top_level: bool) -> bool {
+        let previous = self.ts.scanning_strict_directives;
+        self.ts.scanning_strict_directives = true;
+        let paren_arrow = std::mem::take(&mut self.ts.paren_arrow);
+        let arrow_failed = std::mem::take(&mut self.ts.arrow_failed);
+        let fn_type_failed = std::mem::take(&mut self.ts.fn_type_failed);
+        let infer_failed = std::mem::take(&mut self.ts.infer_failed);
+        let type_args_failed = std::mem::take(&mut self.ts.type_args_failed);
+        let expr_type_args_failed = std::mem::take(&mut self.ts.expr_type_args_failed);
+        let found = self.ts_scan_leading_use_strict_tokens(top_level).unwrap_or(false);
+        self.ts.scanning_strict_directives = previous;
+        self.ts.paren_arrow = paren_arrow;
+        self.ts.arrow_failed = arrow_failed;
+        self.ts.fn_type_failed = fn_type_failed;
+        self.ts.infer_failed = infer_failed;
+        self.ts.type_args_failed = type_args_failed;
+        self.ts.expr_type_args_failed = expr_type_args_failed;
+        found
+    }
+
+    fn ts_scan_leading_use_strict_tokens(&mut self, top_level: bool) -> R<bool> {
+        while self.ty != TT::Eof && self.ty != TT::BraceR {
+            if self.ty == TT::String {
+                let use_strict =
+                    self.input[self.start + 1..self.end - 1].iter().copied().eq("use strict".encode_utf16());
+                self.next(false)?;
+                if self.eat(TT::Semi)? {
+                    if use_strict {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                if self.ty == TT::Eof || self.ty == TT::BraceR {
+                    return Ok(use_strict);
+                }
+                if !self.ts_has_line_break_before() || continues_expression_after_line_break(self.ty) {
+                    return Ok(false);
+                }
+                if use_strict {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if self.ty == TT::Function {
+                if !self.ts_skip_function_overload()? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if self.ty == TT::Name && !self.contains_esc {
+                let word = self.word_value().unwrap_or_default().to_string();
+                let word = word.as_str();
+                if word == "type" && self.ts_is_type_alias_declaration()? {
+                    self.ts_skip_type_alias()?;
+                    continue;
+                }
+                if word == "interface" && self.ts_is_interface_declaration()? {
+                    self.ts_skip_interface()?;
+                    continue;
+                }
+                if word == "declare" && self.ts_is_declare_statement()? {
+                    self.ts_skip_declare()?;
+                    continue;
+                }
+                if (word == "namespace" || word == "module") && self.ts_is_namespace_declaration()? {
+                    let ambient = self.ts.in_ambient;
+                    self.ts_parse_namespace(ambient)?;
+                    continue;
+                }
+                if word == "async" {
+                    if !self.ts_skip_function_overload()? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+            }
+            if self.ty == TT::Import && top_level {
+                if !self.ts_is_import_declaration()? {
+                    return Ok(false);
+                }
+                let (start, start_loc) = (self.start, self.start_loc);
+                let stmt = self.ts_parse_import(start, start_loc)?;
+                if !is_erased(&stmt) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if self.ty == TT::Export && top_level {
+                if !self.ts_skip_erased_export()? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            return Ok(false);
+        }
+        Ok(false)
+    }
+
+    /// `[async] function [*] name<T>(...): R;` without a body.
+    fn ts_skip_function_overload(&mut self) -> R<bool> {
+        if self.is_contextual("async") {
+            self.next(false)?;
+            if self.ts_has_line_break_before() {
+                return Ok(false);
+            }
+        }
+        if self.ty != TT::Function {
+            return Ok(false);
+        }
+        self.next(false)?;
+        self.eat(TT::Star)?;
+        if self.ty != TT::Name {
+            return Ok(false);
+        }
+        self.next(false)?;
+        if self.ts_is_lt() {
+            self.ts_skip_type_parameters()?;
+        }
+        self.ts_skip_balanced(TT::ParenL)?;
+        self.ts_skip_return_type()?;
+        if self.eat(TT::Semi)? {
+            return Ok(true);
+        }
+        Ok(self.can_insert_semicolon() && self.ty != TT::BraceL)
+    }
+
+    /// An `export` the plugin erases, for the directive scan.
+    fn ts_skip_erased_export(&mut self) -> R<bool> {
+        self.next(false)?; // `export`
+        if self.ty == TT::Function {
+            return self.ts_skip_function_overload();
+        }
+        if self.ty == TT::Name && !self.contains_esc && self.word_value() == Some("async") {
+            return self.ts_skip_function_overload();
+        }
+        if self.ty == TT::Default {
+            let is_default_interface = self.ts_peek(|p| {
+                p.next(false)?;
+                if !p.is_contextual("interface") {
+                    return Ok(false);
+                }
+                p.next(false)?;
+                Ok(p.ty == TT::Name)
+            })?;
+            if !is_default_interface {
+                return Ok(false);
+            }
+            self.next(false)?; // `default`
+            self.ts_skip_interface()?;
+            return Ok(true);
+        }
+        if self.ty == TT::Name && !self.contains_esc {
+            let word = self.word_value().unwrap_or_default().to_string();
+            let word = word.as_str();
+            if word == "interface" && self.ts_is_interface_declaration()? {
+                self.ts_skip_interface()?;
+                return Ok(true);
+            }
+            if word == "type" {
+                if self.ts_is_type_alias_declaration()? {
+                    self.ts_skip_type_alias()?;
+                    return Ok(true);
+                }
+                if self.ts_is_export_type_list()? {
+                    self.ts_skip_export_type()?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if word == "declare" && self.ts_is_declare_statement()? {
+                self.ts_skip_declare()?;
+                return Ok(true);
+            }
+            if (word == "namespace" || word == "module") && self.ts_is_namespace_declaration()? {
+                let ambient = self.ts.in_ambient;
+                self.ts_parse_namespace(ambient)?;
+                return Ok(true);
+            }
+            if word == "as"
+                && self.ts_peek(|p| {
+                    p.next(false)?;
+                    Ok(p.is_contextual("namespace"))
+                })?
+            {
+                self.next(false)?; // `as`
+                self.next(false)?; // `namespace`
+                self.parse_ident(false)?;
+                self.semicolon()?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if self.ty == TT::BraceL {
+            let (start, start_loc) = (self.start, self.start_loc);
+            let named = self.ts_parse_export_type_specifiers(start, start_loc, false)?;
+            return Ok(named.as_ref().is_some_and(is_erased));
+        }
+        Ok(false)
+    }
+
+    /// `tsRelexFirstTokenInStrictMode`: the first token was read before the program was known to be strict, so it is
+    /// read again from its start with the tokenizer as it was before the first token.
+    pub(super) fn ts_relex_first_token(&mut self) -> R<()> {
+        self.cur_line = self.start_loc.line;
+        self.line_start = self.start - self.start_loc.column as usize;
+        self.pos = self.start;
+        self.last_tok_start = self.start;
+        self.last_tok_end = self.start;
+        self.ty = TT::Eof;
+        self.value = TokVal::None;
+        self.contains_esc = false;
+        self.context = vec![Ctx::BStat];
+        self.expr_allowed = true;
+        self.next_token()
     }
 
     // ## Statements
@@ -1392,17 +1727,14 @@ impl Parser {
         // A namespace that is not ambient is allowed only when every statement in its body is type-only.
         self.expect(TT::BraceL)?;
         while !self.eat(TT::BraceR)? {
-            if self.eat(TT::Semi)? {
-                continue;
-            }
-            if !self.ts_skip_type_only_namespace_member()? {
+            if !self.ts_skip_type_only_namespace_member(false)? {
                 return Err(self.ts_unsupported(NAMESPACE, at));
             }
         }
         Ok(self.ts_erased())
     }
 
-    fn ts_skip_type_only_namespace_member(&mut self) -> R<bool> {
+    fn ts_skip_type_only_namespace_member(&mut self, ambient: bool) -> R<bool> {
         if self.ty == TT::Import {
             let is_import_type = self.ts_peek(|p| {
                 p.next(false)?;
@@ -1415,39 +1747,13 @@ impl Parser {
             let stmt = self.ts_parse_import(start, start_loc)?;
             return Ok(is_erased(&stmt));
         }
-        let exported = self.eat(TT::Export)?;
-        // `export { type A, type B as C } [from ...]`
-        if exported && self.ty == TT::BraceL {
-            let only_types = self.ts_try(|p| {
-                p.expect(TT::BraceL)?;
-                let mut count = 0;
-                while !p.eat(TT::BraceR)? {
-                    if !p.ts_is_type_specifier()? {
-                        return Err(p.unexpected());
-                    }
-                    p.next(false)?;
-                    p.parse_module_export_name()?;
-                    if p.eat_contextual("as")? {
-                        p.parse_module_export_name()?;
-                    }
-                    count += 1;
-                    if !p.eat(TT::Comma)? {
-                        p.expect(TT::BraceR)?;
-                        break;
-                    }
-                }
-                if count == 0 {
-                    return Err(p.unexpected());
-                }
-                if p.eat_contextual("from")? {
-                    if p.ty != TT::String {
-                        return Err(p.unexpected());
-                    }
-                    p.next(false)?;
-                }
-                p.semicolon()
-            })?;
-            return Ok(only_types.is_some());
+        // psychoscript 0.22.0: an export list of types, `export type { ... }`, a `;` and a `declare` of a value make
+        // the namespace one with runtime values; an ambient body (inside `declare`) also takes `const enum`.
+        self.eat(TT::Export)?;
+        if ambient && self.ty == TT::Const && self.ts_is_const_enum()? {
+            self.next(false)?; // `const`
+            self.ts_skip_enum()?;
+            return Ok(true);
         }
         if self.ty != TT::Name || self.contains_esc {
             return Ok(false);
@@ -1458,37 +1764,78 @@ impl Parser {
             self.ts_skip_interface()?;
             return Ok(true);
         }
-        if word == "type" {
-            if self.ts_is_type_alias_declaration()? {
-                self.ts_skip_type_alias()?;
-                return Ok(true);
-            }
-            // `export type { ... } [from ...]` or `export type * ...`
-            if exported && self.ts_is_export_type_list()? {
-                self.ts_skip_export_type()?;
-                return Ok(true);
-            }
+        if word == "type" && self.ts_is_type_alias_declaration()? {
+            self.ts_skip_type_alias()?;
+            return Ok(true);
         }
         if word == "declare" && self.ts_is_declare_statement()? {
-            self.ts_skip_declare()?;
-            return Ok(true);
+            return self.ts_skip_type_only_namespace_declare();
         }
         // A nested namespace is type-only when all of its members are.
         if (word == "namespace" || word == "module") && self.ts_is_namespace_declaration()? {
-            return self.ts_try_type_only_nested_namespace();
+            return self.ts_try_type_only_nested_namespace(ambient);
         }
         Ok(false)
     }
 
-    fn ts_try_type_only_nested_namespace(&mut self) -> R<bool> {
+    /// `tsSkipTypeOnlyNamespaceDeclare`: a `declare` inside a type-only namespace may only declare types.
+    fn ts_skip_type_only_namespace_declare(&mut self) -> R<bool> {
+        self.next(false)?; // `declare`
+        if self.ty == TT::Const {
+            if !self.ts_is_const_enum()? {
+                return Ok(false);
+            }
+            self.next(false)?; // `const`
+            self.ts_skip_enum()?;
+            return Ok(true);
+        }
+        if self.is_contextual("type") {
+            self.ts_skip_type_alias()?;
+            return Ok(true);
+        }
+        if self.is_contextual("interface") {
+            self.ts_skip_interface()?;
+            return Ok(true);
+        }
+        if self.is_contextual("namespace") || self.is_contextual("module") {
+            if !self.ts_is_namespace_declaration()? {
+                return Ok(false);
+            }
+            return self.ts_try_type_only_nested_namespace(true);
+        }
+        if self.is_contextual("global") {
+            self.next(false)?;
+            if self.ty != TT::BraceL {
+                return Ok(false);
+            }
+            return self.ts_skip_type_only_nested_namespace_body(true);
+        }
+        Ok(false)
+    }
+
+    fn ts_try_type_only_nested_namespace(&mut self, ambient: bool) -> R<bool> {
         self.next(false)?; // `namespace` or `module`
+        if self.ty == TT::String {
+            if !ambient {
+                return Ok(false);
+            }
+            self.next(false)?;
+            if self.ty != TT::BraceL {
+                return Ok(false);
+            }
+            return self.ts_skip_type_only_nested_namespace_body(ambient);
+        }
         self.ts_skip_qualified_name()?;
+        if self.ty != TT::BraceL {
+            return Ok(false);
+        }
+        self.ts_skip_type_only_nested_namespace_body(ambient)
+    }
+
+    fn ts_skip_type_only_nested_namespace_body(&mut self, ambient: bool) -> R<bool> {
         self.expect(TT::BraceL)?;
         while !self.eat(TT::BraceR)? {
-            if self.eat(TT::Semi)? {
-                continue;
-            }
-            if !self.ts_skip_type_only_namespace_member()? {
+            if !self.ts_skip_type_only_namespace_member(ambient)? {
                 return Ok(false);
             }
         }
@@ -1715,6 +2062,43 @@ impl Parser {
         }
         if self.ty == TT::At {
             return Err(self.ts_unsupported(DECORATOR, None));
+        }
+        // psychoscript 0.22.0: `export default interface X {}` is erased, and `export import x = ...` is refused as
+        // `import =` is.
+        if self.ty == TT::Default {
+            let is_default_interface = self.ts_peek(|p| {
+                p.next(false)?;
+                if !p.is_contextual("interface") {
+                    return Ok(false);
+                }
+                p.next(false)?;
+                Ok(p.ty == TT::Name)
+            })?;
+            if is_default_interface {
+                self.next(false)?; // `default`
+                return self.ts_skip_interface().map(Some);
+            }
+        }
+        if self.ty == TT::Import {
+            let is_import_equals = self.ts_peek(|p| {
+                p.next(false)?;
+                if p.ty != TT::Name {
+                    return Ok(false);
+                }
+                let maybe_type = p.is_contextual("type");
+                p.next(false)?;
+                if p.ty == TT::Eq {
+                    return Ok(true);
+                }
+                if !maybe_type || p.ty != TT::Name {
+                    return Ok(false);
+                }
+                p.next(false)?;
+                Ok(p.ty == TT::Eq)
+            })?;
+            if is_import_equals {
+                return Err(self.ts_unsupported(IMPORT_EQUALS, at));
+            }
         }
         if self.is_contextual("enum") {
             return Err(self.ts_unsupported(ENUM, None));
@@ -1974,6 +2358,9 @@ impl Parser {
             && !self.contains_esc
             && let Some(word) = self.word_value().and_then(|w| CLASS_MODIFIERS.iter().copied().find(|m| *m == w))
         {
+            if word == "static" && is_static {
+                break;
+            }
             if word == "static"
                 && self.ts_peek(|p| {
                     p.next(false)?;
@@ -1982,7 +2369,7 @@ impl Parser {
             {
                 self.next(false)?; // `static`
                 self.next(false)?; // `{`
-                self.parse_class_static_block()?;
+                let block = self.parse_class_static_block()?;
                 let loc = self.finish_loc(start, start_loc);
                 return Ok(Some(ClassElement {
                     is_method: false,
@@ -1992,10 +2379,12 @@ impl Parser {
                     key: None,
                     method: None,
                     field: None,
+                    block,
                     loc,
                 }));
             }
-            let disallow_newline = matches!(word, "abstract" | "declare" | "override");
+            let disallow_newline =
+                matches!(word, "public" | "private" | "protected" | "readonly" | "abstract" | "declare" | "override");
             let is_mod = self.ts_peek(|p| {
                 p.next(false)?;
                 if disallow_newline && p.ts_has_line_break_before() {
@@ -2106,6 +2495,7 @@ impl Parser {
                 key: Some(key),
                 method: Some(value),
                 field: None,
+                block: Vec::new(),
                 loc,
             }));
         }
@@ -2128,6 +2518,7 @@ impl Parser {
             key: Some(key),
             method: None,
             field,
+            block: Vec::new(),
             loc,
         }))
     }

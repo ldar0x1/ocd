@@ -1613,7 +1613,7 @@ impl Frame {
         Box::pin(async move {
             for member in &node.members {
                 match member {
-                    ClassMember::StaticBlock { loc } => return Err(unsupported_syntax("StaticBlock", *loc)),
+                    ClassMember::StaticBlock { loc, .. } => return Err(unsupported_syntax("StaticBlock", *loc)),
                     ClassMember::Method { key: crate::ast::PropKey::Private(_), loc, .. }
                     | ClassMember::Field { key: crate::ast::PropKey::Private(_), loc, .. } => {
                         return Err(unsupported_syntax("PrivateIdentifier", *loc));

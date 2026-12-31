@@ -1,12 +1,12 @@
-// Records what psychoscript 0.20.0 (opencode 2.6.4's language) does with each program of the parser corpus when it
-// parses TypeScript, for tests/parser_typescript.rs. Run with bun, against the package in an opencode 2.6.4 checkout
+// Records what psychoscript 0.22.0 (opencode 2.7.0's language) does with each program of the parser corpus when it
+// parses TypeScript, for tests/parser_typescript.rs. Run with bun, against the package in an opencode 2.7.0 checkout
 // with its dependencies installed:
 //
-//   bun run estree-ts.ts <opencode>/node_modules/.bun/psychoscript@0.20.0+<hash>/node_modules/psychoscript \
+//   bun run estree-ts.ts <opencode>/node_modules/.bun/psychoscript@0.22.0+<hash>/node_modules/psychoscript \
 //     crates/oc-codemode/tests/fixtures/parser
 //
 // Inputs:  snippets.js (the JavaScript corpus of the acorn comparison) and ts-snippets.js, in that directory.
-// Output:  typescript-0.20.0.json — [{src, expected}], where `expected` is {ast} with the program
+// Output:  typescript-0.22.0.json — [{src, expected}], where `expected` is {ast} with the program
 //          `parseProgram(code, { typescript: true })` gives, or {error} with its diagnostic {kind, message, location}.
 //
 // The ESTree is normalized as gen.js normalizes it (see its header), but with classes in full, as ocd's
@@ -105,5 +105,5 @@ for (const src of snippets) {
   }
   out.push({ src, expected })
 }
-await Bun.write(path.join(dir, "typescript-0.20.0.json"), JSON.stringify(out) + "\n")
+await Bun.write(path.join(dir, "typescript-0.22.0.json"), JSON.stringify(out) + "\n")
 console.log(`${out.length} programs (${accepted} accepted, ${out.length - accepted} refused)`)

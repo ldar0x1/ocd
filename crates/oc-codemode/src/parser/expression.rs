@@ -296,6 +296,8 @@ impl Parser {
         min_prec: i32,
         for_init: InFor,
     ) -> R<Expr> {
+        // Whether an `as` or `satisfies` was read: what the chain then gives is marked as unwrapped from one.
+        let mut wrapped = false;
         loop {
             // TypeScript: `expr as Type` and `expr satisfies Type` at relational precedence (7), with no line break
             // before the keyword.
@@ -319,16 +321,19 @@ impl Parser {
                     let right = self.parse_maybe_unary(None, false, false, for_init)?;
                     left = self.build_binary(left_start, left_start_loc, left, right, "**", false)?;
                 }
+                wrapped = true;
                 continue;
             }
-            let Some(prec) = self.ty.binop() else { return Ok(left) };
-            if for_init.is_set() && self.ty == TT::In {
-                return Ok(left);
-            }
+            let prec = match self.ty.binop() {
+                Some(prec) if !(for_init.is_set() && self.ty == TT::In) && prec as i32 > min_prec => prec,
+                _ => {
+                    if wrapped {
+                        self.ts_mark_wrapped(&left);
+                    }
+                    return Ok(left);
+                }
+            };
             let mut prec = prec as i32;
-            if prec <= min_prec {
-                return Ok(left);
-            }
             self.enter_depth()?;
             let logical = self.ty == TT::LogicalOr || self.ty == TT::LogicalAnd;
             let coalesce = self.ty == TT::Coalesce;
@@ -576,6 +581,7 @@ impl Parser {
         if self.ty == TT::Prefix && self.op_is("!") && !self.can_insert_semicolon() {
             // `a! / 2` divides.
             self.expr_allowed = false;
+            self.ts_mark_wrapped(&base);
             self.next(false)?;
             return Ok(TsSubscript::Again(base, false));
         }
@@ -586,7 +592,12 @@ impl Parser {
                 if p.ty == TT::ParenL || p.ty == TT::BackQuote {
                     return Ok(());
                 }
-                if !super::typescript::is_instantiation_follower(p) {
+                let optional_chain_starts_call_or_index = p.ty == TT::QuestionDot
+                    && p.ts_peek(|p| {
+                        p.next(false)?;
+                        Ok(p.ty == TT::ParenL || p.ty == TT::BracketL || p.ts_is_lt())
+                    })?;
+                if !super::typescript::is_instantiation_follower(p, optional_chain_starts_call_or_index) {
                     return Err(p.unexpected());
                 }
                 Ok(())
@@ -1610,6 +1621,15 @@ impl Parser {
         is_method: bool,
         for_init: InFor,
     ) -> R<FunctionBody> {
+        if self.ts.scanning_strict_directives && self.ty == TT::BraceL {
+            // A declaration erased during a scan for a strict directive (an ambient initializer, say) may hold function
+            // expressions, whose bodies the scan has no use for: their tokens are skipped.
+            let (start, start_loc) = (self.start, self.start_loc);
+            self.ts_skip_balanced(TT::BraceL)?;
+            let loc = self.finish_loc(start, start_loc);
+            self.exit_scope();
+            return Ok(FunctionBody::Block(Block { body: Vec::new(), loc }));
+        }
         let is_expression = is_arrow_function && self.ty != TT::BraceL;
         let old_strict = self.strict;
         let mut use_strict = false;
@@ -1621,7 +1641,7 @@ impl Parser {
         } else {
             let non_simple = !is_simple_param_list(params);
             if !old_strict || non_simple {
-                use_strict = self.strict_directive(self.end);
+                use_strict = (self.typescript && self.ts_body_starts_strict()?) || self.strict_directive(self.end);
                 if use_strict && non_simple {
                     return Err(self
                         .raise(fn_start, "Illegal 'use strict' directive in function with non-simple parameter list"));
@@ -1829,6 +1849,11 @@ impl Parser {
             let first = self.input[loc.start as usize];
             // Parenthesized strings are not directives.
             if first != b'"' as u16 && first != b'\'' as u16 {
+                break;
+            }
+            // TypeScript: neither is a string unwrapped from `as`, `satisfies` or `!`, which ends the prologue
+            // (psychoscript 0.22.0).
+            if self.ts.wrapped.contains(&lit_loc.start) {
                 break;
             }
             let raw = &self.input[lit_loc.start as usize + 1..lit_loc.end as usize - 1];

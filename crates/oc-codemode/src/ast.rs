@@ -100,13 +100,14 @@ pub enum ClassMember {
     Method { key: PropKey, kind: MethodKind, is_static: bool, value: Rc<Function>, loc: Loc },
     Field { key: PropKey, is_static: bool, value: Option<Expr>, loc: Loc },
     /// `static { }`, refused when the class is evaluated.
-    StaticBlock { loc: Loc },
+    /// `static { ... }`: refused when a class with one is evaluated; its statements are kept for the scans.
+    StaticBlock { loc: Loc, body: Vec<Stmt> },
 }
 
 impl ClassMember {
     pub fn loc(&self) -> Loc {
         match self {
-            ClassMember::Method { loc, .. } | ClassMember::Field { loc, .. } | ClassMember::StaticBlock { loc } => *loc,
+            ClassMember::Method { loc, .. } | ClassMember::Field { loc, .. } | ClassMember::StaticBlock { loc, .. } => *loc,
         }
     }
 }

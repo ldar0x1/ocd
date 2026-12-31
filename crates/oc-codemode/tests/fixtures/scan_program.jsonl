@@ -20,3 +20,9 @@
 {"code":"const t = await tools.slack.read({}); return await fetch(t.url)","result":{"tools":["slack.read"],"globals":[["fetch",[{"member":null,"resultMembers":[null]}]]],"modules":[]}}
 {"code":"{ const Bun = {}; Bun.write() }","result":{"tools":[],"globals":[],"modules":[]}}
 {"code":"return Bun['file']('a').bytes()","result":{"tools":[],"globals":[["Bun",[{"member":"file","resultMembers":["bytes"]}]]],"modules":[]}}
+{"code":"switch (1) { case 1: const fetch = () => 1; fetch('x') }\nreturn fetch('https://a.example')","result":{"tools":[],"globals":[["fetch",[{"member":null,"resultMembers":[null]}]]],"modules":[]}}
+{"code":"switch (fetch('https://d.example')) { case 1: const fetch = 1 }","result":{"tools":[],"globals":[["fetch",[{"member":null,"resultMembers":[null]}]]],"modules":[]}}
+{"code":"class C { static { const Bun = {}; Bun.file('a') } }\nreturn Bun.file('b').text()","result":{"tools":[],"globals":[["Bun",[{"member":"file","resultMembers":["text"]}]]],"modules":[]}}
+{"code":"class C { static { var fetch = 1 } }\nreturn fetch('https://s.example')","result":{"tools":[],"globals":[["fetch",[{"member":null,"resultMembers":[null]}]]],"modules":[]}}
+{"code":"class C { static { const r = fetch('https://in.example'); r.json() } }","result":{"tools":[],"globals":[["fetch",[{"member":null,"resultMembers":[null]}]]],"modules":[]}}
+{"code":"switch (1) { case 1: const r = Bun.file('a'); r.text(); default: r.bytes() }","result":{"tools":[],"globals":[["Bun",[{"member":"file","resultMembers":["text","bytes"]}]]],"modules":[]}}

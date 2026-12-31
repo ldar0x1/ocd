@@ -36,3 +36,23 @@
 {"code":"const C = class { get g() { return tools.m.n({}) } }; return 1","result":{"_id":"Result","_tag":"Success","value":["m.n"]}}
 {"code":"class A { m() { const t = tools; return t.x({}) } }","result":{"_id":"Result","_tag":"Failure","failure":{"kind":"UnsupportedSyntax","message":"Automation code must call tools directly as tools.<name>(...), not alias or pass the tools object.\n    at <program>:1:27","location":{"line":1,"column":27}}}}
 {"code":"class A { m() { return tools.p.q({}) } constructor() { tools.r.s({}) } n() { return tools.t.u({}) } }","result":{"_id":"Result","_tag":"Success","value":["p.q","r.s","t.u"]}}
+{"code":"switch (1) { case 1: const tools = { a: { b() {} } }; tools.a.b() }\nreturn []","result":{"_id":"Result","_tag":"Success","value":[]}}
+{"code":"switch (1) { case 0: let tools = { a: { b() {} } }; break; default: tools.a.b() }\nreturn []","result":{"_id":"Result","_tag":"Success","value":[]}}
+{"code":"class C { static { const tools = { a: { b() {} } }; tools.a.b() } }\nreturn []","result":{"_id":"Result","_tag":"Success","value":[]}}
+{"code":"class C { static { if (true) { var tools = { a: { b() {} } } } tools.a.b() } }\nreturn []","result":{"_id":"Result","_tag":"Success","value":[]}}
+{"code":"switch (1) { case 1: { const tools = 1 } await tools.slack.post({}) }\nclass C { static { var tools = 1 } }\nreturn await tools.files.read({})","result":{"_id":"Result","_tag":"Success","value":["slack.post","files.read"]}}
+{"code":"switch (await tools.files.delete({})) { case 1: const tools = 1 }\nreturn 1","result":{"_id":"Result","_tag":"Success","value":["files.delete"]}}
+{"code":"class C { static { tools.a.b({}) } }\nreturn 1","result":{"_id":"Result","_tag":"Success","value":["a.b"]}}
+{"code":"class C { static { tools[name]({}) } }\nreturn 1","result":{"_id":"Result","_tag":"Failure","failure":{"kind":"UnsupportedSyntax","message":"Automation code must reference tools statically (e.g. tools.slack.read_thread), not with dynamic bracket expressions.\n    at <program>:1:26","location":{"line":1,"column":26}}}}
+{"code":"class C { static { const t = tools } }\nreturn 1","result":{"_id":"Result","_tag":"Failure","failure":{"kind":"UnsupportedSyntax","message":"Automation code must call tools directly as tools.<name>(...), not alias or pass the tools object.\n    at <program>:1:30","location":{"line":1,"column":30}}}}
+{"code":"class C { static { function tools() {} tools.x() } m() { return tools.y.z({}) } }","result":{"_id":"Result","_tag":"Success","value":["y.z"]}}
+{"code":"class C { static { class tools {} tools.x() } static { tools.k({}) } }","result":{"_id":"Result","_tag":"Success","value":["k"]}}
+{"code":"switch (tools.a({})) { case tools.b({}): tools.c({}); break; default: tools.d({}) }","result":{"_id":"Result","_tag":"Success","value":["a","c","b","d"]}}
+{"code":"switch (1) { case 1: var tools = 1 }\nreturn tools.x()","result":{"_id":"Result","_tag":"Success","value":[]}}
+{"code":"switch (1) { case 1: function tools() {} }\nreturn tools.x.y()","result":{"_id":"Result","_tag":"Success","value":["x.y"]}}
+{"code":"switch (1) { case 1: class tools {} default: tools.x() }\nreturn await tools.real.one({})","result":{"_id":"Result","_tag":"Success","value":["real.one"]}}
+{"code":"switch (1) { case tools.t({}): const tools = 1 }","result":{"_id":"Result","_tag":"Success","value":[]}}
+{"code":"function f() { switch (1) { default: let tools = {}; return tools[k] } }\nreturn tools.after.all({})","result":{"_id":"Result","_tag":"Success","value":["after.all"]}}
+{"code":"class C { static { let x: number = 1; type T = string; tools.ts.one({}) } }","result":{"_id":"Result","_tag":"Success","value":["ts.one"]}}
+{"code":"const C = class { static { var tools = {}; tools[k]() } }; return tools.outer.call({})","result":{"_id":"Result","_tag":"Success","value":["outer.call"]}}
+{"code":"class C { static { { let tools = 1 } tools.inner.block({}) } }","result":{"_id":"Result","_tag":"Success","value":["inner.block"]}}
