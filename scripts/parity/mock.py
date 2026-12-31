@@ -22,9 +22,13 @@ Turn fields (all optional):
   match: str                 only consume this turn for requests whose JSON body contains the substring
   coalesce: true             chat completions: send the whole answer (content chunks, finish chunk, [DONE]) in one write,
                              so the client reads its frames together
-  raw: [dict | str]          chat completions / Anthropic Messages: send exactly these SSE payloads (a dict as JSON; on
-                             `.../messages` a dict with a `type` also gets its `event:` line), then end the response
-                             (no finish chunk, no [DONE] unless listed); `stall` applies after the first
+  raw: [dict | str]          chat completions / Anthropic Messages / Responses over HTTP: send exactly these SSE
+                             payloads (a dict as JSON; on `.../messages` and `.../responses` a dict with a `type` also
+                             gets its `event:` line), then end the response (no finish chunk, no [DONE] unless
+                             listed); `stall` applies after the first
+  aws: [[event, dict]]       any path but `.../responses` and `.../messages`: answer an AWS event stream
+                             (`application/vnd.amazon.eventstream`, as Bedrock Converse streams), one message per
+                             entry with the entry's `:event-type` and JSON payload, then end the response
 
 The wire protocol follows the request path: `.../responses` answers Open Responses / OpenAI Responses SSE events
 (`response.created`, output items, `response.completed` with the output and usage), `.../messages` Anthropic Messages
@@ -51,11 +55,24 @@ import struct
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def _chunk(obj):
     return ("data: " + json.dumps(obj) + "\n\n").encode()
+
+
+def aws_message(event, payload):
+    """One AWS event-stream message: an `event` of type `event` with a JSON payload."""
+    headers = b""
+    for name, value in ((":event-type", event), (":content-type", "application/json"), (":message-type", "event")):
+        headers += bytes([len(name)]) + name.encode() + b"\x07" + struct.pack(">H", len(value)) + value.encode()
+    body = json.dumps(payload).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    prelude += struct.pack(">I", zlib.crc32(prelude))
+    message = prelude + headers + body
+    return message + struct.pack(">I", zlib.crc32(message))
 
 
 def decompress(raw, encoding):
@@ -304,6 +321,18 @@ class Mock:
             h.end_headers()
             h.wfile.write(payload)
             return
+        if turn.get("aws") is not None:
+            h.send_response(200)
+            h.send_header("content-type", "application/vnd.amazon.eventstream")
+            h.end_headers()
+            for event, payload in turn["aws"]:
+                h.wfile.write(aws_message(event, payload))
+                h.wfile.flush()
+            try:
+                h.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
         h.send_response(200)
         h.send_header("content-type", "text/event-stream")
         h.end_headers()
@@ -536,6 +565,9 @@ class Mock:
     def _answer_responses(self, h, kind, turn, body):
         """Responses over HTTP: the turn's events as an SSE stream (`cut` drops the connection before the end)."""
         if self._prelude(h, kind, turn):
+            return
+        if turn.get("raw") is not None:
+            self._send_raw(h, turn, messages=True)
             return
         model = body.get("model", "mock") if isinstance(body, dict) else "mock"
         for i, event in enumerate(self.responses_events(turn, kind, model)):
