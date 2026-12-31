@@ -1,4 +1,4 @@
-migrations 80: last=20261220221803_clear_env_secret
+migrations 81: last=20261228052453_tool_state
   mig 20260127222353_familiar_lady_ursula
   mig 20260211171708_add_project_commands
   mig 20260213144116_wakeful_the_professor
@@ -79,6 +79,7 @@ migrations 80: last=20261220221803_clear_env_secret
   mig 20261211112203_session_asset
   mig 20261218030000_session_doorbell
   mig 20261220221803_clear_env_secret
+  mig 20261228052453_tool_state
 table account
   col ('access_token', 'TEXT', 1, None, 0)
   col ('email', 'TEXT', 1, None, 0)
@@ -396,6 +397,16 @@ table space
   col ('revision', 'INTEGER', 1, None, 0)
   col ('space', 'TEXT', 1, None, 1)
   col ('value', 'TEXT', 0, None, 0)
+table tool_blob
+  col ('hash', 'TEXT', 0, None, 1)
+  col ('value', 'TEXT', 1, None, 0)
+table tool_state
+  col ('baseline', 'TEXT', 1, None, 0)
+  col ('changes', 'TEXT', 1, None, 0)
+  col ('epoch_start', 'INTEGER', 1, None, 0)
+  col ('model', 'TEXT', 1, None, 0)
+  col ('session_id', 'TEXT', 0, None, 1)
+  fk ('session_v2', 'session_id', 'id', 'NO ACTION', 'CASCADE', 'NONE')
 table workspace
   col ('binding', 'TEXT', 0, None, 0)
   col ('created_at', 'INTEGER', 1, None, 0)

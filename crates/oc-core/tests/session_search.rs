@@ -924,3 +924,46 @@ async fn build_needs_the_servers_run() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(objects(&db), 0);
 }
+
+/// `database-migration.test.ts` (2.7.0, #75833) "keeps or cleanly drops all session_search views and triggers across
+/// migrations": the search index arrived on 2026-11-20, so every later migration (2.7.0's
+/// `20261228052453_tool_state` among them) must run with its views and triggers attached, under either
+/// `legacy_alter_table` setting, and leave them all as they were or drop them all, in which case the next start
+/// rebuilds them.
+#[test]
+fn migrations_keep_or_cleanly_drop_the_search_views_and_triggers() {
+    let ids = oc_storage::migrate::ids();
+    let split = ids.iter().position(|id| *id >= "20261120").unwrap();
+    let (before, after) = ids.split_at(split);
+    assert!(!before.is_empty() && !after.is_empty());
+    assert_eq!(*after.last().unwrap(), "20261228052453_tool_state");
+    for legacy in ["OFF", "ON"] {
+        let db = Database::memory_through(before.last().unwrap()).unwrap();
+        let snapshot = || -> Vec<(String, String, String)> {
+            db.with(|c| {
+                let mut s = c.prepare(
+                    "SELECT type, name, sql FROM sqlite_master WHERE name GLOB 'session_search*' AND type IN ('view', 'trigger') ORDER BY type, name",
+                )?;
+                let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+                rows
+            })
+            .unwrap()
+        };
+        assert!(matches!(index::ensure(&db).unwrap(), Ensured::Ready(_)), "legacy_alter_table = {legacy}");
+        exec(&db, &format!("PRAGMA legacy_alter_table = {legacy}"));
+        for id in after {
+            let previous = snapshot();
+            assert!(!previous.is_empty(), "{id}");
+            oc_storage::migrate::apply_through(&db, id)
+                .unwrap_or_else(|e| panic!("migration {id} failed with session_search* attached (legacy_alter_table = {legacy}): {e:#}"));
+            let next = snapshot();
+            if next.is_empty() {
+                assert!(matches!(index::ensure(&db).unwrap(), Ensured::Ready(_)), "{id}");
+                continue;
+            }
+            assert_eq!(next, previous, "migration {id} partially dropped or altered session_search* (legacy_alter_table = {legacy})");
+        }
+        let done: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
+        assert_eq!(done as usize, ids.len());
+    }
+}

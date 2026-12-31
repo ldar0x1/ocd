@@ -164,9 +164,9 @@ fn a_database_migrated_from_2_1_4_matches_a_fresh_database() {
         })
         .unwrap()
     };
-    assert_eq!(ids(&migrated).len(), 80);
+    assert_eq!(ids(&migrated).len(), 81);
     assert_eq!(ids(&migrated), ids(&fresh));
-    assert_eq!(ids(&fresh).last().unwrap(), "20261220221803_clear_env_secret");
+    assert_eq!(ids(&fresh).last().unwrap(), "20261228052453_tool_state");
 
     let mut expected = tables(&fresh);
     expected.retain(|t| t != "migration");
@@ -202,8 +202,9 @@ fn py_opt(s: &Option<String>) -> String {
     s.as_deref().map(py_str).unwrap_or_else(|| "None".into())
 }
 
-/// The schema dump `tests/fixtures/schema-2.6.7.txt` holds, taken from a 2.1.4 database that the real
-/// opencode 2.6.7 binary migrated (the same dump of the 2.6.4 binary's matched the fixture it replaces): migration ids, every table's columns and foreign keys, every index.
+/// The schema dump `tests/fixtures/schema-2.7.0.txt` holds, taken from a 2.1.4 database that the real
+/// opencode 2.7.0 binary migrated (it differs from the 2.6.7 binary's, which it replaces, only by migration 81 and
+/// its two tables): migration ids, every table's columns and foreign keys, every index.
 fn schema_dump(db: &Database) -> String {
     db.with(|c| {
         let mut out = Vec::new();
@@ -243,12 +244,12 @@ fn schema_dump(db: &Database) -> String {
     .unwrap()
 }
 
-/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.6.7 binary gives a
-/// migrated 2.1.4 database: 80 migrations, with `20261218030000_session_doorbell`'s `session_v2.doorbell` column and
-/// partial index.
+/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.7.0 binary gives a
+/// migrated 2.1.4 database: 81 migrations, with `20261228052453_tool_state`'s `tool_blob` and `tool_state` tables
+/// (#76788).
 #[test]
-fn schema_matches_the_one_the_2_6_7_binary_migrates_to() {
-    let expected = include_str!("fixtures/schema-2.6.7.txt");
+fn schema_matches_the_one_the_2_7_0_binary_migrates_to() {
+    let expected = include_str!("fixtures/schema-2.7.0.txt");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("opencode.db");
     {
@@ -1134,7 +1135,7 @@ fn a_fresh_database_imports_legacy_credentials() {
         .unwrap();
     assert_eq!(rows, [("openai".to_string(), "OAuth".to_string())]);
     let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 80);
+    assert_eq!(n, 81);
 }
 
 /// `database-migration.test.ts` "leaves legacy credentials out of in-memory databases" (2.3.1): only a database file
@@ -1274,7 +1275,7 @@ fn the_automation_table_has_no_session_foreign_key() {
 
 /// 2.4.1's machine migrations (`20261119211416_machine`, `20261120004954_machine-key`) run whatever the `machines`
 /// flag says: a database as opencode 2.3.2 left it gets the `machine` table with a unique `key` (and 2.4.3's `space`
-/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 77 of 80.)
+/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 78 of 81.)
 #[test]
 fn a_2_3_2_database_gets_the_machine_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -1299,7 +1300,7 @@ fn a_2_3_2_database_gets_the_machine_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 77);
+        assert_eq!(n, 78);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1340,7 +1341,7 @@ fn a_2_4_1_database_gets_the_space_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 79);
+        assert_eq!(n, 80);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1381,7 +1382,7 @@ fn a_2_4_6_database_gets_the_env_secret_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 79);
+        assert_eq!(n, 80);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1491,6 +1492,78 @@ fn session_doorbell_backfills_wake_on_restart_marks() {
     assert_eq!(rows("SELECT id, time_updated FROM session_v2 WHERE time_updated <> 7"), []);
 }
 
+/// `20261228052453_tool_state` (2.7.0, #76788) runs whatever the flags say: a database as opencode 2.6.7 left it gets
+/// `tool_blob` (keyed by hash) and `tool_state` (one row per session, gone with its session), with the SQL text a
+/// fresh database has, and nothing else changes. Only the opt-in `tool_updates` writes to them.
+#[test]
+fn a_2_6_7_database_gets_the_tool_state_tables() {
+    let db = Database::memory_through("20261220221803_clear_env_secret").unwrap();
+    assert!(!tables(&db).iter().any(|t| t.starts_with("tool_")));
+    let before: Vec<String> = tables(&db);
+    db.with(|c| {
+        c.execute_batch(
+            "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('prj', '/', 0, 0, '[]');
+             INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES
+               ('ses_kept', 'prj', 's', '/', 'v', 1, 1), ('ses_gone', 'prj', 's', '/', 'v', 1, 1);",
+        )
+    })
+    .unwrap();
+    oc_storage::migrate::apply(&db, None).unwrap();
+
+    let mut after = tables(&db);
+    after.retain(|t| !before.contains(t));
+    assert_eq!(after, ["tool_blob", "tool_state"]);
+    let fresh = Database::memory().unwrap();
+    let sql = |db: &Database, name: &str| -> String {
+        db.with(|c| c.query_row("SELECT sql FROM sqlite_master WHERE name = ?", [name], |r| r.get(0))).unwrap()
+    };
+    for table in ["tool_blob", "tool_state"] {
+        assert_eq!(columns(&db, table), columns(&fresh, table), "{table}");
+        assert_eq!(sql(&db, table), sql(&fresh, table), "{table}");
+    }
+    let names = |table: &str| columns(&db, table).into_iter().map(|c| (c.0, c.1, c.2, c.4)).collect::<Vec<_>>();
+    assert_eq!(names("tool_blob"), [("hash".into(), "TEXT".into(), 0, 1), ("value".into(), "TEXT".into(), 1, 0)]);
+    assert_eq!(
+        names("tool_state"),
+        [
+            ("baseline".into(), "TEXT".into(), 1, 0),
+            ("changes".into(), "TEXT".into(), 1, 0),
+            ("epoch_start".into(), "INTEGER".into(), 1, 0),
+            ("model".into(), "TEXT".into(), 1, 0),
+            ("session_id".into(), "TEXT".into(), 0, 1),
+        ]
+    );
+
+    // One state row per session, removed with it; a blob belongs to no session and stays.
+    db.with(|c| {
+        c.execute_batch(
+            "INSERT INTO tool_blob (hash, value) VALUES ('h1', '{}');
+             INSERT INTO tool_state (session_id, model, epoch_start, baseline, changes) VALUES
+               ('ses_kept', 'p/m', 0, '[]', '[]'), ('ses_gone', 'p/m', 0, '[]', '[]');",
+        )
+    })
+    .unwrap();
+    let duplicate = db.with(|c| {
+        c.execute("INSERT INTO tool_state (session_id, model, epoch_start, baseline, changes) VALUES ('ses_kept', 'p/m', 1, '[]', '[]')", [])
+    });
+    assert!(duplicate.is_err());
+    let orphan = db.with(|c| {
+        c.execute("INSERT INTO tool_state (session_id, model, epoch_start, baseline, changes) VALUES ('ses_none', 'p/m', 1, '[]', '[]')", [])
+    });
+    assert!(orphan.is_err());
+    db.with(|c| c.execute("DELETE FROM session_v2 WHERE id = 'ses_gone'", [])).unwrap();
+    let left: Vec<String> = db
+        .with(|c| {
+            let mut s = c.prepare("SELECT session_id FROM tool_state ORDER BY session_id")?;
+            let r = s.query_map([], |r| r.get(0))?.collect();
+            r
+        })
+        .unwrap();
+    assert_eq!(left, ["ses_kept"]);
+    let blobs: i64 = db.with(|c| c.query_row("SELECT count(*) FROM tool_blob", [], |r| r.get(0))).unwrap();
+    assert_eq!(blobs, 1);
+}
+
 /// The three migrations 2.6.4 adds.
 const MIGRATIONS_2_6_4: [&str; 3] =
     ["20261209191917_session_media_blobs", "20261210063519_automation_timeout", "20261211112203_session_asset"];
@@ -1532,7 +1605,7 @@ fn a_2_5_1_database_gets_the_2_6_4_migrations() {
     let path = dir.path().join("opencode.db");
     a_2_5_1_database(&path, &MIGRATIONS_2_6_4, |c| {
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 77);
+        assert_eq!(n, 78);
     });
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
