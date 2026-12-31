@@ -133,8 +133,8 @@ async fn stream_reasoning_and_parallel_tools() {
         types(&events),
         vec![
             "step-start", "reasoning-start", "reasoning-delta", "text-start", "text-delta", "tool-input-start", "tool-input-delta",
-            "tool-input-start", "tool-input-delta", "tool-input-delta", "reasoning-end", "tool-input-end", "tool-call", "tool-input-end",
-            "tool-call", "text-end", "step-finish", "finish"
+            "tool-input-start", "tool-input-delta", "tool-input-delta", "reasoning-end", "text-end", "tool-input-end", "tool-call",
+            "tool-input-end", "tool-call", "step-finish", "finish"
         ]
     );
     let LLMEvent::Finish { reason, usage: Some(u), .. } = events.last().unwrap() else { panic!() };

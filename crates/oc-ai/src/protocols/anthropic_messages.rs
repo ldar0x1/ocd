@@ -1399,7 +1399,16 @@ pub struct Parser {
     signatures: BTreeMap<i64, (String, bool)>,
     usage: Option<Usage>,
     pending_finish: Option<(FinishReasonDetails, Option<ProviderMetadata>)>,
+    /// The last completed tool call, held until the next block starts or a stop reason that confirms it arrives,
+    /// so a refused or truncated reply never runs a call that happened to close as valid JSON (2.7.0, #75447).
+    pending_tool_call: Option<LLMEvent>,
     lifecycle: Lifecycle,
+}
+
+/// Whether a finish lets the held tool call go out: `stop` or `tool-calls`, except a paused turn, which the
+/// server resumes itself (`allowsAnthropicToolRelease`).
+fn allows_tool_release(finish: &FinishReasonDetails) -> bool {
+    shared::can_finalize_tools(finish.normalized) && finish.raw.as_deref() != Some("pause_turn")
 }
 
 impl Parser {
@@ -1413,6 +1422,7 @@ impl Parser {
             signatures: BTreeMap::new(),
             usage: None,
             pending_finish: None,
+            pending_tool_call: None,
             lifecycle: Lifecycle::new(),
         }
     }
@@ -1451,28 +1461,40 @@ impl Parser {
             "content_block_start" => {
                 let block = event.get("content_block").filter(|b| b.is_object()).ok_or_else(|| self.invalid_event(event))?;
                 let btype = block.get("type").and_then(Value::as_str).ok_or_else(|| self.invalid_event(event))?.to_string();
+                // The model fell back from the block before: the held call is not part of the reply.
+                if btype == "fallback" {
+                    self.pending_tool_call = None;
+                    return Ok(events);
+                }
                 if btype == "compaction" {
                     let content = block.get("content");
                     let valid = matches!(content, Some(Value::String(_)) | Some(Value::Null));
                     let Some(index) = index.filter(|_| valid) else { return Err(self.invalid_event(event)) };
+                    events.extend(self.pending_tool_call.take());
                     self.compactions.insert(index, content.and_then(Value::as_str).map(String::from));
                     return Ok(events);
                 }
                 if !STREAM_BLOCK_TYPES.contains(&btype.as_str()) && server_tool_name(&btype).is_none() {
+                    events.extend(self.pending_tool_call.take());
                     return Ok(events);
                 }
                 if !valid_block(block) {
                     return Err(self.invalid_event(event));
                 }
+                if matches!(btype.as_str(), "tool_use" | "server_tool_use") {
+                    let Some(index) = index else {
+                        return Err(AIError::invalid_output(ADAPTER, format!("Anthropic {btype} missing index")));
+                    };
+                    if block.get("id").and_then(Value::as_str).filter(|i| !i.is_empty()).is_none() {
+                        return Err(AIError::invalid_output(ADAPTER, format!("Anthropic tool_use missing id at index {index}")));
+                    }
+                }
+                // Another block follows the held call, so the model went on past it: release it first.
+                events.extend(self.pending_tool_call.take());
                 let s = |k: &str| block.get(k).and_then(Value::as_str);
                 match btype.as_str() {
                     "tool_use" | "server_tool_use" => {
-                        let Some(index) = index else {
-                            return Err(AIError::invalid_output(ADAPTER, format!("Anthropic {btype} missing index")));
-                        };
-                        let Some(id) = s("id").filter(|i| !i.is_empty()) else {
-                            return Err(AIError::invalid_output(ADAPTER, format!("Anthropic tool_use missing id at index {index}")));
-                        };
+                        let (Some(index), Some(id)) = (index, s("id")) else { return Ok(events) };
                         let input = match block.get("input") {
                             Some(Value::Object(o)) if o.is_empty() => String::new(),
                             Some(v) => encode(v),
@@ -1616,6 +1638,17 @@ impl Parser {
             }
             "content_block_stop" => {
                 let Some(index) = index else { return Ok(events) };
+                // A block the server cut short: its tool call or compaction is dropped, and text or reasoning
+                // closes without the signature (2.7.0, #75447).
+                if event.get("incomplete").and_then(Value::as_bool) == Some(true) {
+                    if self.compactions.remove(&index).is_some() || self.tools.discard(index) {
+                        return Ok(events);
+                    }
+                    self.lifecycle.text_end(&mut events, &format!("text-{index}"), None, None);
+                    self.lifecycle.reasoning_end(&mut events, &format!("reasoning-{index}"), None, None);
+                    self.signatures.remove(&index);
+                    return Ok(events);
+                }
                 if let Some(content) = self.compactions.remove(&index) {
                     self.lifecycle.step_start(&mut events);
                     events.push(LLMEvent::Compaction(CompactionPart {
@@ -1628,8 +1661,14 @@ impl Parser {
                 }
                 let mut out = vec![];
                 self.tools.finish(index, &mut out)?;
+                // Hold the call back; a call already held goes out now that a later one completed.
+                if let Some(at) = out.iter().position(|e| matches!(e, LLMEvent::ToolCall { .. })) {
+                    let held = out.remove(at);
+                    events.extend(self.pending_tool_call.replace(held));
+                }
+                let finished_tool = !out.is_empty();
                 let signature = self.signatures.remove(&index).map(|(sig, _)| sig);
-                if !out.is_empty() {
+                if finished_tool {
                     self.lifecycle.step_start(&mut events);
                 } else {
                     self.lifecycle.text_end(&mut events, &format!("text-{index}"), None, None);
@@ -1677,26 +1716,31 @@ impl Parser {
                         },
                         metadata,
                     ));
+                    // The stop reason settles the held call: sent when it confirms the reply, dropped otherwise.
+                    let held = self.pending_tool_call.take();
+                    if self.pending_finish.as_ref().is_some_and(|(finish, _)| allows_tool_release(finish)) {
+                        events.extend(held);
+                    }
                 }
             }
             "message_stop" => {
                 if !self.compactions.is_empty() {
                     return Err(AIError::invalid_output(ADAPTER, "Response ended with an incomplete compaction block"));
                 }
-                let mut out = vec![];
-                self.tools.finish_all(&mut out)?;
-                if !out.is_empty() {
-                    self.lifecycle.step_start(&mut events);
-                }
-                events.extend(out);
-                let signatures = std::mem::take(&mut self.signatures);
-                for (index, (sig, _)) in signatures {
-                    self.lifecycle.reasoning_end(&mut events, &format!("reasoning-{index}"), Some(pm(&self.key, json!({"signature": sig}))), None);
-                }
                 let (reason, metadata) = self
                     .pending_finish
                     .clone()
                     .unwrap_or((FinishReasonDetails::new(FinishReason::Unknown), None));
+                // Tool calls whose block never closed are dropped, whatever the stop reason (2.7.0, #75446).
+                self.tools.clear();
+                if let Some(held) = self.pending_tool_call.take().filter(|_| allows_tool_release(&reason)) {
+                    self.lifecycle.step_start(&mut events);
+                    events.push(held);
+                }
+                let signatures = std::mem::take(&mut self.signatures);
+                for (index, (sig, _)) in signatures {
+                    self.lifecycle.reasoning_end(&mut events, &format!("reasoning-{index}"), Some(pm(&self.key, json!({"signature": sig}))), None);
+                }
                 self.lifecycle.finish(&mut events, reason, self.usage.clone(), metadata);
             }
             "error" => {

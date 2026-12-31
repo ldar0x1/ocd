@@ -551,14 +551,14 @@ struct Parser {
 }
 
 impl Parser {
-    fn meta(&self, step: &Value) -> ProviderMetadata {
-        let mut o = Object::new();
+    /// The step's signature as provider metadata; a step without one carries none (2.7.0).
+    fn meta(&self, step: &Value) -> Option<ProviderMetadata> {
+        let signature = step.get("signature").filter(|s| crate::json::truthy(s))?;
         let mut inner = Object::new();
-        if let Some(s) = step.get("signature") {
-            inner.insert("interactionSignature".into(), s.clone());
-        }
+        inner.insert("interactionSignature".into(), signature.clone());
+        let mut o = Object::new();
         o.insert(self.key.clone(), Value::Object(inner));
-        o
+        Some(o)
     }
 
     /// `blockID`: block ids of a continued request carry its hop, so they never collide with an earlier request's.
@@ -584,7 +584,7 @@ impl Parser {
                 match step["type"].as_str().unwrap() {
                     "thought" => {
                         let meta = self.meta(&step);
-                        self.lifecycle.reasoning_start(&mut events, &id, Some(meta));
+                        self.lifecycle.reasoning_start(&mut events, &id, meta);
                         for part in step.get("summary").and_then(Value::as_array).cloned().unwrap_or_default() {
                             let text = part.get("text").and_then(Value::as_str).unwrap_or("");
                             self.lifecycle.reasoning_delta(&mut events, &id, text, None);
@@ -616,13 +616,12 @@ impl Parser {
                         };
                         self.tools.start(
                             index,
-                            PendingTool { id: call_id.into(), name: name.into(), namespace: None, input, provider_executed: false, provider_metadata: Some(meta.clone()) },
+                            PendingTool { id: call_id.into(), name: name.into(), namespace: None, input, provider_executed: false, provider_metadata: meta.clone() },
                         );
-                        events.push(LLMEvent::ToolInputStart { id: call_id.into(), name: name.into(), namespace: None, provider_executed: None, provider_metadata: Some(meta) });
+                        events.push(LLMEvent::ToolInputStart { id: call_id.into(), name: name.into(), namespace: None, provider_executed: None, provider_metadata: meta });
                     }
                     other => return Err(Self::err(format!("Unsupported Interactions step: {other}"), &step)),
                 }
-                self.has_tool_calls |= step["type"] == "function_call";
                 self.steps.insert(index, step);
             }
             "step.delta" => {
@@ -666,7 +665,7 @@ impl Parser {
                         next.as_object_mut().unwrap().insert("signature".into(), delta["signature"].clone());
                         let meta = self.meta(&next);
                         if let Some(tool) = self.tools.tools.get_mut(&StreamKey::Index(index)) {
-                            tool.provider_metadata = Some(meta);
+                            tool.provider_metadata = meta;
                         }
                         self.steps.insert(index, next);
                     }
@@ -685,12 +684,11 @@ impl Parser {
                 match step.get("type").and_then(Value::as_str) {
                     Some("thought") => {
                         let meta = self.meta(&step);
-                        self.lifecycle.reasoning_end(&mut events, &id, Some(meta), None);
+                        self.lifecycle.reasoning_end(&mut events, &id, meta, None);
                     }
                     Some("model_output") => self.lifecycle.text_end(&mut events, &id, None, None),
-                    _ => {
-                        self.tools.finish(index, &mut events)?;
-                    }
+                    // Only a call whose step stopped counts as a tool call (2.7.0, #75446).
+                    _ => self.has_tool_calls |= self.tools.finish(index, &mut events)?,
                 }
             }
             // Google may add stream event types: unknown ones are ignored, while a malformed known
@@ -762,7 +760,8 @@ impl Parser {
                     "incomplete" => FinishReason::Length,
                     other => return Err(Self::err(format!("Unexpected terminal Interactions status: {other}"), event)),
                 };
-                self.tools.finish_all(&mut events)?;
+                // A function call whose step never stopped is dropped, not finished here.
+                self.tools.clear();
                 let usage = interaction.get("usage").filter(|u| u.is_object()).or(self.usage.as_ref());
                 let usage = map_usage(usage, &self.key, &self.continued_usage);
                 let mut inner = Object::new();
@@ -785,17 +784,16 @@ impl StreamParser for Parser {
         let event = decode_json_frame(ADAPTER, &self.label, frame)?;
         self.handle(&event)
     }
-    /// `NextRequest`: a request boundary, without another logical step or finish. Pending tool calls finish, open
-    /// blocks end, and the next request numbers its blocks under a new hop.
+    /// `NextRequest`: a request boundary, without another logical step or finish. Open blocks end, tool calls whose
+    /// step never stopped are dropped, and the next request numbers its blocks under a new hop.
     fn next_request(&mut self) -> Result<Vec<LLMEvent>, AIError> {
         let mut events = vec![];
-        self.tools.finish_all(&mut events)?;
         for (index, step) in std::mem::take(&mut self.steps) {
             let id = self.block_id(index);
             match step.get("type").and_then(Value::as_str) {
                 Some("thought") => {
                     let meta = self.meta(&step);
-                    self.lifecycle.reasoning_end(&mut events, &id, Some(meta), None);
+                    self.lifecycle.reasoning_end(&mut events, &id, meta, None);
                 }
                 Some("model_output") => self.lifecycle.text_end(&mut events, &id, None, None),
                 _ => {}

@@ -177,6 +177,13 @@ pub fn wrapped_system_update(route: &str, message: &Message) -> Result<TextPart,
     })
 }
 
+/// Whether a finish reason confirms the response's tool calls, so they may be finalized and run
+/// (`canFinalizeTools`; 2.7.0, #75446). Any other reason leaves held and unclosed calls unsent.
+pub fn can_finalize_tools(reason: crate::types::FinishReason) -> bool {
+    use crate::types::FinishReason;
+    matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
+}
+
 /// `parseToolInput`: empty → `{}`; strict JSON.
 pub fn parse_tool_input(route: &str, name: &str, raw: &str) -> Result<Value, AIError> {
     let text = if raw.is_empty() { "{}" } else { raw };

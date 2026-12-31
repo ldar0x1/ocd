@@ -768,7 +768,7 @@ impl StreamState {
             }
             "tool-input-delta" => {
                 let name = self.tool_names.get(&id).cloned().unwrap_or_else(|| "unknown".into());
-                vec![LLMEvent::ToolInputDelta { id, name, namespace: None, text: str_field(part, "delta"), input: None }]
+                vec![LLMEvent::ToolInputDelta { id, name, namespace: None, text: str_field(part, "delta") }]
             }
             "tool-input-end" => {
                 let name = self.tool_names.get(&id).cloned().unwrap_or_else(|| "unknown".into());

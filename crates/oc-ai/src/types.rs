@@ -1103,9 +1103,6 @@ pub enum LLMEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         namespace: Option<String>,
         text: String,
-        /// Best-effort partial parse of all fragments so far (advisory).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        input: Option<Value>,
     },
     ToolInputEnd {
         id: String,

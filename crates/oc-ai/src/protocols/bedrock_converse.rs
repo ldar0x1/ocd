@@ -692,6 +692,9 @@ pub struct Parser {
     finish: Option<FinishReasonDetails>,
     usage: Option<Usage>,
     has_tool_calls: bool,
+    /// The last completed tool call, held until another block starts or a stop reason that confirms it arrives,
+    /// so a filtered, guarded or truncated reply never runs a cut-off call (2.7.0, #75447).
+    pending_tool_call: Option<LLMEvent>,
     lifecycle: Lifecycle,
     signatures: BTreeMap<i64, String>,
     redacted: BTreeMap<i64, Vec<u8>>,
@@ -706,6 +709,7 @@ impl Parser {
             finish: None,
             usage: None,
             has_tool_calls: false,
+            pending_tool_call: None,
             lifecycle: Lifecycle::new(),
             signatures: BTreeMap::new(),
             redacted: BTreeMap::new(),
@@ -718,24 +722,43 @@ impl Parser {
         o
     }
 
+    /// Send the held tool call (`releasePendingToolCall`); only a released call counts as a tool call.
+    fn release_pending_tool_call(&mut self, events: &mut Vec<LLMEvent>) {
+        if let Some(call) = self.pending_tool_call.take() {
+            events.push(call);
+            self.has_tool_calls = true;
+        }
+    }
+
+    /// Settle the held call on a finish reason: sent when the reason confirms tool calls, dropped otherwise.
+    fn settle_pending_tool_call(&mut self, reason: FinishReason, events: &mut Vec<LLMEvent>) {
+        if shared::can_finalize_tools(reason) {
+            self.release_pending_tool_call(events);
+        } else {
+            self.pending_tool_call = None;
+        }
+    }
+
     fn handle(&mut self, event: &Value) -> Result<Vec<LLMEvent>, AIError> {
         let mut events = vec![];
         let raw = |e: &Value| e.get("rawBody").and_then(Value::as_str).map(String::from).unwrap_or_else(|| encode(e));
-        if let Some(start) = event.get("contentBlockStart") {
-            if let Some(tool) = start.get("start").and_then(|s| s.get("toolUse")) {
+        if let Some(start) = event.get("contentBlockStart").filter(|s| !s.is_null()) {
+            self.release_pending_tool_call(&mut events);
+            if let Some(tool) = start.get("start").and_then(|s| s.get("toolUse")).filter(|t| !t.is_null()) {
                 let index = start.get("contentBlockIndex").and_then(Value::as_i64).unwrap_or(0);
                 let id = tool.get("toolUseId").and_then(Value::as_str).unwrap_or("").to_string();
                 let name = tool.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 self.lifecycle.step_start(&mut events);
                 events.push(LLMEvent::ToolInputStart { id: id.clone(), name: name.clone(), namespace: None, provider_executed: None, provider_metadata: None });
                 self.tools.start(index, PendingTool::new(id, name));
-                return Ok(events);
             }
+            return Ok(events);
         }
         if let Some(delta_event) = event.get("contentBlockDelta") {
             let index = delta_event.get("contentBlockIndex").and_then(Value::as_i64).unwrap_or(0);
             let delta = delta_event.get("delta");
             if let Some(text) = delta.and_then(|d| d.get("text")).and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                self.release_pending_tool_call(&mut events);
                 self.lifecycle.text_delta(&mut events, &format!("text-{index}"), text, None);
                 return Ok(events);
             }
@@ -757,6 +780,9 @@ impl Parser {
                 };
                 let id = format!("reasoning-{index}");
                 let text = reasoning.get("text").and_then(Value::as_str);
+                if text.is_some() || metadata.is_some() || chunk.is_some() {
+                    self.release_pending_tool_call(&mut events);
+                }
                 if text.is_some() || metadata.is_some() {
                     self.lifecycle.reasoning_delta(&mut events, &id, text.unwrap_or(""), metadata);
                 } else if chunk.is_some() {
@@ -789,7 +815,12 @@ impl Parser {
             let index = stop.get("contentBlockIndex").and_then(Value::as_i64).unwrap_or(0);
             let mut out = vec![];
             self.tools.finish(index, &mut out)?;
-            if !out.is_empty() {
+            // Hold the call back; a call already held goes out now that a later one completed.
+            let held = out.iter().position(|e| matches!(e, LLMEvent::ToolCall { .. })).map(|at| out.remove(at));
+            if held.is_some() {
+                self.release_pending_tool_call(&mut events);
+            }
+            if held.is_some() || !out.is_empty() {
                 self.lifecycle.step_start(&mut events);
             } else {
                 let metadata = if let Some(sig) = self.signatures.get(&index) {
@@ -800,8 +831,11 @@ impl Parser {
                 self.lifecycle.text_end(&mut events, &format!("text-{index}"), None, None);
                 self.lifecycle.reasoning_end(&mut events, &format!("reasoning-{index}"), metadata, None);
             }
-            if out.iter().any(|e| matches!(e, LLMEvent::ToolCall { .. } | LLMEvent::ToolInputError { .. })) {
+            if out.iter().any(|e| matches!(e, LLMEvent::ToolInputError { .. })) {
                 self.has_tool_calls = true;
+            }
+            if held.is_some() {
+                self.pending_tool_call = held;
             }
             events.extend(out);
             self.signatures.remove(&index);
@@ -813,7 +847,9 @@ impl Parser {
             if reason == "malformed_model_output" || reason == "malformed_tool_use" {
                 return Err(AIError::invalid_output(ADAPTER, format!("Bedrock Converse stopped with {reason}")).with_body(raw(event)));
             }
-            self.finish = Some(FinishReasonDetails::raw(map_finish(reason), Some(reason.into())));
+            let normalized = map_finish(reason);
+            self.settle_pending_tool_call(normalized, &mut events);
+            self.finish = Some(FinishReasonDetails::raw(normalized, Some(reason.into())));
             return Ok(events);
         }
         if let Some(metadata) = event.get("metadata") {
@@ -859,6 +895,7 @@ impl StreamParser for Parser {
         let Some(finish) = self.finish.clone() else { return Ok(vec![]) };
         let mut events = vec![];
         let mut reason = finish;
+        self.settle_pending_tool_call(reason.normalized, &mut events);
         if reason.normalized == FinishReason::Stop && self.has_tool_calls {
             reason.normalized = FinishReason::ToolCalls;
         }

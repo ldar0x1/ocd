@@ -1477,6 +1477,7 @@ impl ResponsesParser {
             }
             Some("max_output_tokens") => FinishReason::Length,
             Some("content_filter") => FinishReason::ContentFilter,
+            Some("reasoning_deadline_exceeded") if !self.has_function_call => FinishReason::Stop,
             Some(_) => {
                 if self.has_function_call {
                     FinishReason::ToolCalls
@@ -1489,6 +1490,13 @@ impl ResponsesParser {
 
     fn on_response_finish(&mut self, event: &Value, events: &mut Vec<LLMEvent>) -> Result<(), AIError> {
         if event.get("type").and_then(Value::as_str) == Some("response.completed") {
+            // A completed response confirms its tool calls only when it ends normally: one cut short by
+            // `incomplete_details` (output limit, content filter, an unknown reason) leaves open calls unsent
+            // (2.7.0, #75446). `mapFinishReason(event, false)`: no reason, or the reasoning deadline, reads as `stop`.
+            let finalize_tools = matches!(
+                event.get("response").and_then(|r| r.get("incomplete_details")).and_then(|d| d.get("reason")).and_then(Value::as_str),
+                None | Some("reasoning_deadline_exceeded")
+            );
             let output = event.get("response").and_then(|r| r.get("output")).and_then(Value::as_array).cloned().unwrap_or_default();
             for (index, raw) in output.iter().enumerate() {
                 let item = self.resolve_item(raw, Some(index as i64));
@@ -1498,28 +1506,30 @@ impl ResponsesParser {
                     return Err(self.err("Cannot recover a compaction checkpoint after output has been emitted"));
                 }
                 let recoverable = kind == "compaction"
-                    || ((kind == "function_call" || kind == "custom_tool_call") && self.tools.contains(&StreamKey::Id(id)));
+                    || (finalize_tools && (kind == "function_call" || kind == "custom_tool_call") && self.tools.contains(&StreamKey::Id(id)));
                 if recoverable {
                     self.on_output_item_done(&item, events)?;
                 }
             }
-            let mut pending = vec![];
-            // Calls the completed response ends without their done item: custom ones close and parse their raw text.
-            let open: Vec<StreamKey> = self
-                .tools
-                .tools
-                .iter()
-                .filter(|(_, tool)| {
-                    tool.provider_metadata.as_ref().and_then(|pm| pm.get(&self.key)).and_then(|m| m.get("custom")) == Some(&Value::Bool(true))
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            freeform::close(&mut self.tools, &open, &self.custom, &self.key, None, &mut pending);
-            self.tools.finish_all(&mut pending)?;
-            if pending.iter().any(|e| matches!(e, LLMEvent::ToolCall { .. } | LLMEvent::ToolInputError { .. })) {
-                self.has_function_call = true;
+            if finalize_tools {
+                let mut pending = vec![];
+                // Calls the completed response ends without their done item: custom ones close and parse their raw text.
+                let open: Vec<StreamKey> = self
+                    .tools
+                    .tools
+                    .iter()
+                    .filter(|(_, tool)| {
+                        tool.provider_metadata.as_ref().and_then(|pm| pm.get(&self.key)).and_then(|m| m.get("custom")) == Some(&Value::Bool(true))
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                freeform::close(&mut self.tools, &open, &self.custom, &self.key, None, &mut pending);
+                self.tools.finish_all(&mut pending)?;
+                if pending.iter().any(|e| matches!(e, LLMEvent::ToolCall { .. } | LLMEvent::ToolInputError { .. })) {
+                    self.has_function_call = true;
+                }
+                events.extend(pending);
             }
-            events.extend(pending);
         }
         // Some streams omit output_item.done: open fragments are reconciled before finish closes them.
         let items: Vec<(String, ReasoningItem)> = self.reasoning_items.iter().map(|(k, v)| (k.clone(), v.clone())).collect();

@@ -43,7 +43,7 @@ fn start(id: &str, name: &str) -> LLMEvent {
 }
 
 fn delta(id: &str, name: &str, text: &str) -> LLMEvent {
-    LLMEvent::ToolInputDelta { id: id.into(), name: name.into(), namespace: None, text: text.into(), input: None }
+    LLMEvent::ToolInputDelta { id: id.into(), name: name.into(), namespace: None, text: text.into() }
 }
 
 /// "ignores a repeated tool input start before input arrives": a relay may repeat a block start; the deltas that

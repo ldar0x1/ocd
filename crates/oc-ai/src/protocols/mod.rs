@@ -2,7 +2,6 @@
 
 pub mod cloud_env;
 pub mod lifecycle;
-pub mod partial_json;
 pub mod options;
 pub mod shared;
 pub mod tool_stream;

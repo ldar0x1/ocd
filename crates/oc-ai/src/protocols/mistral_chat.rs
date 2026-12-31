@@ -616,11 +616,12 @@ impl MistralParser {
             let err = if raw == "network_error" { AIError::provider_internal(message) } else { AIError::unknown_provider(message) };
             return Err(err.with_body(encode(event)));
         }
-        let incomplete = matches!(normalized, FinishReason::Length | FinishReason::ContentFilter);
-        if !incomplete && !self.pending.is_empty() {
+        // Only a `stop` or `tool-calls` finish confirms the tool calls streamed so far (2.7.0, #75446).
+        let finalize_tools = shared::can_finalize_tools(normalized);
+        if finalize_tools && !self.pending.is_empty() {
             return Err(AIError::invalid_output(ADAPTER, "Mistral Chat tool call delta is missing a name").with_body(encode(event)));
         }
-        if !incomplete && !self.tools.is_empty() {
+        if finalize_tools && !self.tools.is_empty() {
             let mut out = vec![];
             self.tools.finish_all(&mut out)?;
             self.completed = out;

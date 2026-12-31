@@ -362,8 +362,9 @@ static OVERFLOW_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)input is too long for (?:the )?(?:requested|selected) model",
         // OpenCode Go
         r"(?i)too large for the model'?s configured input limit",
-        // Tencent TokenHub code 400003, which OpenCode Go passes through for Hy models.
-        r"(?i)input tokens exceeds? the model'?s? context limit",
+        // Tencent TokenHub codes 400001/400003, which OpenCode Go passes through.
+        r"(?i)(?:input tokens(?:\s*\([\d,]+\))?|which) exceeds? the model'?s? context limit",
+        r"(?i)\bmodel context limit(?:\s+[\d,]+\s+tokens?)?\s+exceeded\b",
         r"(?i)exceeded this model context window limit",
         r"(?i)exceeds the context window",
         r"(?i)exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
@@ -415,6 +416,10 @@ static PAYLOAD_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)\brequest exceeds the maximum (?:size|number of bytes)\b",
         // GitHub Copilot answers a body it can't read in time with HTTP 408 user_request_timeout and this hint.
         r"(?i)\buse a smaller request size\b",
+        // Bedrock's OpenAI Responses endpoint rejects a body over its byte cap with HTTP 400 `validation_error` and
+        // exactly this message, even below the token limit. Anchored to a whole line (JavaScript's `/im`; CRLF mode
+        // so a `\r` ends the line too) so other "too long" validation errors don't match.
+        r"(?imR)^input is too long\.?$",
     ]
     .iter()
     .map(|p| re(p))

@@ -338,7 +338,8 @@ impl StreamParser for CohereParser {
                     let error = if reason == "TIMEOUT" { AIError::provider_internal(message) } else { AIError::unknown_provider(message) };
                     return Err(error.with_body(encode(&event)));
                 }
-                self.tools.finish_all(&mut events)?;
+                // A tool call without its `tool-call-end` is dropped, not finished here (2.7.0, #75446).
+                self.tools.clear();
                 let usage = crate::json::path(&event, &["delta", "usage"]).map(map_usage);
                 self.lifecycle.finish(&mut events, finish_reason(reason), usage, None);
                 return Ok(Step::terminal(events));

@@ -1,6 +1,5 @@
 //! Streaming tool-call accumulator (`protocols/utils/tool-stream.ts`).
 
-use super::partial_json;
 use super::shared::parse_tool_input;
 use crate::error::AIError;
 use crate::types::{LLMEvent, ProviderMetadata};
@@ -73,7 +72,6 @@ fn input_delta(tool: &PendingTool, text: &str) -> LLMEvent {
         name: tool.name.clone(),
         namespace: tool.namespace.clone(),
         text: text.into(),
-        input: Some(partial_json::parse(&tool.input)),
     }
 }
 
@@ -174,6 +172,17 @@ impl ToolStream {
         self.append(key, text, events).ok_or_else(|| AIError::invalid_output(&route, missing_tool_message))
     }
 
+    /// Drop one pending tool without parsing its input or emitting end or call events, as when Anthropic marks
+    /// its `content_block_stop` as `incomplete` (`discard`). Returns whether a tool was open under `key`.
+    pub fn discard(&mut self, key: impl Into<StreamKey>) -> bool {
+        self.tools.shift_remove(&key.into()).is_some()
+    }
+
+    /// Drop every pending tool: the response ended without confirming them.
+    pub fn clear(&mut self) {
+        self.tools.clear();
+    }
+
     fn finish_tool(route: &str, tool: &PendingTool, input_override: Option<&str>, events: &mut Vec<LLMEvent>) -> Result<(), AIError> {
         let raw = input_override.unwrap_or(&tool.input);
         let event = match parse_tool_input(route, &tool.name, raw) {
@@ -260,6 +269,36 @@ mod tests {
             LLMEvent::ToolCall { input, .. } => assert_eq!(input, &json!({"path":"a"})),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn deltas_carry_only_the_text() {
+        let mut ts = ToolStream::new("openai-chat");
+        let mut events = vec![];
+        ts.append_or_start(0i64, Some("call_1"), Some("lookup"), "{\"query\"", None, "missing", &mut events).unwrap();
+        ts.append_or_start(0i64, None, None, ":\"weather\"}", None, "missing", &mut events).unwrap();
+        assert_eq!(
+            serde_json::to_value(&events[1..]).unwrap(),
+            json!([
+                {"type": "tool-input-delta", "id": "call_1", "name": "lookup", "text": "{\"query\""},
+                {"type": "tool-input-delta", "id": "call_1", "name": "lookup", "text": ":\"weather\"}"},
+            ])
+        );
+    }
+
+    #[test]
+    fn discard_drops_a_tool_without_events() {
+        let mut ts = ToolStream::new("r");
+        let mut events = vec![];
+        ts.start(0i64, PendingTool { input: "{\"a\":1}".into(), ..PendingTool::new("id", "t") });
+        ts.start(1i64, PendingTool::new("id2", "t"));
+        assert!(ts.discard(0i64));
+        assert!(!ts.discard(0i64));
+        assert!(ts.contains(&1i64.into()));
+        ts.clear();
+        assert!(ts.is_empty());
+        ts.finish_all(&mut events).unwrap();
+        assert!(events.is_empty());
     }
 
     #[test]

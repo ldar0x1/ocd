@@ -45,7 +45,10 @@ impl Protocol for GroqChat {
         let user = typed(request, "user", Value::is_string, "Groq")?;
         let gpt_oss = request.model.id.starts_with("openai/gpt-oss-");
         let mut f = body_fields(request, &ChatOptions::default())?;
-        f.insert("reasoning_format".into(), if gpt_oss { None } else { Some(json!("parsed")) });
+        // Models without reasoning reject the field (2.7.0, #76511). The catalog's `reasoning.supported` never reaches a
+        // model built from its package path, so the model ID decides, as in upstream's fallback.
+        let reasoning = !request.model.id.starts_with("allam-2-") && !request.model.id.starts_with("meta-llama/llama-prompt-guard-");
+        f.insert("reasoning_format".into(), if !gpt_oss && reasoning { Some(json!("parsed")) } else { None });
         f.insert("include_reasoning".into(), if gpt_oss { include } else { None });
         f.insert("user".into(), user);
         Ok(finalize(f))

@@ -1102,11 +1102,18 @@ impl ChatParser {
 
     pub fn handle(&mut self, event: &Value) -> Result<Vec<LLMEvent>, AIError> {
         if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
+            // The error may be a bare string or an object without a message (2.7.0, #74440). A numeric `code` is an
+            // HTTP status only when it is a whole number in the status range; provider codes such as 1261 are not.
             let message = match error {
                 Value::String(s) => s.clone(),
-                other => other.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                other => other.get("message").and_then(Value::as_str).unwrap_or("OpenAI Chat stream error").to_string(),
             };
-            let status = error.get("code").and_then(Value::as_u64).map(|c| c as u16);
+            let status = error
+                .get("code")
+                .filter(|c| c.is_number())
+                .and_then(Value::as_f64)
+                .filter(|c| c.fract() == 0.0 && (100.0..=599.0).contains(c))
+                .map(|c| c as u16);
             return Err(classify_provider_failure(ProviderFailure { message, status, raw_body: Some(encode(event)), ..Default::default() }));
         }
         let mut events = vec![];
@@ -1280,11 +1287,12 @@ impl ChatParser {
             }
             events.extend(out);
         }
-        let incomplete = matches!(finish.as_ref().map(|f| f.normalized), Some(FinishReason::ContentFilter | FinishReason::Length));
-        if finish.is_some() && !incomplete && first_finish && !self.pending.is_empty() {
+        // Only a `stop` or `tool-calls` finish confirms the tool calls streamed so far (2.7.0, #75446).
+        let finalize_tools = finish.as_ref().is_some_and(|f| shared::can_finalize_tools(f.normalized));
+        if finalize_tools && first_finish && !self.pending.is_empty() {
             return Err(AIError::invalid_output(ADAPTER, "OpenAI Chat tool call delta is missing id or name").with_body(encode(event)));
         }
-        if finish.is_some() && !incomplete && first_finish && !self.tools.is_empty() {
+        if finalize_tools && first_finish && !self.tools.is_empty() {
             self.tool_call_events = self.finish_tools()?;
         }
         self.usage = usage;
@@ -1342,6 +1350,8 @@ impl ChatParser {
             self.lifecycle.reasoning_start(&mut events, "reasoning-0", Some(m));
         }
         self.lifecycle.reasoning_end(&mut events, "reasoning-0", Some(metadata), None);
+        // Text closes before the tool calls go out, not after them at the finish (2.7.0).
+        self.lifecycle.text_end(&mut events, "text-0", None, None);
         if has_tool_calls {
             self.lifecycle.step_start(&mut events);
         }
