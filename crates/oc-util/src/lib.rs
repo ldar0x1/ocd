@@ -7,6 +7,7 @@ pub mod go_refusal;
 pub mod hash;
 pub mod client_key;
 pub mod command;
+pub mod env;
 pub mod http;
 pub mod jsonc;
 pub mod log;

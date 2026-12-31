@@ -811,12 +811,12 @@ impl Tool for ShellTool {
         };
         crate::shell::non_interactive(&mut invocation.env);
         ctx.host.shell_create_before(&mut invocation).await.map_err(|m| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m)))?;
-        invocation.env.insert("AGENT".into(), "1".into());
-        invocation.env.insert("OPENCODE".into(), "1".into());
+        // Each name replaces the host's whatever its case on Windows (2.7.0, #76133).
+        oc_util::env::overlay(&mut invocation.env, [("AGENT", "1"), ("OPENCODE", "1")]);
         if invocation.env.get("AI_AGENT").is_none_or(|v| v.is_empty()) {
-            invocation.env.insert("AI_AGENT".into(), "opencode".into());
+            oc_util::env::set(&mut invocation.env, "AI_AGENT", "opencode");
         }
-        invocation.env.insert("OPENCODE_SESSION_ID".into(), ctx.session_id.clone());
+        oc_util::env::set(&mut invocation.env, "OPENCODE_SESSION_ID", ctx.session_id.clone());
         // The rg the grep and glob tools use, if already there (the shell never downloads it), appended so an rg
         // already on the user's PATH still wins (2.4.5, #67392). Only in the server's own environment.
         if let Some(rg) = self.ripgrep.as_ref().filter(|_| ctx.workspace_id.is_none() && machine.is_none()).and_then(|r| r.installed()) {

@@ -58,12 +58,10 @@ pub const ISOLATION_REMOVED: [&str; 4] =
 /// `{...io.env(), ...connection, ...ISOLATION_ENV}`.
 pub fn base_env(process: BTreeMap<String, String>, connection: &[(String, String)]) -> BTreeMap<String, String> {
     let mut env = process;
-    for (k, v) in connection {
-        env.insert(k.clone(), v.clone());
-    }
-    for (k, v) in ISOLATION_ENV {
-        env.insert(k.into(), v.into());
-    }
+    // The process starts with exactly this map, so on Windows a name set here replaces the host's whatever its case
+    // (2.7.0, #76133).
+    oc_util::env::overlay(&mut env, connection.iter().map(|(k, v)| (k.clone(), v.clone())));
+    oc_util::env::overlay(&mut env, ISOLATION_ENV);
     for k in ISOLATION_REMOVED {
         env.remove(k);
     }

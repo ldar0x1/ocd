@@ -1604,7 +1604,10 @@ impl Plugins {
             invocation.shell = v.to_string();
         }
         if let Some(env) = out.get("env").and_then(Value::as_object) {
+            let before: std::collections::HashSet<String> = invocation.env.keys().cloned().collect();
             invocation.env = env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+            // A hook that adds `PATH` beside the host's `Path` means its own: Windows would keep only one (2.7.0, #76133).
+            oc_util::env::settle_added(&before, &mut invocation.env);
         }
         Ok(())
     }

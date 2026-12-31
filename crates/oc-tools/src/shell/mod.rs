@@ -30,9 +30,8 @@ pub const NON_INTERACTIVE_ENV: [(&str, &str); 14] = [
     ("OPENCODE_TERMINAL", "1"),
 ];
 
-/// Sets [`NON_INTERACTIVE_ENV`] over `env` (`{ ...baseEnv, ...NON_INTERACTIVE_ENV }`).
+/// Sets [`NON_INTERACTIVE_ENV`] over `env` (`{ ...baseEnv, ...NON_INTERACTIVE_ENV }`). On Windows each name replaces
+/// the host's whatever its case, so the child is never given two spellings of one variable (2.7.0, #76133).
 pub fn non_interactive(env: &mut std::collections::HashMap<String, String>) {
-    for (key, value) in NON_INTERACTIVE_ENV {
-        env.insert(key.to_string(), value.to_string());
-    }
+    oc_util::env::overlay(env, NON_INTERACTIVE_ENV);
 }
