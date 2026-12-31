@@ -123,30 +123,21 @@ impl Utf8Decoder {
         }
         let mut out = String::new();
         let mut at = 0;
-        loop {
-            match std::str::from_utf8(&self.pending[at..]) {
-                Ok(text) => {
-                    out.push_str(text);
-                    at = self.pending.len();
-                    break;
-                }
-                Err(e) => {
-                    let valid = at + e.valid_up_to();
-                    // Checked by `from_utf8` just above.
-                    out.push_str(unsafe { std::str::from_utf8_unchecked(&self.pending[at..valid]) });
-                    match e.error_len() {
-                        // An incomplete sequence at the end waits for its remaining bytes.
-                        None => {
-                            at = valid;
-                            break;
-                        }
-                        Some(len) => {
-                            out.push('\u{fffd}');
-                            at = valid + len;
-                        }
-                    }
-                }
+        // `Utf8Chunks` yields each valid run with the invalid bytes that end it: one maximal invalid sequence, or
+        // an incomplete one when the input stops inside a character.
+        for chunk in self.pending.utf8_chunks() {
+            out.push_str(chunk.valid());
+            at += chunk.valid().len();
+            let invalid = chunk.invalid();
+            if invalid.is_empty() {
+                continue;
             }
+            // An incomplete sequence at the very end waits for its remaining bytes.
+            if at + invalid.len() == self.pending.len() && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none()) {
+                break;
+            }
+            out.push('\u{fffd}');
+            at += invalid.len();
         }
         self.pending.drain(..at);
         out
