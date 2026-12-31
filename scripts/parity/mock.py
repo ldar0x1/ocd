@@ -29,6 +29,14 @@ Turn fields (all optional):
   aws: [[event, dict]]       any path but `.../responses` and `.../messages`: answer an AWS event stream
                              (`application/vnd.amazon.eventstream`, as Bedrock Converse streams), one message per
                              entry with the entry's `:event-type` and JSON payload, then end the response
+  wire: [bytes | float | (bytes, n)]   any path but `.../responses` and `.../messages`: answer `text/event-stream`
+                             with exactly these bytes, each entry flushed on its own (a number is a pause in seconds,
+                             a pair writes its bytes `n` times), then end the response
+  linger: float | None       chat completions: answer over HTTP/1.1 with a chunked body on a connection kept alive,
+                             the whole answer and `[DONE]` in one chunk, and send the body's terminating
+                             `0\r\n\r\n` only this many seconds later. `None` never sends it: the time until the client
+                             closes the connection goes to `Mock.lingered`. `Mock.post_ports` lists the kind and
+                             client port of every model request, so requests that shared a connection show
 
 The wire protocol follows the request path: `.../responses` answers Open Responses / OpenAI Responses SSE events
 (`response.created`, output items, `response.completed` with the output and usage), `.../messages` Anthropic Messages
@@ -207,6 +215,8 @@ class Mock:
                         pass
                     return
                 kind = classify(body)
+                with mock.lock:
+                    mock.post_ports.append((kind, self.client_address[1]))
                 turn = mock._take(kind, body)
                 mock._record(kind, self.path, body, dict(self.headers))
                 try:
@@ -237,6 +247,10 @@ class Mock:
             self.responses = 0
             self.title_responses = 0
             self.connections = 0
+            # The kind and client port of every model request, and how long each `linger: None` answer waited for
+            # its client to close.
+            self.post_ports = []
+            self.lingered = []
 
     def _record(self, kind, path, body, headers, **extra):
         with self.lock:
@@ -321,6 +335,26 @@ class Mock:
             h.end_headers()
             h.wfile.write(payload)
             return
+        if "linger" in turn:
+            self._answer_linger(h, turn)
+            return
+        if turn.get("wire") is not None:
+            h.send_response(200)
+            h.send_header("content-type", "text/event-stream")
+            h.end_headers()
+            for item in turn["wire"]:
+                if isinstance(item, (int, float)):
+                    time.sleep(item)
+                    continue
+                piece, count = item if isinstance(item, tuple) else (item, 1)
+                for _ in range(count):
+                    h.wfile.write(piece)
+                h.wfile.flush()
+            try:
+                h.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
         if turn.get("aws") is not None:
             h.send_response(200)
             h.send_header("content-type", "application/vnd.amazon.eventstream")
@@ -385,6 +419,38 @@ class Mock:
         if kind == "title":
             self.title_done_at = time.time()
             self.title_done.set()
+
+    def _answer_linger(self, h, turn):
+        """A chat-completions answer whose HTTP body outlives its `[DONE]` (see `linger` above)."""
+        cid = "chatcmpl-mock"
+        text = turn.get("text")
+        text = "".join(text) if isinstance(text, list) else (text or "")
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        payload = (_chunk({"id": cid, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}}]})
+                   + _chunk({"id": cid, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": usage})
+                   + b"data: [DONE]\n\n")
+        h.wfile.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n"
+                      b"connection: keep-alive\r\n\r\n" + f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+        h.wfile.flush()
+        if turn["linger"] is None:
+            sent = time.time()
+            h.connection.settimeout(20)
+            try:
+                closed = h.connection.recv(1) == b""
+            except TimeoutError:
+                closed = False
+            except OSError:
+                # A reset: the client dropped the connection without reading on.
+                closed = True
+            with self.lock:
+                self.lingered.append(time.time() - sent if closed else None)
+            h.close_connection = True
+            return
+        time.sleep(turn["linger"])
+        h.wfile.write(b"0\r\n\r\n")
+        h.wfile.flush()
+        # The next request on this connection is read by the same handler.
+        h.close_connection = False
 
     def _send_raw(self, h, turn, messages):
         for i, item in enumerate(turn["raw"]):
