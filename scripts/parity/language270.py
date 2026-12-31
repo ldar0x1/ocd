@@ -113,10 +113,13 @@ def language270_fetch_signal(ctx):
     def held(handler):
         # Answers long after every program gave the request up.
         time.sleep(3)
-        handler.send_response(200)
-        handler.send_header("content-length", "4")
-        handler.end_headers()
-        handler.wfile.write(b"late")
+        try:
+            handler.send_response(200)
+            handler.send_header("content-length", "4")
+            handler.end_headers()
+            handler.wfile.write(b"late")
+        except OSError:
+            pass
 
     ctx.mock.routes["/held"] = held
     ctx.mock.routes["/page"] = (200, "fetched page\n")
@@ -125,7 +128,7 @@ def language270_fetch_signal(ctx):
     _run(ctx, [
         "\n".join([
             f"const shape = {shape}",
-            f'const timed = await fetch("{base}/held", {{ signal: AbortSignal.timeout(100) }}).then(() => "answered", shape)',
+            f'const timed = await fetch("{base}/held", {{ signal: AbortSignal.timeout(250) }}).then(() => "answered", shape)',
             "const c = new AbortController()",
             f'const pending = fetch("{base}/held", {{ signal: c.signal }}).then(() => "answered", shape)',
             "await new Promise((resolve) => AbortSignal.timeout(300).addEventListener('abort', resolve))",

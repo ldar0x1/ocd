@@ -357,6 +357,21 @@ test does.) Rerun against the 2.6.7 binary: `ai264` 3 of 3, `gateway264` 3 of 3,
 `catalog267` 3 of 3 and `litellm267` 5 of 5 identical; `ai251` 7 of 8 and `providers246` 2 of 4, whose
 differences are only the system prompt and the question tool's description, which other batches port.
 
+**2.7.0 language (batch S8 of the 2.7.0 catch-up; debug build, 2026-12-31):** against the official 2.7.0 binary, the
+new `language270` group gives the same result for every program in its five scenarios (run twice, and
+`language270_fetch_signal` three more times): tool outputs, warnings, logs, events, tool progress and the requests
+the server saw are identical. Each scenario still shows one difference that this batch does not decide: ocd lists
+the `webfetch` tool among the tools it sends to the model, which 2.7.0 removed (batch S9 removes it); with that
+line left out the outputs are byte for byte the same. What the group covers: `DOMException` with its names, codes,
+subclasses and clones; `AbortController` and `AbortSignal` with their listeners, `AbortSignal.abort`, `any` and
+`timeout`, the refusals and the three warnings of listeners that throw; a busy loop ended by a timeout, a script
+woken by a timeout's listener alone and one nothing can wake (still refused as stalled); `fetch(url, { signal })`
+given up by a timeout (`TimeoutError`, code 23), by a controller (`AbortError`, code 20) and with the script's own
+reason while the server holds the request for three seconds, a signal that already aborted, and twelve non-signals
+refused for `http:`, `opencode:` and `file:` URLs before anything else; the two template literal messages; and
+0.22.0's TypeScript. The first timeout of the fetch scenario is 250 ms, clear of the 100 ms progress throttle: at
+100 ms the two binaries grouped the progress rows differently, a race of the scenario and not of the language.
+
 **2.6.7 local agent CLI (batch S14 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official 2.6.7
 binary, the new `agentcli267` group is **2 of 2 identical** (on top of S5): a model calling `read` by its bare name
 (the `toolAliases` of `initialize`, the hooks and tool server on the resolved name, the call and result in the
