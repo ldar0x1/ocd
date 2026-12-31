@@ -266,7 +266,9 @@ def tui270_revert_pending_files(ctx):
         tui.type("keep")
         tui.send(ENTER)
         lines = tui.wait("Replacing the pending revert")
-        ctx.rec("toast", grep(lines, "Replacing the pending revert", "Send a message or run"))
+        # The toast's own cells, from its left border: the transcript beside it is not part of it.
+        toast = grep(lines, "Replacing the pending revert", "Send a message or run")
+        ctx.rec("toast", [line[line.rindex("┃", 0, line.rindex("┃")):] for line in toast])
         ctx.rec("still.reverted", grep(lines, "reverted", "notes.txt", "to restore"))
         tui.type("/fork")
         tui.wait("Fork session")
@@ -287,8 +289,9 @@ def tui270_side_question(ctx):
         opened(ctx, tui)
         slash_ready(tui)
         tui.type("/si")
+        # Every row of the popup: the alias first, then the ranking of the rest.
         lines = tui.wait("/side")
-        ctx.rec("popup", grep(lines, "/side", "/btw")[:1])
+        ctx.rec("popup", [line.strip() for line in lines or [] if line.strip().startswith("┃ /")])
         tui.type("de why is that?")
         tui.send(ENTER)
         lines = tui.wait("⋯ /btw", still=0.3)
