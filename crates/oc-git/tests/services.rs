@@ -336,9 +336,32 @@ async fn restores_the_other_files_when_removing_one_path_fails() {
     write(project.join("c.txt"), "changed\n");
     write(project.join("a"), "file\n");
     let result = snapshot.restore(&[("a/b".to_string(), first.clone()), ("c.txt".to_string(), first)]).await;
-    // Removing `a/b` fails with ENOTDIR on Unix; Windows reports a path through a file as missing (ENOENT), which a
-    // forced removal ignores, as Node's `fs.rm` does.
-    assert_eq!(result.is_err(), cfg!(unix));
+    // `a/b` sits under what is now a file, so it is already gone: ENOTDIR on Unix is ignored since 2.7.0 (#76194),
+    // and Windows reports a path through a file as missing (ENOENT), which a forced removal ignores too.
+    result.unwrap();
+    assert_eq!(read(project.join("c.txt")), "old\n");
+    assert_eq!(read(project.join("a")), "file\n");
+}
+
+/// 2.7.0 (#76194): a file that had become a directory is restored, and the files added inside that directory, absent
+/// from the tree, count as removed once the file is back.
+#[tokio::test]
+async fn finishes_restoring_when_a_file_had_become_a_directory() {
+    let root = tmp();
+    let base = real(root.path());
+    let project = base.join("project");
+    write(project.join("a"), "file\n");
+    write(project.join("c.txt"), "old\n");
+    init_git(&project, true);
+    let snapshot = snapshots(&base, &project, &project);
+    let first = snapshot.capture().await.unwrap();
+    std::fs::remove_file(project.join("a")).unwrap();
+    write(project.join("a/b"), "inside\n");
+    write(project.join("a/deep/c"), "inside\n");
+    write(project.join("c.txt"), "changed\n");
+    let files = ["a", "a/b", "a/deep/c", "c.txt"].map(|file| (file.to_string(), first.clone()));
+    snapshot.restore(&files).await.unwrap();
+    assert_eq!(read(project.join("a")), "file\n");
     assert_eq!(read(project.join("c.txt")), "old\n");
 }
 

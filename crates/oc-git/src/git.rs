@@ -1585,9 +1585,14 @@ impl Git {
     }
 
     async fn remove_path(&self, repository: &Repository, file: &str) -> Result<(), OperationError> {
-        remove_recursive(&repository.worktree.join(file)).await.map_err(|cause| {
-            OperationError::caused(Operation::Restore, &repository.worktree, format!("Failed to remove {file}"), cause)
-        })
+        match remove_recursive(&repository.worktree.join(file)).await {
+            // An ancestor is now a file (a restored file that had become a directory), so the path is already gone
+            // (2.7.0, #76194).
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(()),
+            result => result.map_err(|cause| {
+                OperationError::caused(Operation::Restore, &repository.worktree, format!("Failed to remove {file}"), cause)
+            }),
+        }
     }
 
     async fn paths_in_tree(
