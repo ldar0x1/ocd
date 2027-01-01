@@ -1285,7 +1285,7 @@ impl Engine {
         let session_model = sel.session.model.clone().or_else(|| agent_model(&catalog, &sel.agent));
         let mut resolved = self
             .models
-            .resolve_for_session(Some(&sel.location.key), &catalog, &sel.session.id, session_model.as_ref(), config_model.as_ref(), kind, &sel.agent.id)
+            .resolve_for_session(Some(&sel.location.key), &sel.location.entries, &catalog, &sel.session.id, session_model.as_ref(), config_model.as_ref(), kind, &sel.agent.id)
             .await
             .map_err(|e| crate::errors::StepFailed(SessionError::new(crate::models::ModelError::session_error_type(&e), e.to_string())))?;
         crate::thinking_signature::apply(&mut resolved);

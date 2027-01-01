@@ -4,9 +4,9 @@
 //! - **Loaded state** per location (`ProviderRefresh.start`): the active `github-copilot` connection's API base
 //!   (the account's `/copilot_internal/user` endpoint, else the one stored at login), its token (an OAuth login's
 //!   `refresh`, or a `COPILOT_GITHUB_TOKEN` key, 2.5.1), the account's live `/models` list and its enabled Auto
-//!   tiers (`/meta`, 2.5.1), all through the process-wide [`SharedCache`]. Loaded when the location's
-//!   catalog is first built (upstream: in the background when the plugin activates; here that first build waits
-//!   for it), every 10 minutes, and on every `credential.switched` for the integration (the cached list at once,
+//!   tiers (`/meta`, 2.5.1), all through the process-wide [`SharedCache`]. Loaded in the
+//!   background when the location's catalog is first built (upstream: when the plugin activates; Auto is offered
+//!   meanwhile, 2.7.0), every 10 minutes, and on every `credential.switched` for the integration (the cached list at once,
 //!   however old, then a forced load). Providers reload (`provider.updated`, `model.updated`) only when the
 //!   loaded state changed.
 //! - **`session.experimental.model.resolve`**: Copilot Auto. A session on the `auto` model is served by the model
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use oc_ai::catalog::copilot::{
-    decode_snapshot, decode_tiers, Snapshot, State, API_VERSION, AUTO, PROVIDER_ID, STANDARD_TIERS, UTILITY_TITLE_MODELS,
+    auto_model, decode_snapshot, decode_tiers, Snapshot, State, API_VERSION, AUTO, PROVIDER_ID, STANDARD_TIERS, UTILITY_TITLE_MODELS,
 };
 use oc_ai::credentials::flows::copilot::{normalize_domain, USER_API_VERSION};
 use oc_ai::credentials::{CredentialValue, Integrations};
@@ -49,6 +49,12 @@ pub const GITHUB_API_OVERRIDE: &str = "OCD_TEST_GITHUB_API";
 
 /// How long before its token expires an Auto pick is routed again, and how long a fallback pick is kept.
 const AUTO_MARGIN_MS: i64 = 5 * 60_000;
+
+/// How long a request on Auto waits for the account's first model list (2.7.0).
+const LIST_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the Auto tiers may hold back the model list, across the shared cache's retries (2.7.0).
+const TIERS_WAIT: Duration = Duration::from_secs(5);
 
 /// The model Copilot's Auto router picked for a session (`routes`).
 #[derive(Debug, Clone, PartialEq)]
@@ -73,8 +79,8 @@ struct Location {
     applying: tokio::sync::Mutex<()>,
     /// `loading` (FiberHandle): the running refresh or switch.
     loading: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The initial load has run.
-    initialized: tokio::sync::OnceCell<()>,
+    /// The initial load (or a switch's) has started.
+    started: std::sync::atomic::AtomicBool,
     integrations: Arc<Integrations>,
     /// The `github-copilot` provider's headers from the latest catalog (`providers.get(...).headers`).
     headers: RwLock<Option<IndexMap<String, String>>>,
@@ -108,6 +114,8 @@ pub struct Copilot {
     /// [`GITHUB_API_OVERRIDE`] (or [`Copilot::set_github_api`]).
     github_api: RwLock<Option<String>>,
     subscribed: std::sync::Once,
+    /// [`LIST_WAIT`] and [`TIERS_WAIT`] (or [`Copilot::set_waits`]).
+    waits: RwLock<(Duration, Duration)>,
     /// Bumped whenever a location's loaded state changes or a location is dropped: model catalogs
     /// built from an older state are stale.
     revision: std::sync::atomic::AtomicU64,
@@ -136,6 +144,7 @@ impl Copilot {
             cache: crate::shared_cache::GLOBAL.clone(),
             github_api: RwLock::new(std::env::var(GITHUB_API_OVERRIDE).ok().filter(|v| !v.is_empty())),
             subscribed: std::sync::Once::new(),
+            waits: RwLock::new((LIST_WAIT, TIERS_WAIT)),
             revision: std::sync::atomic::AtomicU64::new(0),
             me: me.clone(),
         })
@@ -150,17 +159,17 @@ impl Copilot {
         }
     }
 
-    fn location(&self, key: &str, integrations: &Arc<Integrations>) -> Arc<Location> {
+    fn location(&self, key: &str, integrations: &Arc<Integrations>, initial: State) -> Arc<Location> {
         self.locations
             .lock()
             .entry(key.to_string())
             .or_insert_with(|| {
                 Arc::new(Location {
                     key: key.to_string(),
-                    state: RwLock::new(State::default()),
+                    state: RwLock::new(initial),
                     applying: tokio::sync::Mutex::new(()),
                     loading: Mutex::new(None),
-                    initialized: tokio::sync::OnceCell::new(),
+                    started: std::sync::atomic::AtomicBool::new(false),
                     integrations: integrations.clone(),
                     headers: RwLock::new(None),
                     routes: Mutex::new(HashMap::new()),
@@ -175,28 +184,39 @@ impl Copilot {
         self.locations.lock().get(key).map(|l| l.state.read().clone()).unwrap_or_default()
     }
 
-    /// Called after the first catalog build of location `key` (and harmless later): remembers the
-    /// provider headers and runs the initial load (upstream's `refresh()` at activation) once, then refreshes
-    /// every 10 minutes. Returns whether that load changed the state, i.e. the catalog must be rebuilt.
-    pub async fn register(&self, key: &str, integrations: &Arc<Integrations>, headers: Option<IndexMap<String, String>>) -> bool {
-        let location = self.location(key, integrations);
+    /// Called before a catalog build of location `key`: the first one starts out `pending` when an account is
+    /// connected (2.7.0).
+    pub async fn prepare(&self, key: &str, integrations: &Arc<Integrations>) {
+        if self.locations.lock().contains_key(key) {
+            return;
+        }
+        let pending = integrations.active(PROVIDER_ID).await.ok().flatten().is_some();
+        self.location(key, integrations, State { pending, ..State::default() });
+    }
+
+    /// Called after a catalog build of location `key`: remembers the provider headers, and after the first one
+    /// starts the initial load in the background (upstream's `refresh()` at activation), then a refresh every 10
+    /// minutes.
+    pub fn start(self: &Arc<Self>, key: &str, integrations: &Arc<Integrations>, headers: Option<IndexMap<String, String>>) {
+        let location = self.location(key, integrations, State::default());
         *location.headers.write() = headers;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             self.subscribe(&runtime);
         }
-        if location.initialized.initialized() {
-            return false;
+        {
+            let mut loading = location.loading.lock();
+            if !location.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let (copilot, target) = (self.clone(), location.clone());
+                *loading = Some(tokio::spawn(async move { copilot.refresh(&target, INTERVAL, false).await }));
+            }
         }
-        let mut changed = false;
-        location
-            .initialized
-            .get_or_init(|| async {
-                let loaded = self.load(&location, INTERVAL, false).await;
-                changed = self.apply(&location, loaded).await;
-            })
-            .await;
         self.start_timer(&location);
-        changed
+    }
+
+    /// `settled`: waits until location `key` has no load running; a switch's load that replaced it counts.
+    pub async fn settled(&self, key: &str) {
+        let Some(location) = self.locations.lock().get(key).cloned() else { return };
+        settled(&location).await
     }
 
     /// Drops a closed location's state (the plugin scope ends with it).
@@ -282,6 +302,8 @@ impl Copilot {
     fn switched(self: &Arc<Self>, location: &Arc<Location>) {
         let copilot = self.clone();
         let target = location.clone();
+        let mut loading = location.loading.lock();
+        location.started.store(true, std::sync::atomic::Ordering::SeqCst);
         let task = tokio::spawn(async move {
             let forced = {
                 let copilot = copilot.clone();
@@ -289,16 +311,16 @@ impl Copilot {
                 tokio::spawn(async move { copilot.load(&target, INTERVAL, true).await })
             };
             copilot.refresh(&target, FOREVER, false).await;
-            let _ = target.initialized.set(());
             if let Ok(fresh) = forced.await
                 && copilot.apply(&target, fresh).await
             {
                 copilot.reload(&target);
             }
         });
-        if let Some(previous) = location.loading.lock().replace(task) {
+        if let Some(previous) = loading.replace(task) {
             previous.abort();
         }
+        drop(loading);
         self.start_timer(location);
     }
 
@@ -323,7 +345,7 @@ impl Copilot {
                     let sources = copilot.loaded.read().clone();
                     for loaded in sources {
                         for (key, integrations) in loaded().await {
-                            copilot.location(&key, &integrations);
+                            copilot.location(&key, &integrations, State::default());
                         }
                     }
                     let locations: Vec<Arc<Location>> = copilot.locations.lock().values().cloned().collect();
@@ -384,15 +406,28 @@ impl Copilot {
             let (http, user_agent, token, base) = (self.http.clone(), self.user_agent.clone(), refresh.clone(), url.clone());
             let cache = self.cache.clone();
             let key = format!("{models_key}:tiers");
+            let previous = location.state.read().clone();
+            let previous = previous.tiers.filter(|_| previous.connection == connection_key);
+            let wait = self.waits.read().1;
             async move {
-                cache
-                    .get(&key, interval, force, move || fetch_tiers(http.clone(), base.clone(), headers.clone(), token.clone(), user_agent.clone()))
-                    .await
-                    .ok()
+                // Capped across the shared cache's retries, so a stalled `/meta` can't hold back `/models`; a failure
+                // keeps the account's last tiers (2.7.0).
+                let load = cache.get(&key, interval, force, move || {
+                    fetch_tiers(http.clone(), base.clone(), headers.clone(), token.clone(), user_agent.clone())
+                });
+                match tokio::time::timeout(wait, load).await {
+                    Ok(Ok(tiers)) => Some(tiers),
+                    _ => previous,
+                }
             }
         };
         let (models, tiers) = tokio::join!(models, tiers);
-        Loaded { connection: Some(key.clone()), state: State { base_url: Some(url), token: Some(refresh), models, tiers, connection: Some(key) } }
+        Loaded { connection: Some(key.clone()), state: State { base_url: Some(url), token: Some(refresh), models, tiers, connection: Some(key), pending: false } }
+    }
+
+    /// Test-only: how long a request on Auto waits for the model list, and a load for the Auto tiers.
+    pub fn set_waits(&self, list: Duration, tiers: Duration) {
+        *self.waits.write() = (list, tiers);
     }
 
     /// Test-only: the API base that replaces `https://api.github.com` for the account lookup.
@@ -422,10 +457,18 @@ impl Copilot {
         model: &ModelRef,
         prompt: impl FnOnce() -> (String, bool),
     ) -> Result<Option<ModelRef>, String> {
-        if model.provider_id != PROVIDER_ID || model.id != AUTO || kind == Kind::Title {
+        if model.provider_id != PROVIDER_ID || model.id != AUTO {
             return Ok(None);
         }
         let Some(location) = self.locations.lock().get(key).cloned() else { return Ok(None) };
+        // Titles never route, but the title hook needs the list to find Copilot's utility model (2.7.0).
+        if location.state.read().models.is_none() {
+            let wait = self.waits.read().0;
+            let _ = tokio::time::timeout(wait, settled(&location)).await;
+        }
+        if kind == Kind::Title {
+            return Ok(None);
+        }
         let tier = model.variant.clone().filter(|v| v != "default");
         let state = location.state.read().clone();
         // An unknown tier list leaves the tier to Copilot's router, which routes tiers it doesn't know untiered.
@@ -439,10 +482,7 @@ impl Copilot {
         let usable = cached.filter(|route| route.until > now && Some(&route.account) == state.token.as_ref() && route.tier == tier);
         let current = match usable {
             Some(route) if !route.reroute => route,
-            usable => match self.route(&location, &state, tier, usable, prompt).await? {
-                Some(route) => route,
-                None => return Ok(None),
-            },
+            usable => self.route(&location, &state, tier, usable, prompt).await?,
         };
         let mut routes = location.routes.lock();
         routes.retain(|_, route| route.until > now);
@@ -462,8 +502,13 @@ impl Copilot {
         tier: Option<String>,
         previous: Option<AutoRoute>,
         prompt: impl FnOnce() -> (String, bool),
-    ) -> Result<Option<AutoRoute>, String> {
-        let (Some(base_url), Some(token), Some(models)) = (&state.base_url, &state.token, &state.models) else { return Ok(None) };
+    ) -> Result<AutoRoute, String> {
+        let (Some(base_url), Some(token), Some(models)) = (&state.base_url, &state.token, &state.models) else {
+            return Err("Copilot Auto is unavailable: could not load the account's model list".into());
+        };
+        if auto_model(base_url, models, &[]).is_none() {
+            return Err("Copilot Auto is not available for this account".into());
+        }
         let (text, image) = prompt();
         let mut body = serde_json::Map::new();
         body.insert("prompt".into(), json!(text));
@@ -508,18 +553,18 @@ impl Copilot {
             && models.get(&selected).is_some_and(oc_ai::catalog::copilot::is_chat)
         {
             // Route again before the token can expire mid-request.
-            return Ok(Some(AutoRoute {
+            return Ok(AutoRoute {
                 model: selected,
                 account: token.clone(),
                 tier,
                 token: Some(session_token),
                 until: (expires_at * 1000.0) as i64 - AUTO_MARGIN_MS,
                 reroute: false,
-            }));
+            });
         }
         // Keep the last pick while its token is valid, like Copilot's own clients, and try routing again next request.
         if let Some(previous) = previous {
-            return Ok(Some(previous));
+            return Ok(previous);
         }
         if let Some(tier) = tier {
             return Err(if answered {
@@ -535,7 +580,7 @@ impl Copilot {
         // An Auto-only model needs the session token from the router, not a direct request.
         let Some(fallback) = fallback else { return Err("Copilot Auto could not select a model".into()) };
         // Retry routing soon when the router fails or picks a model this client cannot serve.
-        Ok(Some(AutoRoute { model: fallback.id.clone(), account: token.clone(), tier: None, token: None, until: now + AUTO_MARGIN_MS, reroute: false }))
+        Ok(AutoRoute { model: fallback.id.clone(), account: token.clone(), tier: None, token: None, until: now + AUTO_MARGIN_MS, reroute: false })
     }
 
     /// The Auto pick's session token for a request on `model_id`: Copilot rejects it for any other model.
@@ -552,6 +597,13 @@ impl Copilot {
         if let Some(route) = location.routes.lock().get_mut(session_id) {
             route.reroute = true;
         }
+    }
+}
+
+/// Waits until no load runs at `location`, a replacing one included.
+async fn settled(location: &Location) {
+    while location.loading.lock().as_ref().is_some_and(|task| !task.is_finished()) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 

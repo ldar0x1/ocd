@@ -234,6 +234,7 @@ async fn token_sharing_routes_over_http_with_fallback_models_and_session_headers
         .models
         .resolve_for_session(
             Some(KEY),
+            &[],
             &catalog,
             "ses_child",
             None,

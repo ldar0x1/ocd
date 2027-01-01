@@ -37,6 +37,11 @@ struct Api {
     models: Mutex<Option<Value>>,
     /// The `/meta` answer (`None`: 404).
     meta: Mutex<Option<(u16, Value)>>,
+    /// Holds `/models` (`true`) until released, and answers it with this status.
+    held: tokio::sync::watch::Sender<bool>,
+    models_status: Mutex<Option<u16>>,
+    /// Never answers `/meta`.
+    stalled_meta: Mutex<bool>,
 }
 
 fn remote(id: &str, extra: Value) -> Value {
@@ -60,17 +65,21 @@ async fn serve(api: Arc<Api>) -> String {
         let base = api.base.lock().clone();
         (StatusCode::OK, Json(json!({"chat_enabled": true, "endpoints": {"api": format!("{base}/live//")}})))
     }
-    async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> Json<Value> {
+    async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
         let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
         api.requests.lock().push(("GET /models".into(), auth, Value::Null));
-        if let Some(models) = api.models.lock().clone() {
-            return Json(models);
+        let _ = api.held.subscribe().wait_for(|held| !held).await;
+        if let Some(status) = *api.models_status.lock() {
+            return (StatusCode::from_u16(status).unwrap(), Json(json!({})));
         }
-        Json(json!({"data": [
+        if let Some(models) = api.models.lock().clone() {
+            return (StatusCode::OK, Json(models));
+        }
+        (StatusCode::OK, Json(json!({"data": [
             remote("routed", json!({"billing": {"auto_discount": 0.1}})),
             remote("other", json!({"billing": {"auto_discount": 0.1}, "supported_endpoints": ["/v1/messages"]})),
             remote("fallback", json!({"is_chat_fallback": true})),
-        ]}))
+        ]})))
     }
     async fn auto(State(api): State<Arc<Api>>, headers: HeaderMap, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
         let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
@@ -90,6 +99,9 @@ async fn serve(api: Arc<Api>) -> String {
         let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
         assert_eq!(headers.get("x-github-api-version").and_then(|v| v.to_str().ok()), Some("2026-08-01"));
         api.requests.lock().push(("GET /meta".into(), auth, Value::Null));
+        if *api.stalled_meta.lock() {
+            std::future::pending::<()>().await;
+        }
         match api.meta.lock().clone() {
             Some((status, body)) => (StatusCode::from_u16(status).unwrap(), Json(body)),
             None => (StatusCode::NOT_FOUND, Json(json!({}))),
@@ -162,6 +174,13 @@ async fn sign_in(env: &Env, token: &str, base: &str) {
     store.create(CreateCredential { id: None, integration_id: "github-copilot".into(), value, label: None, activate: Some(true) }).await.unwrap();
 }
 
+/// The catalog once the account's first list has settled.
+async fn loaded(env: &Env) -> oc_ai::catalog::Catalog {
+    env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    env.plugins.copilot.settled(KEY).await;
+    env.models.catalog_at(&[], Some(KEY)).await.unwrap()
+}
+
 fn auto() -> ModelRef {
     ModelRef { id: "auto".into(), provider_id: "github-copilot".into(), variant: None }
 }
@@ -203,7 +222,7 @@ async fn copilot_auto_routes_each_session_and_keeps_the_pick_until_compaction() 
     ];
 
     // The account's endpoint (trailing slashes removed) serves the list, and the catalog runs on native packages.
-    let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    let catalog = loaded(&env).await;
     let copilot = catalog.record("github-copilot").expect("copilot");
     let live = format!("{base}/live");
     let auto_model = &copilot.models["auto"];
@@ -242,7 +261,7 @@ async fn copilot_auto_routes_each_session_and_keeps_the_pick_until_compaction() 
 
     // `experimental.model.resolve` serves the session with the routed model, though the picker hides it.
     let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
-    let resolved = env.models.resolve_for_session(Some(KEY), &catalog, "ses_1", Some(&auto()), None, Kind::Primary, "build").await.unwrap();
+    let resolved = env.models.resolve_for_session(Some(KEY), &[], &catalog, "ses_1", Some(&auto()), None, Kind::Primary, "build").await.unwrap();
     assert_eq!((resolved.model.provider_id.as_str(), resolved.model.id.as_str()), ("github-copilot", "other"));
 }
 
@@ -253,7 +272,7 @@ async fn the_stored_endpoint_serves_when_the_account_lookup_fails() {
     *api.user_fails.lock() = true;
     let env = setup(&api, &base).await;
     sign_in(&env, "gho_stored", &base).await;
-    let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    let catalog = loaded(&env).await;
     let copilot = catalog.record("github-copilot").expect("copilot");
     assert_eq!(copilot.models["auto"].settings.as_ref().unwrap()["baseURL"], json!(format!("{base}/stored")));
     assert_eq!(sorted_paths(&api), ["GET /copilot_internal/user", "GET /meta", "GET /models"]);
@@ -286,7 +305,7 @@ async fn copilot_auto_offers_the_account_tiers_and_routes_again_when_the_tier_ch
     let env = setup(&api, &base).await;
     sign_in(&env, "gho_tiers", &base).await;
 
-    let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    let catalog = loaded(&env).await;
     let copilot = catalog.record("github-copilot").expect("copilot");
     // A model marked `auto` joins the pool; the picker hides it, so Auto is the one to select.
     let enabled: Vec<&String> = copilot.models.values().filter(|m| m.enabled).map(|m| &m.id).collect();
@@ -312,7 +331,7 @@ async fn copilot_auto_offers_the_account_tiers_and_routes_again_when_the_tier_ch
     // A failed hook is a defect upstream: the session error is `unknown`, not `provider.no-route`.
     let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
     let balance = ModelRef { variant: Some("balance".into()), ..auto() };
-    let Err(error) = env.models.resolve_for_session(Some(KEY), &catalog, "ses_1", Some(&balance), None, Kind::Primary, "build").await else {
+    let Err(error) = env.models.resolve_for_session(Some(KEY), &[], &catalog, "ses_1", Some(&balance), None, Kind::Primary, "build").await else {
         panic!("the tier should fail")
     };
     assert_eq!(error.to_string(), rejected);
@@ -351,7 +370,7 @@ async fn copilot_auto_offers_the_standard_tiers_until_the_account_tiers_are_know
     *api.pick.lock() = Some(json!({"selected_model": {"id": "routed"}, "session_token": "tier-token", "expires_at": 4_000_000_000u64}));
     let env = setup(&api, &base).await;
     sign_in(&env, "gho_tiers", &base).await;
-    let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    let catalog = loaded(&env).await;
     let copilot = catalog.record("github-copilot").expect("copilot");
     let tiers: Vec<&str> = copilot.models["auto"].variants.iter().map(|v| v.id.as_str()).collect();
     assert_eq!(tiers, ["efficiency", "balance", "intelligence"]);
@@ -370,7 +389,7 @@ async fn copilot_auto_offers_the_standard_tiers_without_metadata_discovery() {
     *api.meta.lock() = Some((405, json!({})));
     let env = setup(&api, &base).await;
     sign_in(&env, "gho_tiers", &base).await;
-    let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    let catalog = loaded(&env).await;
     let copilot = catalog.record("github-copilot").expect("copilot");
     let tiers: Vec<&str> = copilot.models["auto"].variants.iter().map(|v| v.id.as_str()).collect();
     assert_eq!(tiers, ["efficiency", "balance", "intelligence"]);
@@ -379,4 +398,133 @@ async fn copilot_auto_offers_the_standard_tiers_without_metadata_discovery() {
         resolve_tier(&env, Some("custom"), "ses_1").await.unwrap_err(),
         "Copilot Auto tier 'custom' is not enabled for this account"
     );
+}
+
+/// A signed-in location whose `/models` answer is held back: one model, in the Auto pool or not (`startup`).
+async fn startup(pool: bool) -> (Arc<Api>, Arc<Env>, String) {
+    let api = Arc::new(Api::default());
+    let base = serve(api.clone()).await;
+    api.held.send_replace(true);
+    *api.models.lock() = Some(json!({"data": [remote("routed", json!({"auto": pool, "is_chat_fallback": true,
+        "capabilities": {"family": "routed", "limits": {"max_prompt_tokens": 64000, "max_output_tokens": 8000}, "supports": {"tool_calls": true}}}))]}));
+    *api.pick.lock() = Some(json!({"selected_model": {"id": "routed"}, "session_token": "token", "expires_at": 4_000_000_000u64}));
+    let env = setup(&api, &base).await;
+    sign_in(&env, "gho_start", &base).await;
+    (api, Arc::new(env), base)
+}
+
+async fn auto_offered(env: &Env) -> Option<oc_ai::catalog::types::ModelInfo> {
+    env.models.catalog_at(&[], Some(KEY)).await.unwrap().model("github-copilot", "auto").cloned()
+}
+
+fn resolving(env: &Arc<Env>, kind: Kind) -> tokio::task::JoinHandle<Result<String, String>> {
+    let env = env.clone();
+    tokio::spawn(async move {
+        plugin_request::resolve_model(&env.plugins, KEY, "ses_1", "build", kind, &auto()).await.map(|m| m.id).map_err(|e| e.to_string())
+    })
+}
+
+/// Waits until the mock saw `/models` `count` times.
+async fn asked(api: &Api, count: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while api.requests.lock().iter().filter(|r| r.0 == "GET /models").count() < count {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the model list was asked for");
+}
+
+// "offers Auto before the model list loads and waits for the list to pick a model" (2.7.0).
+#[tokio::test]
+async fn copilot_auto_is_offered_before_the_list_loads_and_waits_for_it() {
+    let (api, env, _) = startup(true).await;
+    let pending = auto_offered(&env).await.expect("Auto is offered at once");
+    assert_eq!(pending.variants.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["efficiency", "balance", "intelligence"]);
+    let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    assert!(catalog.model("github-copilot", "routed").is_none());
+    let (picked, title) = (resolving(&env, Kind::Primary), resolving(&env, Kind::Title));
+    // A session started on the catalog of before the list runs on a model only the list has.
+    let session = {
+        let (env, catalog) = (env.clone(), catalog.clone());
+        tokio::spawn(async move {
+            env.models.resolve_for_session(Some(KEY), &[], &catalog, "ses_1", Some(&auto()), None, Kind::Primary, "build").await.map(|r| r.model.id.clone())
+        })
+    };
+    asked(&api, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!picked.is_finished() && !title.is_finished() && !session.is_finished());
+    api.held.send_replace(false);
+    assert_eq!(title.await.unwrap().unwrap(), "auto");
+    assert_eq!(picked.await.unwrap().unwrap(), "routed");
+    assert_eq!(session.await.unwrap().unwrap(), "routed");
+    let limit = auto_offered(&env).await.unwrap().limit;
+    assert_eq!((limit.context, limit.input, limit.output), (64000, Some(64000), 8000));
+}
+
+// "keeps waiting when the account switches during the initial model load" (2.7.0).
+#[tokio::test]
+async fn copilot_auto_keeps_waiting_when_the_account_switches() {
+    let (api, env, base) = startup(true).await;
+    auto_offered(&env).await.unwrap();
+    let picked = resolving(&env, Kind::Primary);
+    asked(&api, 1).await;
+    sign_in(&env, "gho_second", &base).await;
+    asked(&api, 2).await;
+    assert!(!picked.is_finished());
+    api.held.send_replace(false);
+    assert_eq!(picked.await.unwrap().unwrap(), "routed");
+    let last = api.requests.lock().iter().rfind(|r| r.0 == "POST /auto").unwrap().1.clone();
+    assert_eq!(last.as_deref(), Some("Bearer gho_second"));
+}
+
+// "removes Auto once the list shows the account has none" and "removes Auto when the initial model list fails to
+// load" (2.7.0).
+#[tokio::test]
+async fn copilot_auto_is_removed_when_the_account_has_none_or_the_list_fails() {
+    for (status, error) in [
+        (None, "Copilot Auto is not available for this account"),
+        (Some(403), "Copilot Auto is unavailable: could not load the account's model list"),
+    ] {
+        let (api, env, _) = startup(false).await;
+        *api.models_status.lock() = status;
+        assert!(auto_offered(&env).await.is_some());
+        let picked = resolving(&env, Kind::Primary);
+        api.held.send_replace(false);
+        assert_eq!(picked.await.unwrap().unwrap_err(), error);
+        assert!(auto_offered(&env).await.is_none(), "{error}");
+    }
+}
+
+// "routes Auto without waiting past the timeout on a stalled /meta request" (2.7.0), with a short limit.
+#[tokio::test]
+async fn copilot_auto_routes_past_a_stalled_tier_list() {
+    let (api, env, _) = startup(true).await;
+    *api.stalled_meta.lock() = true;
+    env.plugins.copilot.set_waits(std::time::Duration::from_secs(120), std::time::Duration::from_millis(50));
+    auto_offered(&env).await.unwrap();
+    let picked = resolving(&env, Kind::Primary);
+    api.held.send_replace(false);
+    assert_eq!(picked.await.unwrap().unwrap(), "routed");
+    assert_eq!(env.plugins.copilot.state(KEY).tiers, None);
+}
+
+// "stops waiting for a model list that never arrives" (2.7.0), with a short limit.
+#[tokio::test]
+async fn copilot_auto_stops_waiting_for_a_list_that_never_arrives() {
+    let (_api, env, _) = startup(true).await;
+    env.plugins.copilot.set_waits(std::time::Duration::from_millis(50), std::time::Duration::from_millis(50));
+    auto_offered(&env).await.unwrap();
+    let error = resolving(&env, Kind::Primary).await.unwrap().unwrap_err();
+    assert_eq!(error, "Copilot Auto is unavailable: could not load the account's model list");
+}
+
+// "does not offer Auto or reload providers without a connection" (2.7.0).
+#[tokio::test]
+async fn copilot_auto_is_not_offered_without_a_connection() {
+    let api = Arc::new(Api::default());
+    let base = serve(api.clone()).await;
+    let env = setup(&api, &base).await;
+    assert!(loaded(&env).await.record("github-copilot").unwrap().models.get("auto").is_none());
+    assert_eq!(env.models.catalog_builds(Some(KEY)), 1);
 }

@@ -337,7 +337,7 @@ impl Engine {
         let kind = crate::plugin_request::Kind::Generate;
         let mut resolved = self
             .models
-            .resolve_for_session(Some(&location.key), &catalog, &session.id, session_model.as_ref(), config_model.as_ref(), kind, &agent_id)
+            .resolve_for_session(Some(&location.key), &location.entries, &catalog, &session.id, session_model.as_ref(), config_model.as_ref(), kind, &agent_id)
             .await
             .map_err(|e| {
                 let kind = crate::models::ModelError::session_error_type(&e);

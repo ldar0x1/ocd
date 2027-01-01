@@ -257,7 +257,9 @@ fn variants(remote: &RemoteModel, messages: bool) -> Vec<Variant> {
         return efforts
             .iter()
             .map(|effort| {
-                variant(effort, json!({"reasoningEffort": effort, "reasoningSummary": "auto", "include": ["reasoning.encrypted_content"]}))
+                // Copilot's `disabled` effort is OpenAI's Persistent picker (2.7.0).
+                let id = if effort == "disabled" { "persistent" } else { effort };
+                variant(id, json!({"reasoningEffort": effort, "reasoningSummary": "auto", "include": ["reasoning.encrypted_content"]}))
             })
             .collect();
     }
@@ -348,20 +350,31 @@ pub fn auto_model(base_url: &str, remote: &Snapshot, tiers: &[String]) -> Option
     if pool.is_empty() {
         return None;
     }
-    let route = route_for(AUTO, Some(Endpoint::Chat), base_url);
     let min = |values: &mut dyn Iterator<Item = f64>| values.fold(f64::INFINITY, f64::min);
-    let mut model = ModelInfo::default_for(PROVIDER_ID, AUTO);
-    model.name = "Auto".into();
-    model.package = Some(route.package.into());
-    model.settings = json!({"baseURL": route.base_url}).as_object().cloned();
-    model.variants = tiers.iter().map(|tier| Variant { id: tier.clone(), ..Variant::default() }).collect();
-    model.capabilities = Capabilities { tools: true, freeform: None, input: vec!["text".into(), "image".into()], output: vec!["text".into()], temperature: None };
+    let mut model = pending_auto(base_url, tiers);
     model.limit = Limit {
         context: min(&mut pool.iter().map(|m| m.max_context_window_tokens.or(m.max_prompt_tokens).unwrap_or_default())) as i64,
         input: Some(min(&mut pool.iter().map(|m| m.max_prompt_tokens.unwrap_or_default())) as i64),
         output: min(&mut pool.iter().map(|m| m.max_output_tokens.unwrap_or_default())) as i64,
     };
     Some(model)
+}
+
+/// `pendingAuto` (2.7.0): Auto before the account's model list is known.
+pub fn pending_auto(base_url: &str, tiers: &[String]) -> ModelInfo {
+    let route = route_for(AUTO, Some(Endpoint::Chat), base_url);
+    let mut model = ModelInfo::default_for(PROVIDER_ID, AUTO);
+    model.name = "Auto".into();
+    model.package = Some(route.package.into());
+    model.settings = json!({"baseURL": route.base_url}).as_object().cloned();
+    model.variants = tiers.iter().map(|tier| Variant { id: tier.clone(), ..Variant::default() }).collect();
+    model.capabilities = Capabilities { tools: true, freeform: None, input: vec!["text".into(), "image".into()], output: vec!["text".into()], temperature: None };
+    model
+}
+
+/// [`STANDARD_TIERS`], owned.
+pub fn standard_tiers() -> Vec<String> {
+    STANDARD_TIERS.iter().map(|t| t.to_string()).collect()
 }
 
 /// `build`: a catalog model from a remote entry, keeping a source template's identity and overlays.
@@ -393,6 +406,11 @@ pub fn build(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&M
     model.settings = merge_overlay(previous.and_then(|p| p.settings.as_ref()), Some(&overlay));
     model.capabilities = Capabilities { tools: remote.tool_calls.unwrap_or(false), freeform: None, input, output: vec!["text".into()], temperature: None };
     model.variants = variants(remote, messages);
+    // Copilot's list doesn't say which models take persistent reasoning, so one models.dev gave it keeps it (2.7.0).
+    let persistent = |variants: &[Variant]| variants.iter().any(|v| v.id == "persistent");
+    if route.endpoint == Endpoint::Responses && previous.is_some_and(|p| persistent(&p.variants)) && !persistent(&model.variants) {
+        model.variants.push(super::variant::persistent());
+    }
     model.enabled = remote.model_picker_enabled;
     let prompt = remote.max_prompt_tokens.unwrap_or_default();
     model.limit = Limit {
@@ -524,6 +542,8 @@ pub struct State {
     pub tiers: Option<Vec<String>>,
     /// Key of the connection the list was fetched with (`sourceConnection`).
     pub connection: Option<String>,
+    /// An account is connected and its first list has not settled yet (2.7.0): Auto is offered meanwhile.
+    pub pending: bool,
 }
 
 /// The provider and model transforms of `opencode.provider.github.copilot`.
@@ -561,7 +581,7 @@ impl CatalogPlugin for GithubCopilot {
                 model.headers = merge_headers(Some(&images), model.headers.as_ref());
             }
             // Until the account's tiers are known, offer the standard ones and let Copilot's router check them.
-            let standard: Vec<String> = STANDARD_TIERS.iter().map(|t| t.to_string()).collect();
+            let standard = standard_tiers();
             derived.extend(auto_model(&base_url, models, self.state.tiers.as_deref().unwrap_or(&standard)));
             editor.add(record.provider.clone(), derived, self.state.connection.clone());
             return;
@@ -593,6 +613,10 @@ impl CatalogPlugin for GithubCopilot {
                     model.capabilities.input.retain(|item| item != "pdf");
                 }
             });
+        }
+        // Most accounts have Auto, so offer it until the first live list settles (2.7.0).
+        if self.state.pending {
+            editor.update_model(PROVIDER_ID, AUTO, |model| *model = pending_auto(&base_url, &standard_tiers()));
         }
     }
 
@@ -742,6 +766,7 @@ mod tests {
             models: Some(Arc::new(snapshot)),
             tiers: None,
             connection: Some("credential:c".into()),
+            pending: false,
         };
         GithubCopilot { state, login: None, user_agent: "opencode/test/1.0.0/cli".into() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
@@ -816,7 +841,7 @@ mod tests {
         assert_eq!(record.models[CHAT_ALIAS].package.as_deref(), Some("@opencode/ai/providers/openai-compatible-responses"));
         // A connection whose model sync failed: its API base for every model (`/v1` for Messages).
         let mut editor = copilot_editor();
-        let state = State { base_url: Some("http://x".into()), token: Some("t".into()), models: None, tiers: None, connection: Some("credential:c".into()) };
+        let state = State { base_url: Some("http://x".into()), token: Some("t".into()), models: None, tiers: None, connection: Some("credential:c".into()), pending: false };
         GithubCopilot { state, login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(serde_json::to_value(&record.models["claude-sonnet-4.6"].settings).unwrap(), json!({"baseURL": "http://x/v1"}));
@@ -873,7 +898,7 @@ mod tests {
         assert!(auto_model("http://x", &plain, &[]).is_none());
         // The synced catalog lists it after the derived models.
         let mut editor = copilot_editor();
-        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: None };
+        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: None, pending: false };
         GithubCopilot { state, login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(record.models.keys().collect::<Vec<_>>(), vec!["routed", "other", "fallback", "auto"]);
@@ -961,12 +986,49 @@ mod tests {
     fn a_synced_list_replaces_the_inventory_for_its_connection() {
         let mut editor = copilot_editor();
         let snapshot = decode_snapshot(&json!({"data": [remote("gpt-5.4", json!({"supported_endpoints": ["/responses"]})), remote("new", json!({}))]})).unwrap();
-        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: Some("credential:c".into()) };
+        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: Some("credential:c".into()), pending: false };
         GithubCopilot { state, login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(record.models.keys().collect::<Vec<_>>(), vec!["gpt-5.4", "new"]);
         assert_eq!(record.source_connection.as_deref(), Some("credential:c"));
         assert_eq!(record.provider.package, "@opencode/ai/providers/openai-compatible");
+    }
+
+    // 2.7.0: Copilot's `disabled` effort is the Persistent variant, and a Responses model models.dev gave Persistent
+    // keeps it when Copilot's list doesn't name it.
+    #[test]
+    fn persistent_reasoning_variants() {
+        let item = |endpoint: &str, efforts: Value| {
+            decode_model(&remote("m", json!({"supported_endpoints": [endpoint], "capabilities": {"supports": {"reasoning_effort": efforts}}}))).unwrap()
+        };
+        let ids = |model: &ModelInfo| model.variants.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        let listed = build("m", &item("/responses", json!(["disabled", "high"])), "http://x", None);
+        assert_eq!(ids(&listed), ["persistent", "high"]);
+        assert_eq!(
+            serde_json::to_value(&listed.variants[0].settings).unwrap(),
+            json!({"reasoningEffort": "disabled", "reasoningSummary": "auto", "include": ["reasoning.encrypted_content"]})
+        );
+        let mut template = ModelInfo::default_for(PROVIDER_ID, "m");
+        template.variants = vec![super::super::variant::persistent()];
+        assert_eq!(ids(&build("m", &item("/responses", json!(["low"])), "http://x", Some(&template))), ["low", "persistent"]);
+        assert_eq!(ids(&build("m", &item("/responses", json!(["disabled"])), "http://x", Some(&template))), ["persistent"]);
+        assert_eq!(ids(&build("m", &item("/chat/completions", json!(["low"])), "http://x", Some(&template))), ["low"]);
+    }
+
+    // 2.7.0: Auto is offered with the standard tiers while a connected account's first list loads.
+    #[test]
+    fn a_pending_list_offers_auto() {
+        let mut editor = copilot_editor();
+        let state = State { pending: true, ..State::default() };
+        GithubCopilot { state, login: Some("https://login.test".into()), user_agent: String::new() }.providers(&mut editor);
+        let record = editor.get(PROVIDER_ID).unwrap();
+        assert!(record.models.contains_key("gpt-5.4"));
+        let auto = &record.models[AUTO];
+        assert_eq!((auto.name.as_str(), auto.enabled), ("Auto", true));
+        assert_eq!(auto.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+        assert_eq!(serde_json::to_value(&auto.settings).unwrap(), json!({"baseURL": "https://login.test"}));
+        assert_eq!(auto.variants.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), STANDARD_TIERS);
+        assert_eq!(auto.limit, Limit { context: 0, input: None, output: 0 });
     }
 
     #[test]

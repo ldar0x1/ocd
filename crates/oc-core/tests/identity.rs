@@ -947,7 +947,7 @@ async fn asks_to_sign_in_to_the_identity_when_the_selected_model_went_with_the_s
         async move {
             let model = oc_schema::types::ModelRef { id: "chat".into(), provider_id: provider.into(), variant: None };
             models
-                .resolve_for_session(Some(KEY), &catalog, "ses_identity", Some(&model), None, oc_core::plugin_request::Kind::Primary, "build")
+                .resolve_for_session(Some(KEY), &[], &catalog, "ses_identity", Some(&model), None, oc_core::plugin_request::Kind::Primary, "build")
                 .await
                 .map(|_| ())
                 .unwrap_err()

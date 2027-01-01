@@ -196,6 +196,7 @@ impl Engine {
             .models
             .resolve_with(
                 Some(&location.key),
+                &location.entries,
                 &catalog,
                 session_id,
                 session_model.as_ref(),
@@ -224,7 +225,7 @@ impl Engine {
             Some((provider, id, variant)) => {
                 let candidate = oc_schema::types::ModelRef { id, provider_id: provider, variant };
                 self.models
-                    .resolve_selected(Some(&location.key), &catalog, session_id, &candidate, crate::plugin_request::Kind::Title, &agent.id)
+                    .resolve_selected(Some(&location.key), &location.entries, &catalog, session_id, &candidate, crate::plugin_request::Kind::Title, &agent.id)
                     .await
                     .ok()
             }

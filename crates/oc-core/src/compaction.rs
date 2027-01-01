@@ -1411,7 +1411,7 @@ impl Engine {
         let catalog = self.models.catalog_at(&loaded.sel.location.entries, Some(&loaded.sel.location.key)).await.ok()?;
         catalog.model(&m.provider_id, &m.id)?;
         self.models
-            .resolve_selected(Some(&loaded.sel.location.key), &catalog, &loaded.sel.session.id, m, crate::plugin_request::Kind::Compaction, &agent.id)
+            .resolve_selected(Some(&loaded.sel.location.key), &loaded.sel.location.entries, &catalog, &loaded.sel.session.id, m, crate::plugin_request::Kind::Compaction, &agent.id)
             .await
             .ok()
     }

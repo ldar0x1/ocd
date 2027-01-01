@@ -1171,7 +1171,7 @@ impl Models {
             supplied.hash(&mut fingerprint);
         }
         // The Copilot plugin's loaded state is an input too: its revision when the cached catalog
-        // was built (the initial `/models` load and every reload after a credential switch change it).
+        // was built (the background `/models` load and every reload after a credential switch change it).
         let copilot = match (&host, key) {
             (Some(plugins), Some(key)) => plugins.copilot_enabled(key),
             _ => false,
@@ -1307,31 +1307,28 @@ impl Models {
             return store(0, Catalog::build_staged(&mut plugins, post, &access, async |r| r, async |m, d, _| (m, d)).await);
         };
         let key = key.to_string();
-        let mut first = true;
-        loop {
-            let revision = copilot_revision(&plugins_host);
-            let mut plugins = build(copilot.then(|| plugins_host.copilot.state(&key)));
-            let post = plugins.len() - 3;
-            let (p1, k1, p2, k2) = (plugins_host.clone(), key.clone(), plugins_host.clone(), key.clone());
-            let catalog = Catalog::build_staged(
-                &mut plugins,
-                post,
-                &access,
-                async move |records| p1.provider_records(&k1, records).await,
-                async move |models, default, records| p2.model_records(&k2, models, default, records).await,
-            )
-            .await;
-            if !copilot || !first {
-                return store(revision, catalog);
-            }
-            first = false;
-            // The plugin loads when the location first needs it (upstream: on activation); the first
-            // build waits for that load and is redone when it changed the state.
-            let headers = catalog.provider(catalog::copilot::PROVIDER_ID).and_then(|p| p.headers.clone());
-            if !plugins_host.copilot.register(&key, integrations, headers).await {
-                return store(revision, catalog);
-            }
+        // The Copilot plugin loads in the background from the location's first build on; until its list settles the
+        // catalog offers Auto next to models.dev's models (2.7.0).
+        if copilot {
+            plugins_host.copilot.prepare(&key, integrations).await;
         }
+        let revision = copilot_revision(&plugins_host);
+        let mut plugins = build(copilot.then(|| plugins_host.copilot.state(&key)));
+        let post = plugins.len() - 3;
+        let (p1, k1, p2, k2) = (plugins_host.clone(), key.clone(), plugins_host.clone(), key.clone());
+        let catalog = Catalog::build_staged(
+            &mut plugins,
+            post,
+            &access,
+            async move |records| p1.provider_records(&k1, records).await,
+            async move |models, default, records| p2.model_records(&k2, models, default, records).await,
+        )
+        .await;
+        if copilot {
+            let headers = catalog.provider(catalog::copilot::PROVIDER_ID).and_then(|p| p.headers.clone());
+            plugins_host.copilot.start(&key, integrations, headers);
+        }
+        store(revision, catalog)
     }
 
     /// The active connection's credential for `provider_id`, resolved through location `key`'s
@@ -1467,6 +1464,7 @@ impl Models {
     pub async fn resolve_for_session(
         &self,
         key: Option<&str>,
+        entries: &[Entry],
         catalog: &Catalog,
         session_id: &str,
         session_model: Option<&ModelRef>,
@@ -1504,15 +1502,17 @@ impl Models {
             }
             return Err(ModelError::Unavailable(r.provider_id.clone(), r.id.clone()).into());
         }
-        self.resolve_selected(key, catalog, session_id, &r, kind, agent).await
+        self.resolve_selected(key, entries, catalog, session_id, &r, kind, agent).await
     }
 
     /// The selected model `r` through the `experimental.model.resolve` hook. A hook may switch to another model of
     /// the same provider, including models hidden from the picker; the credentials stay the selection's. Another
     /// provider's model is unavailable.
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_selected(
         &self,
         key: Option<&str>,
+        entries: &[Entry],
         catalog: &Catalog,
         session_id: &str,
         selected: &ModelRef,
@@ -1527,6 +1527,9 @@ impl Models {
             _ => selected.clone(),
         };
         let r = &r;
+        // The hook may have waited for a model list: what it picked is looked up in the catalog of now.
+        let current = if r == selected { None } else { Some(self.catalog_at(entries, key).await?) };
+        let catalog = current.as_ref().unwrap_or(catalog);
         if r != selected && (r.provider_id != selected.provider_id || catalog.model(&r.provider_id, &r.id).is_none()) {
             return Err(ModelError::Unavailable(r.provider_id.clone(), r.id.clone()).into());
         }

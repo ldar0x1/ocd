@@ -91,6 +91,10 @@ async fn a_copilot_github_token_connection_loads_the_account_model_list() {
     plugins.copilot.set_github_api(Some(base.clone()));
 
     // The models.dev catalog lists models this account's list doesn't offer; the synced list replaces them.
+    // "offers Auto at startup for a COPILOT_GITHUB_TOKEN connection" (2.7.0).
+    let first = models.catalog_at(&[], Some(KEY)).await.unwrap();
+    assert!(first.record("github-copilot").unwrap().models.contains_key("auto"));
+    plugins.copilot.settled(KEY).await;
     let catalog = models.catalog_at(&[], Some(KEY)).await.unwrap();
     let copilot = catalog.record("github-copilot").expect("copilot");
     let ids: Vec<&String> = copilot.models.keys().collect();
