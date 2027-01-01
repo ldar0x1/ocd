@@ -197,10 +197,12 @@ refusing non-http(s) targets and targets with credentials, discarding each redir
 (without its fragment) with `check_redirect(next, args, url)`, and rewriting the request as a browser does (303, or 301/302 after a POST, become a
 GET without body or content headers; another origin loses `authorization`, `cookie` and `proxy-authorization`). The
 response's `url` is the last target as written and `redirected` whether any hop was followed.
-`web::extension_api(client, authorize, check_redirect, refusal)` adds 2.4.1's `opencode:` URLs (#65725): only
-`opencode:///api/...` passes (`TypeError: Invalid opencode URI "…": use opencode:///api/...`), with no permission
-check, and is then refused with `refusal` (core passes `OPENCODE_DISABLED`, a release build's text) or
-`OPENCODE_UNAVAILABLE` (no OpenCode API, as for an automation's program); ocd has no in-process API to send it to. `ProgressRows::interrupt_running` settles the rows of calls still running as errors when an
+`web::extension_api(client, authorize, check_redirect, api)` adds `opencode:///api/...` URLs (2.7.0, #76688), which go to
+the server's own API: `opencode_api::Api` holds the client that hands a request to the server's router, the check before
+it is sent (the directories the call names and its `opencode_api` permission) and the session's directory. The module
+checks a URL's one canonical spelling, the curated routes (`ALLOWED`) and the headers and bodies a script may send.
+Without an `Api` such a URL is `UNAVAILABLE`.
+`ProgressRows::interrupt_running` settles the rows of calls still running as errors when an
 execution is interrupted.
 
 ### The `execute` tool and catalog instructions

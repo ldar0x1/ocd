@@ -187,6 +187,11 @@ pub fn permission_presentation(action_raw: &str, resources: &[String], metadata:
             let directory = wildcard_directory(&raw);
             p("←", format!("Access external directory {}", fmt(&directory)), resources.iter().map(|r| format!("- {r}")).collect())
         }
+        // 2.7.0 (#76688): a Code Mode script's `opencode://` request.
+        "opencode_api" => {
+            let (title, lines) = crate::ui::form::opencode_api_request(&Value::Object(meta.clone()), &first, fmt);
+            p("%", title, lines)
+        }
         // 2.5.1 (#69153): where the artifact goes; a missing value reads as "".
         "artifact_publish" => p(
             "↑",
@@ -372,6 +377,20 @@ mod tests {
         assert_eq!(partial.title, "Publish \"\" to  (public)");
         let none = permission_presentation("artifact_publish", &[], None, None, None, &|s: &str| s.to_string());
         assert_eq!(none.title, "Publish \"\" to  ()");
+    }
+
+    // 2.7.0 (#76688): a script's request to the server, asked for by the `execute` call it runs in.
+    #[test]
+    fn opencode_api_says_what_it_asks_the_server_for() {
+        let metadata = json!({ "input": { "method": "POST", "url": "opencode:///api/session", "directory": "/other", "body": "{\"title\":\"a\"}" } });
+        let call = running("execute", json!({ "code": "await fetch(...)" }), json!({ "toolCalls": [] }), "call-execute");
+        let info = permission_info(&req("opencode_api", &["POST /api/session"], metadata, Some(call)), None, false);
+        assert_eq!((info.icon.as_str(), info.title.as_str()), ("%", "OpenCode API POST opencode:///api/session"));
+        assert_eq!(info.lines[0], "Request: POST opencode:///api/session");
+        assert!(info.lines[1].starts_with("Directory: "), "{:?}", info.lines);
+        assert_eq!(info.lines[2], "Body: {\"title\":\"a\"}");
+        let bare = permission_info(&req("opencode_api", &["GET /api/info"], json!({}), None), None, false);
+        assert_eq!((bare.title.as_str(), bare.lines.clone()), ("OpenCode API GET /api/info", vec!["Request: GET /api/info".to_string()]));
     }
 
     #[test]

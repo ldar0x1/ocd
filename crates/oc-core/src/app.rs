@@ -55,8 +55,23 @@ pub struct App {
     /// Background summaries held per session (`compaction.background`). Here rather than with the runner so a stop
     /// reaches them for an idle session too (2.7.0, #76460).
     pub(crate) precomputed: parking_lot::Mutex<std::collections::HashMap<String, crate::compaction::Precomputed>>,
+    /// `CodeModeApi.Service` (2.7.0, #76688): the server's own router, for Code Mode's `opencode://` requests. Set by
+    /// the server once it serves.
+    pub opencode_api: OnceLock<Arc<dyn oc_codemode::host::HttpClient>>,
     /// The machines this server works on (2.4.5 `Machines.Service`, behind the `machines` flag), made on first use.
     machines: OnceLock<Arc<oc_machine::Machines>>,
+}
+
+/// Stands in for the server's API until the server serves.
+struct NotReady;
+
+impl oc_codemode::host::HttpClient for NotReady {
+    fn send(
+        &self,
+        _request: oc_codemode::host::HttpRequest,
+    ) -> futures::future::BoxFuture<'static, Result<oc_codemode::host::HttpResponse, String>> {
+        Box::pin(async { Err("The OpenCode API is not ready yet.".to_string()) })
+    }
 }
 
 /// Moves a session to an absolute directory; the error is the move's failure message.
@@ -187,6 +202,11 @@ impl Drop for App {
 }
 
 impl App {
+    /// What a Code Mode program's `opencode://` requests go to.
+    pub fn opencode_api(&self) -> Arc<dyn oc_codemode::host::HttpClient> {
+        self.opencode_api.get().cloned().unwrap_or_else(|| Arc::new(NotReady))
+    }
+
     /// The machines service: known names read from the `machine` table on first use, and the home key under the
     /// state directory, made only when a link or an invite first needs it.
     pub fn machines(&self) -> Arc<oc_machine::Machines> {
@@ -266,6 +286,7 @@ impl App {
             version,
             wellknown: OnceLock::new(),
             session_mover: OnceLock::new(),
+            opencode_api: OnceLock::new(),
             project_activity: Default::default(),
             mcp_pool: oc_mcp::McpPool::new(),
             server_handoff: Arc::default(),

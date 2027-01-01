@@ -324,7 +324,12 @@ fn method_filter(m: &str) -> MethodFilter {
 pub(crate) fn api_router(app: Arc<App>) -> Router {
     let mut by_route: Vec<(&'static str, MethodRouter<Arc<App>>)> = Vec::new();
     for meta in OPS {
-        let handler = move |State(app): State<Arc<App>>, req: Request| async move { handle_op(app, meta, req).await };
+        let handler = move |State(app): State<Arc<App>>, req: Request| async move {
+            if let Some(refused) = crate::internal::refused(&req, meta.route) {
+                return refused;
+            }
+            handle_op(app, meta, req).await
+        };
         let mr = on(method_filter(meta.method), handler);
         // Upstream's `/view/*` also matches `/view` (redirected to `/view/`) and `/view/` itself, which
         // axum's `{*path}` does not.
@@ -352,7 +357,10 @@ pub(crate) fn api_router(app: Arc<App>) -> Router {
     }
     router = router.route(
         "/openapi.json",
-        axum::routing::get(|| async {
+        axum::routing::get(|req: Request| async move {
+            if let Some(refused) = crate::internal::refused(&req, "/openapi.json") {
+                return refused;
+            }
             let mut res = (StatusCode::OK, crate::OPENAPI_JSON).into_response();
             res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             res

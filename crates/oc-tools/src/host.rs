@@ -447,6 +447,12 @@ pub trait ToolHost: Send + Sync {
         None
     }
 
+    /// `CodeModeApi.Service` (2.7.0, #76688): this server's own API, as a Code Mode program's `opencode:///api/...`
+    /// requests reach it. `None` where a program has none: an automation's, and a session that isn't on this server.
+    fn opencode_api(&self) -> Option<std::sync::Arc<dyn oc_codemode::host::HttpClient>> {
+        None
+    }
+
     /// `Session.setCwd`: stores (or with `None` clears) the session's working directory (`cd`).
     async fn set_cwd(&self, _session_id: &str, _cwd: Option<crate::environment::Place>) -> Result<(), String> {
         Err(unsupported("session cwd"))

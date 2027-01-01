@@ -12,6 +12,7 @@ pub mod input_blocks;
 pub mod interp;
 pub mod number;
 pub mod object;
+pub mod opencode_api;
 pub mod openapi;
 pub mod parser;
 pub mod path;

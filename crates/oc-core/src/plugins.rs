@@ -1779,7 +1779,11 @@ impl Plugins {
     /// Skills: built-ins (`opencode.skill`) → plugins → compatibility roots and configuration.
     pub async fn skills(&self, location: &Location, global: &oc_util::Global, version: &str) -> Vec<oc_config::sources::Skill> {
         let captured = self.locations.lock().get(&location.key).and_then(|s| s.report_plugins.clone());
-        let mut builtin = crate::skills::builtin_with(version, &captured.unwrap_or_else(|| crate::skills::configured_plugins(location)));
+        let mut builtin = crate::skills::builtin_with(
+            version,
+            &captured.unwrap_or_else(|| crate::skills::configured_plugins(location)),
+            crate::skills::describes_api(&location.entries),
+        );
         if !self.builtin_enabled(&location.key, "opencode.skill") {
             builtin.clear();
         }

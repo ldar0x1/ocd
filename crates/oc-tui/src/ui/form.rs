@@ -270,6 +270,11 @@ pub fn permission_presentation(action: &str, resources: &[String], metadata: Opt
             };
             ("←".into(), format!("Access external directory {}", fmt(&dir)), resources.iter().map(|r| format!("- {r}")).collect(), None)
         }
+        // 2.7.0 (#76688): a Code Mode script's `opencode://` request.
+        "opencode_api" => {
+            let (title, lines) = opencode_api_request(&meta, &first, fmt);
+            ("%".into(), title, lines, None)
+        }
         // 2.5.1 (#69153): where the artifact goes; a missing value reads as "".
         "artifact_publish" => {
             let value = |k: &str| meta.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -278,6 +283,28 @@ pub fn permission_presentation(action: &str, resources: &[String], metadata: Opt
         "doom_loop" => ("⟳".into(), "Continue after repeated failures".into(), vec!["This keeps the session running despite repeated failures.".into()], None),
         _ => ("⚙".into(), format!("Call tool {action}"), vec![format!("Tool: {action}")], None),
     }
+}
+
+/// The title and lines of an `opencode_api` ask: the request, and its directory and the beginning of its body where it
+/// has them. Without the request's input, `resource` names it.
+pub fn opencode_api_request(metadata: &Value, resource: &str, fmt: &dyn Fn(&str) -> String) -> (String, Vec<String>) {
+    let input = |k: &str| metadata.pointer(&format!("/input/{k}")).and_then(Value::as_str).unwrap_or_default();
+    let target = match (input("method"), input("url")) {
+        ("", _) | (_, "") => resource.to_string(),
+        (method, url) => format!("{method} {url}"),
+    };
+    let title = if target.is_empty() { "OpenCode API".to_string() } else { format!("OpenCode API {target}") };
+    let mut lines = Vec::new();
+    if !target.is_empty() {
+        lines.push(format!("Request: {target}"));
+    }
+    if !input("directory").is_empty() {
+        lines.push(format!("Directory: {}", fmt(input("directory"))));
+    }
+    if !input("body").is_empty() {
+        lines.push(format!("Body: {}", input("body")));
+    }
+    (title, lines)
 }
 
 pub fn always_lines(action: &str, save: &[String]) -> Vec<String> {
@@ -325,6 +352,33 @@ mod tests {
         assert_eq!((icon.as_str(), title.as_str()), ("#", "Shell command"));
         assert_eq!(lines, vec!["$ ls -la"]);
         assert_eq!(always_lines("edit", &["*".into()]), vec!["This will always allow edit for this project."]);
+    }
+
+    // 2.7.0 (#76688): what a script asks the server for, where, and the beginning of what it sends.
+    #[test]
+    fn opencode_api_presentation() {
+        let fmt = |s: &str| s.replace("/home/me", "~");
+        let show = |resources: &[String], metadata: Option<&Value>| permission_presentation("opencode_api", resources, metadata, &fmt);
+        let resources = ["POST /api/session".to_string()];
+        let metadata = json!({ "input": { "method": "POST", "url": "opencode:///api/session?x=1", "directory": "/home/me/a", "body": "{}" } });
+        let request = "POST opencode:///api/session?x=1";
+        assert_eq!(
+            show(&resources, Some(&metadata)),
+            (
+                "%".to_string(),
+                format!("OpenCode API {request}"),
+                vec![format!("Request: {request}"), "Directory: ~/a".to_string(), "Body: {}".to_string()],
+                None
+            )
+        );
+        let named = ("%".to_string(), "OpenCode API POST /api/session".to_string(), vec!["Request: POST /api/session".to_string()], None);
+        assert_eq!(show(&resources, None), named);
+        assert_eq!(show(&resources, Some(&json!({ "input": { "method": "GET" } }))), named);
+        assert_eq!(show(&[], None), ("%".to_string(), "OpenCode API".to_string(), vec![], None));
+        assert_eq!(
+            always_lines("opencode_api", &["GET /api/session/*".into()]),
+            vec!["This will always allow the following patterns for this project.", "- GET /api/session/*"]
+        );
     }
 
     // 2.5.1 (#69153, `permission.test.ts`): the session dock's publish prompt says what goes where, and how visible.

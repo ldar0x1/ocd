@@ -44,7 +44,7 @@ agent/provider registries. It uses the functions below to do that work.
   `experimental.schedules` are dropped with a `removed` diagnostic (logged as a warning, like `invalid`);
   `experimental.video_generate` is a tool setting (`VideoGenerate`, the shape of `image_generate`) after the
   registry; the new flags `recommended_api`, `model_speeds`, `machines`, `home_memory`, `project_overlay`,
-  `opencode_api`, `sqlite_fts` (and 2.4.3's `codemode_agents`, `mcp_skills`, `compaction_jobs`,
+  `opencode_api` (until 2.7.0), `sqlite_fts` (and 2.4.3's `codemode_agents`, `mcp_skills`, `compaction_jobs`,
   `browser_stream_tunnel`, and 2.4.5's `google_ai_plan`); `part_rows` defaults to on. `experimental.mcp_events` is
   dropped without a diagnostic, like any unknown key: MCP Events are on for every connection. 2.4.5 drops
   `recommended_api` the same way (its behaviour is the default).
@@ -134,17 +134,17 @@ agent/provider registries. It uses the functions below to do that work.
 
 ### `flag`: the 2.4.5 flag registry (`core/src/flag/resolve.ts`, `schema/src/config/flag.ts`)
 - `REGISTRY` (`todo`, `media_blob`, `artifacts`, `console_watches`, `model_speeds`, `full_codemode`,
-  `codemode_agents`, `machines`, `home_memory`, `project_overlay`, `opencode_api`, `mcp_skills`, `compaction_jobs`,
+  `codemode_agents`, `machines`, `home_memory`, `project_overlay`, `mcp_skills`, `compaction_jobs`,
   `sqlite_fts`, `google_ai_plan`, `browser_stream_tunnel`),
   `resolve(entries, channel, overrides)` → per key `{enabled, source}`: `OPENCODE_FLAGS` (`key`, `-key`, `all`),
   then `experimental.<key>` of the latest document that sets that key (2.7.0, #75956; before, of the latest document
   with an `experimental` block, whatever it set), then `all_flags: true` of the latest document
   that sets it, then on only for the `local` and `dev` channels. `OPT_IN_ONLY` (`todo`) skips `all` and `all_flags`
-  and is off by default on every channel; `LOCAL_ONLY` (`opencode_api`, `google_ai_plan`) is off outside `local` and
+  and is off by default on every channel; `LOCAL_ONLY` (none since 2.7.0) is off outside `local` and
   `dev` whatever is set. `UI` (`full_codemode`) is what `GET /api/experimental/flag` reports. `schema_description(key)` is the config
   schema's annotation. The registry has changed with every release since; `flag.rs`'s module documentation lists what
   each one added and removed, up to 2.7.0's `tool_updates` and `side_threads` (and the end of `no_project`, and of
-  `compaction_jobs` and `litellm_gateways`, whose behaviour is now unconditional).
+  `compaction_jobs`, `litellm_gateways` and `opencode_api`, whose behaviour is now unconditional).
 - `enabled(entries, key)` with this build's channel and the process's `OPENCODE_FLAGS`; every gate in oc-core reads
   it.
 

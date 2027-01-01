@@ -32,7 +32,6 @@ MIGRATION = "20261228052453_tool_state"
 PENDING_FLAGS = {
     "subagent_join": "S2",
     "codemode_shell_timeout": "S2",
-    "opencode_api": "S10",
 }
 
 

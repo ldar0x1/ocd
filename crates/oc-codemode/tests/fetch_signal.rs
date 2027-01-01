@@ -1,7 +1,7 @@
 //! `fetch(url, { signal })` (opencode 2.7.0, core `codemode/fetch.ts`): the "fetch signal" tests of upstream's
 //! `core/test/codemode/fetch.test.ts`, over a mock HTTP client that holds the requests it is told to.
 //!
-//! Upstream's `opencode://` test is not here: ocd has no in-process API to forward a signal to.
+//! Its `opencode://` test is in `opencode_api.rs`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -146,19 +146,23 @@ fn runtime(server: &Arc<Server>) -> (CodeMode, Arc<AtomicUsize>) {
         count.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     });
-    let api: oc_codemode::web::ApiAuthorize = {
+    let api = {
         let count = asked.clone();
-        Arc::new(move |_url, _method, _path, _args| {
-            count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
-        })
+        oc_codemode::opencode_api::Api {
+            client: server.clone(),
+            authorize: Arc::new(move |_call| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+            directory: None,
+        }
     };
     let arrived: Arc<dyn HostFunction> = Arc::new(Arrived(server.clone()));
     let runtime = CodeMode::new(
         Vec::new(),
         Arc::new(NoTools),
         vec![
-            oc_codemode::web::extension_full(server.clone(), Some(authorize), None, None, Some(api)),
+            oc_codemode::web::extension_api(server.clone(), Some(authorize), None, Some(api)),
             Arc::new(SimpleExtension { name: "test".into(), globals: vec![("arrived".into(), arrived)] }),
         ],
         // Far longer than anything here takes: a run that hangs fails instead of waiting for ever.

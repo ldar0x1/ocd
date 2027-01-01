@@ -440,29 +440,6 @@ async fn execute_lists_the_files_a_program_changed() {
     assert!(quiet.metadata.unwrap().get("files").is_none());
 }
 
-/// `opencode://` fetch (2.4.1, #65725): only `opencode:///api/...` is accepted, and a release build has the OpenCode
-/// API off, so a valid one fails with how to enable it (after the shell check, which this host allows).
-#[tokio::test]
-async fn opencode_urls_are_validated_then_refused_in_a_release_build() {
-    let snapshot = registry().snapshot(&[]);
-    let run = |url: &'static str| {
-        let snapshot = snapshot.clone();
-        async move {
-            let code = format!("try {{ await fetch({}) }} catch (e) {{ return e.name + \": \" + e.message }}", Value::from(url));
-            let result = codemode::execute(&snapshot, json!({ "code": code }), context(Arc::default())).await.unwrap();
-            result.output.unwrap()["output"].as_str().unwrap().to_string()
-        }
-    };
-    for url in ["opencode://api/session", "opencode:x@evil.com/api/info", "opencode:///openapi.json"] {
-        let message = run(url).await;
-        assert_eq!(message, format!("TypeError: Invalid opencode URI \"{url}\": use opencode:///api/..., for example \"opencode:///api/session\"."));
-    }
-    assert_eq!(
-        run("opencode:///api/info").await,
-        "Error: opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or \"experimental\": { \"opencode_api\": true }."
-    );
-}
-
 /// A host that records each permission request and answers with `reply` (allow when `None`).
 struct Recording {
     asked: Mutex<Vec<PermissionRequest>>,
@@ -484,56 +461,237 @@ fn recording(reply: Option<PermissionError>) -> (Arc<Recording>, ToolContext) {
     (host, ctx)
 }
 
-// tool-execute.test.ts (2.4.3, #65931) "asks as the opencode api command that would make the same call": a valid
-// `opencode://` call is checked as the shell command, and only then refused as off in a release build; a deny on shell
-// shows instead, and a correction reaches the program. The script names its session with the `sessionID` global
-// (2.6.4, #70429).
+/// The server's own API as a host offers it: keeps each request, and answers `{"ok":true}`.
+#[derive(Default)]
+struct Api(Mutex<Vec<oc_codemode::host::HttpRequest>>);
+
+impl oc_codemode::host::HttpClient for Api {
+    fn send(
+        &self,
+        request: oc_codemode::host::HttpRequest,
+    ) -> futures::future::BoxFuture<'static, Result<oc_codemode::host::HttpResponse, String>> {
+        self.0.lock().unwrap().push(request);
+        Box::pin(async {
+            Ok(oc_codemode::host::HttpResponse {
+                url: String::new(),
+                status: 200,
+                status_text: String::new(),
+                redirected: false,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"ok":true}"#.to_vec(),
+            })
+        })
+    }
+}
+
+/// A host with the server's API and the project's worktrees, which records each request it allows or answers with
+/// `reply` for that action.
+#[derive(Default)]
+struct Serving {
+    api: Option<Arc<Api>>,
+    asked: Mutex<Vec<PermissionRequest>>,
+    reply: Option<(&'static str, PermissionError)>,
+    worktrees: Vec<String>,
+}
+
+#[async_trait]
+impl ToolHost for Serving {
+    async fn ask_permission(&self, request: PermissionRequest) -> Result<(), PermissionError> {
+        let reply = self.reply.as_ref().filter(|(action, _)| *action == request.action).map(|(_, error)| error.clone());
+        self.asked.lock().unwrap().push(request);
+        reply.map_or(Ok(()), Err)
+    }
+    fn opencode_api(&self) -> Option<Arc<dyn oc_codemode::host::HttpClient>> {
+        self.api.clone().map(|api| api as Arc<dyn oc_codemode::host::HttpClient>)
+    }
+    async fn worktree_list(&self, _project_id: &str) -> Result<Value, String> {
+        Ok(self.worktrees.iter().map(|directory| json!({ "directory": directory })).collect())
+    }
+}
+
+/// An absolute path of this platform outside every test directory.
+fn absolute(name: &str) -> String {
+    if cfg!(windows) { format!("C:\\ocd-{name}") } else { format!("/ocd-{name}") }
+}
+
+/// Runs `code` with the session in `/ocd-demo`: its output, what was asked and what reached the API.
+async fn run_serving(host: Serving, code: &str) -> (String, Vec<PermissionRequest>, Vec<oc_codemode::host::HttpRequest>) {
+    let host = Arc::new(host);
+    let mut ctx = context(Arc::default());
+    ctx.host = host.clone();
+    ctx.directory = absolute("demo").into();
+    ctx.worktree = ctx.directory.clone();
+    let result = codemode::execute(&registry().snapshot(&[]), json!({ "code": code }), ctx).await.unwrap();
+    let asked = std::mem::take(&mut *host.asked.lock().unwrap());
+    let sent = host.api.as_ref().map(|api| std::mem::take(&mut *api.0.lock().unwrap())).unwrap_or_default();
+    (result.output.unwrap()["output"].as_str().unwrap().to_string(), asked, sent)
+}
+
+fn serving() -> Serving {
+    Serving { api: Some(Arc::default()), ..Serving::default() }
+}
+
+fn percent(text: &str) -> String {
+    percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string().replace("%2D", "-")
+}
+
+// tool-execute.test.ts "Code Mode opencode:// fetch" (2.7.0, #76688): "uses sessionID on stable and experimental routes
+// in the session's directory".
 #[tokio::test]
-async fn opencode_urls_ask_as_the_opencode_api_command_first() {
-    let snapshot = registry().snapshot(&[]);
-    let code = "try { await fetch(`opencode:///api/session/${sessionID}/prompt?x=1#f`, { method: \"post\", body: \"{}\" }); return \"sent\" } catch (e) { return e.message }";
-    let run = |reply: Option<PermissionError>| {
-        let snapshot = snapshot.clone();
-        async move {
-            let (host, ctx) = recording(reply);
-            let result = codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
-            let asked = std::mem::take(&mut *host.asked.lock().unwrap());
-            (result.output.unwrap()["output"].as_str().unwrap().to_string(), asked)
-        }
-    };
-    let (output, asked) = run(None).await;
-    assert!(output.starts_with("opencode:// URLs are off."), "{output}");
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].action, "shell");
-    assert_eq!(asked[0].resources, vec!["opencode api post /api/session/ses_test/prompt?x=1".to_string()]);
-    assert_eq!(asked[0].save, Some(vec!["opencode *".to_string()]));
+async fn opencode_urls_reach_the_api_in_the_sessions_directory() {
+    let mut host = serving();
+    host.worktrees = vec![absolute("custom"), absolute("query")];
+    let (custom, query) = (absolute("custom"), absolute("query"));
+    let code = format!(
+        r#"const a = await (await fetch(`opencode:///api/session/${{sessionID}}/message?limit=1`)).json()
+        const b = await (await fetch("opencode:///api/session", {{ method: "POST",
+          headers: {{ "x-opencode-directory": encodeURIComponent({}) }}, body: JSON.stringify({{ title: "demo" }}) }})).json()
+        const c = await (await fetch("opencode:///api/vcs/status?location[directory]=" + encodeURIComponent({}))).json()
+        const d = await (await fetch(`opencode:///api/experimental/session/${{sessionID}}/wait?timeout=1`, {{ method: "POST" }})).json()
+        return [a.ok, b.ok, c.ok, d.ok]"#,
+        json!(custom),
+        json!(query)
+    );
+    let (output, asked, sent) = run_serving(host, &code).await;
+    assert_eq!(output, "[true,true,true,true]");
+    let sent: Vec<_> = sent
+        .iter()
+        .map(|request| {
+            let directory = request.headers.iter().find(|(name, _)| name == "x-opencode-directory").map(|(_, value)| value.clone());
+            let body = String::from_utf8(request.body.clone().unwrap_or_default()).unwrap();
+            (request.method.as_str(), request.url.trim_start_matches("http://opencode.local").to_string(), directory, body)
+        })
+        .collect();
+    let demo = Some(percent(&absolute("demo")));
+    assert_eq!(
+        sent,
+        vec![
+            ("GET", "/api/session/ses_test/message?limit=1".into(), demo.clone(), String::new()),
+            ("POST", "/api/session".into(), Some(percent(&custom)), r#"{"title":"demo"}"#.into()),
+            ("GET", format!("/api/vcs/status?location[directory]={}", percent(&query)), None, String::new()),
+            ("POST", "/api/experimental/session/ses_test/wait?timeout=1".into(), demo, String::new()),
+        ]
+    );
+    // A directory in one of the project's worktrees needs no `external_directory`.
+    assert!(asked.iter().all(|request| request.action == "opencode_api"), "{asked:?}");
+    let input = |request: &PermissionRequest| request.metadata.as_ref().unwrap()["input"].clone();
+    assert_eq!(
+        input(&asked[1]),
+        json!({ "method": "POST", "url": "opencode:///api/session", "directory": custom, "body": "{\"title\":\"demo\"}" })
+    );
+    assert_eq!(input(&asked[2])["directory"], json!(query));
+}
+
+// "asks under the opencode_api permission with method and canonical path".
+#[tokio::test]
+async fn opencode_urls_ask_under_opencode_api() {
+    let code = "try { await fetch(`opencode:///api/session/${sessionID}/prompt?x=1#f`, { method: \"post\", body: \"{}\" }); return \"sent\" } catch (e) { return [e.name, e.message] }";
+    let (output, asked, sent) = run_serving(serving(), code).await;
+    assert_eq!((output.as_str(), asked.len(), sent.len()), ("sent", 1, 1));
+    assert_eq!(asked[0].action, "opencode_api");
+    assert_eq!(asked[0].resources, vec!["POST /api/session/ses_test/prompt".to_string()]);
+    assert_eq!(asked[0].save, Some(vec!["POST /api/session/*/prompt".to_string()]));
     assert_eq!(
         asked[0].metadata.as_ref().map(|m| Value::Object(m.clone().into_iter().collect())),
-        Some(json!({ "method": "POST", "url": "opencode:///api/session/ses_test/prompt?x=1" }))
+        Some(json!({ "input": { "method": "POST", "url": "opencode:///api/session/ses_test/prompt?x=1", "body": "{}" } }))
     );
-    let (denied, _) = run(Some(PermissionError::Blocked { message: "Permission denied: shell".into() })).await;
-    assert_eq!(denied, "Permission denied: shell");
-    let (corrected, _) = run(Some(PermissionError::Corrected { feedback: "not now".into() })).await;
-    assert_eq!(corrected, "The user rejected fetching opencode:///api/session/ses_test/prompt?x=1: not now");
-    // `current` names no session any more: it is asked for as written (2.6.4 drops the alias).
-    let (_, asked) = {
-        let (host, ctx) = recording(None);
-        let code = "try { await fetch(\"opencode:///api/session/current\") } catch (e) { return e.message }";
-        codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
-        let asked = std::mem::take(&mut *host.asked.lock().unwrap());
-        ((), asked)
+    for (reply, expected) in [
+        (PermissionError::Blocked { message: "Permission denied: opencode_api".into() }, r#"["Error","Permission denied: opencode_api"]"#),
+        (
+            PermissionError::Corrected { feedback: "not now".into() },
+            r#"["Error","The user rejected fetching opencode:///api/session/ses_test/prompt?x=1: not now"]"#,
+        ),
+        // A decline reaches the script, which goes on.
+        (PermissionError::Declined, r#"["Error",""]"#),
+    ] {
+        let (output, _, sent) = run_serving(Serving { reply: Some(("opencode_api", reply)), ..serving() }, code).await;
+        assert_eq!((output.as_str(), sent.len()), (expected, 0));
+    }
+}
+
+/// `authorizeDirectories`: directories outside the session's are asked for together, before the request itself.
+#[tokio::test]
+async fn opencode_urls_ask_for_the_directories_they_name() {
+    let (one, two) = (absolute("one"), absolute("two"));
+    let code = format!(
+        r#"try {{ await fetch("opencode:///api/session?location[directory]=" + encodeURIComponent({}), {{ method: "POST",
+          body: JSON.stringify({{ location: {{ directory: {} }} }}) }}); return "sent" }} catch (e) {{ return [e.name, e.message] }}"#,
+        json!(one),
+        json!(two)
+    );
+    let (output, asked, _) = run_serving(serving(), &code).await;
+    assert_eq!(output, "sent");
+    assert_eq!(asked.iter().map(|request| request.action.as_str()).collect::<Vec<_>>(), ["external_directory", "opencode_api"]);
+    assert_eq!(asked[0].resources.len(), 2);
+    assert!(asked[0].resources[0].contains("ocd-one") && asked[0].resources[1].contains("ocd-two"), "{asked:?}");
+
+    let feedback = PermissionError::Corrected { feedback: "stay".into() };
+    let (output, asked, sent) = run_serving(Serving { reply: Some(("external_directory", feedback)), ..serving() }, &code).await;
+    assert!(output.starts_with(r#"["Error","The user rejected fetching opencode:///api/session?location[directory]="#), "{output}");
+    assert!(output.ends_with(r#": stay"]"#), "{output}");
+    assert_eq!((asked.len(), sent.len()), (1, 0));
+
+    let code = r#"try { await fetch("opencode:///api/worktree", { method: "POST", body: JSON.stringify({ directory: "sub" }) }) } catch (e) { return [e.name, e.message] }"#;
+    let (output, asked, _) = run_serving(serving(), code).await;
+    assert_eq!(output, r#"["TypeError","opencode:// directory must be an absolute path: \"sub\"."]"#);
+    assert!(asked.is_empty());
+    // Its own directory, and one below it, is the session's.
+    let inside = json!(format!("{}{}sub", absolute("demo"), std::path::MAIN_SEPARATOR));
+    let code = format!(r#"return (await fetch("opencode:///api/worktree", {{ method: "POST", body: JSON.stringify({{ directory: {inside} }}) }})).status"#);
+    let (output, asked, _) = run_serving(serving(), &code).await;
+    assert_eq!((output.as_str(), asked.len()), ("200", 1));
+}
+
+/// A durable run that is run again after a restart sends its `opencode://` requests, and asks for them, only once.
+#[tokio::test]
+async fn a_journaled_run_reaches_the_api_once() {
+    use oc_core::codemode_journal::Journal;
+    let host = Arc::new(serving());
+    let mut snapshot = registry().snapshot(&[]);
+    snapshot.full = true;
+    let code = "return await (await fetch(`opencode:///api/session/${sessionID}/synthetic`, { method: \"POST\", body: \"{}\" })).text()";
+    let run = |journal: Arc<Journal>| {
+        let (mut ctx, snapshot) = (context(Arc::default()), snapshot.clone());
+        ctx.host = host.clone();
+        async move {
+            let hooks = Arc::new(oc_tools::registry::NoHooks);
+            let result = codemode::execute_run(&snapshot, json!({ "code": code }), ctx, hooks, None, None, None, Some(journal)).await.unwrap();
+            result.output.unwrap()["output"].as_str().unwrap().to_string()
+        }
     };
-    assert_eq!(asked[0].resources, vec!["opencode api get /api/session/current".to_string()]);
-    // An invalid URL fails before anything is asked.
-    let (invalid, asked) = {
-        let (host, ctx) = recording(None);
-        let result = codemode::execute(&snapshot, json!({ "code": "try { await fetch(\"opencode://x/api\") } catch (e) { return e.name }" }), ctx)
-            .await
-            .unwrap();
-        let asked = host.asked.lock().unwrap().len();
-        (result.output.unwrap()["output"].clone(), asked)
-    };
-    assert_eq!((invalid, asked), (json!("TypeError"), 0));
+    let first = Journal::new();
+    assert_eq!(run(first.clone()).await, r#"{"ok":true}"#);
+    let saved = first.freeze().unwrap();
+    let again = Journal::resume(saved);
+    assert_eq!(run(again.clone()).await, r#"{"ok":true}"#);
+    assert!(again.diverged().is_none(), "{:?}", again.diverged());
+    assert_eq!((host.asked.lock().unwrap().len(), host.api.as_ref().unwrap().0.lock().unwrap().len()), (1, 1));
+}
+
+// "accepts only opencode:///api/... URLs and fails when the API is unavailable", and session-context-api.test.ts "makes
+// CodeModeApi unavailable in a wrk_ workspace environment".
+#[tokio::test]
+async fn opencode_urls_are_refused_or_unavailable_before_anything_is_asked() {
+    for url in ["opencode://api/session", "opencode:x@evil.com/api/info", "opencode:///openapi.json"] {
+        let (output, asked, _) = run_serving(serving(), &format!("try {{ await fetch({}) }} catch (e) {{ return e.message }}", json!(url))).await;
+        assert!(output.contains("use opencode:///api/..."), "{output}");
+        assert!(asked.is_empty());
+    }
+    let code = r#"try { await fetch("opencode:///api/info") } catch (e) { return e.message }"#;
+    let unavailable = "opencode:// URLs are unavailable in this environment.";
+    assert_eq!(run_serving(Serving::default(), code).await.0, unavailable);
+    let host = Arc::new(serving());
+    let mut ctx = context(Arc::default());
+    ctx.host = host.clone();
+    ctx.workspace_id = Some("wrk_1".into());
+    let result = codemode::execute(&registry().snapshot(&[]), json!({ "code": code }), ctx.clone()).await.unwrap();
+    assert_eq!(result.output.unwrap()["output"], json!(unavailable));
+    // An automation's program has none either (`CodeModeTool.check`), whatever its host offers.
+    ctx.workspace_id = None;
+    let snapshot = registry().snapshot(&[]);
+    let checked = codemode::check(&snapshot, code, Vec::new(), Default::default(), ctx, Arc::new(oc_tools::registry::NoHooks)).await;
+    assert_eq!(checked.to_json()["value"], json!(unavailable));
+    assert!(host.asked.lock().unwrap().is_empty());
 }
 
 // tool-execute.test.ts "fetch permissions" (2.4.3, #66000): "Allow always" on a fetch saves the URL's site; a URL with a

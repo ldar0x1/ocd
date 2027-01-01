@@ -2,8 +2,8 @@
 //! features, each read with [`enabled`]. A flag is on in local and dev builds and off in released ones;
 //! `experimental.<key>` in config and `OPENCODE_FLAGS` override that, and `OPENCODE_FLAGS=all` or
 //! `experimental.all_flags: true` turn every flag on except the opt-in-only ones ([`OPT_IN_ONLY`]), which must be
-//! named and are off by default on every channel. Local-only flags ([`LOCAL_ONLY`]) stay off outside local and dev
-//! builds whatever the environment or config say; ocd is a release-channel build, so they never turn on.
+//! named and are off by default on every channel. Local-only flags ([`LOCAL_ONLY`], none since 2.7.0) stay off
+//! outside local and dev builds whatever the environment or config say.
 //!
 //! 2.4.1 removed the `automations`, `video_generate` and `mcp_events` flags (and the `schedules` alias) because those
 //! features are on by default there: MCP Events are on for every connection, automations read the top-level
@@ -25,10 +25,11 @@
 //! 2.7.0 adds `tool_updates` and `side_threads`, removes `no_project` with scratch sessions, and reads each flag from
 //! the highest-priority document that sets that key (#75956) instead of from the one document every other
 //! `experimental` setting comes from. It also graduates `subagent_join`, `codemode_shell_timeout`, `opencode_api`,
-//! `compaction_jobs` and `litellm_gateways`. `compaction_jobs` (checkpoints always list the session's subagents and
-//! background jobs) and `litellm_gateways` (every provider with `canonical: "litellm"` is a gateway) are gone from
-//! here; the other three keys stay, with 2.6.7's texts and positions, until the batches that make their behaviour
-//! unconditional remove them (see docs/UPGRADE-2.7.0.md).
+//! `compaction_jobs` and `litellm_gateways`. `opencode_api` (Code Mode's `fetch("opencode:///api/...")`, now under
+//! the `opencode_api` permission), `compaction_jobs` (checkpoints always list the session's subagents and background
+//! jobs) and `litellm_gateways` (every provider with `canonical: "litellm"` is a gateway) are gone from here; the
+//! other two keys stay, with 2.6.7's texts and positions, until the batch that makes their behaviour unconditional
+//! removes them (see docs/UPGRADE-2.7.0.md).
 
 use indexmap::IndexMap;
 
@@ -96,10 +97,6 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "Load a personal config dir for each project from ~/.config/opencode/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own.",
     ),
     (
-        "opencode_api",
-        "Let Code Mode scripts call the OpenCode HTTP API with fetch(\"opencode:///api/...\"), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.",
-    ),
-    (
         "sqlite_fts",
         "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
     ),
@@ -140,7 +137,8 @@ pub const UI: &[&str] = &["full_codemode", "mcp_apps", "sidebar_multi_select", "
 pub const OPT_IN_ONLY: &[&str] = &["todo", "model_speeds"];
 
 /// `ConfigFlag.localOnly`: flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say.
-pub const LOCAL_ONLY: &[&str] = &["opencode_api"];
+/// None since 2.7.0 graduated `opencode_api`.
+pub const LOCAL_ONLY: &[&str] = &[];
 
 /// The description of `experimental.<key>` in the config schema (`ConfigExperimental.Info`): the registry's, with
 /// the build-default note on flags that are neither opt-in-only nor local-only.
@@ -260,26 +258,19 @@ mod tests {
     }
 
     /// `every(state, local)`: every flag in `state`, except the opt-in-only ones (`todo`, `model_speeds`), which the
-    /// build defaults and both wildcards leave off, and
-    /// the local-only `opencode_api`, given separately (off by default).
-    fn every_with(enabled: bool, source: Source, api: State) -> IndexMap<&'static str, State> {
+    /// build defaults and both wildcards leave off.
+    fn every(enabled: bool, source: Source) -> IndexMap<&'static str, State> {
         REGISTRY
             .iter()
             .map(|(k, _)| {
                 let state = if OPT_IN_ONLY.contains(k) {
                     State { enabled: false, source: Source::Default }
-                } else if LOCAL_ONLY.contains(k) {
-                    api
                 } else {
                     State { enabled, source }
                 };
                 (*k, state)
             })
             .collect()
-    }
-
-    fn every(enabled: bool, source: Source) -> IndexMap<&'static str, State> {
-        every_with(enabled, source, State { enabled: false, source: Source::Default })
     }
 
     fn with(mut map: IndexMap<&'static str, State>, key: &'static str, enabled: bool, source: Source) -> IndexMap<&'static str, State> {
@@ -308,7 +299,6 @@ mod tests {
                 "machines",
                 "home_memory",
                 "project_overlay",
-                "opencode_api",
                 "sqlite_fts",
                 "portkey",
                 "bifrost",
@@ -320,11 +310,11 @@ mod tests {
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        // 2.7.0's registry has 22 keys. This one has 25 while three of the five flags 2.7.0 graduates (`subagent_join`,
-        // `codemode_shell_timeout`, `opencode_api`) wait for the batches that make their behaviour unconditional
-        // (`compaction_jobs` and `litellm_gateways` are gone); without them the keys and their order are 2.7.0's.
-        assert_eq!(REGISTRY.len(), 25);
-        let graduating = ["subagent_join", "codemode_shell_timeout", "opencode_api"];
+        // 2.7.0's registry has 22 keys. This one has 24 while two of the five flags 2.7.0 graduates (`subagent_join`,
+        // `codemode_shell_timeout`) wait for the batch that makes their behaviour unconditional (`opencode_api`,
+        // `compaction_jobs` and `litellm_gateways` are gone); without them the keys and their order are 2.7.0's.
+        assert_eq!(REGISTRY.len(), 24);
+        let graduating = ["subagent_join", "codemode_shell_timeout"];
         assert_eq!(
             REGISTRY.iter().map(|(k, _)| *k).filter(|k| !graduating.contains(k)).collect::<Vec<_>>(),
             [
@@ -352,13 +342,14 @@ mod tests {
                 "side_threads"
             ]
         );
-        // 2.7.0 removes `no_project` with scratch sessions and graduates `compaction_jobs`; 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
+        // 2.7.0 removes `no_project` with scratch sessions and graduates `opencode_api` and `compaction_jobs`; 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
         // `identity_status` (its behaviour is the default); 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
         // `gateway_discovery`, `go_onboarding` and `session_tools` came and went between 2.5.1 and 2.6.4); 2.5.1 retires
         // `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its
         // behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules`
         // alias; 2.3.1 retired `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
         let gone = [
+            "opencode_api",
             "no_project",
             "compaction_jobs",
             "codemode_wait",
@@ -383,7 +374,7 @@ mod tests {
         for gone in gone {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["no_project", "compaction_jobs", "codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["opencode_api", "no_project", "compaction_jobs", "codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -418,8 +409,7 @@ mod tests {
             schema_description("rich_media").unwrap(),
             "In the TUI, show videos inline, in a fullscreen viewer and in picture-in-picture, and attach videos to prompts. Defaults to on in local and dev builds and off in releases."
         );
-        assert!(schema_description("opencode_api").unwrap().ends_with("unavailable in releases."));
-        assert!(!schema_description("opencode_api").unwrap().contains("Defaults to"));
+        assert_eq!(schema_description("opencode_api"), None);
         assert_eq!(schema_description("google_ai_plan"), None);
         // 2.6.4's new ordinary flags get the note; the removed ones have no key.
         assert_eq!(schema_description("no_project"), None);
@@ -469,8 +459,7 @@ mod tests {
     #[test]
     fn applies_build_defaults() {
         for (channel, on) in [("local", true), ("dev", true), ("beta", false), ("latest", false), ("my-branch", false), ("unknown", false)] {
-            let api = State { enabled: on, source: Source::Default };
-            assert_eq!(resolve(&[], channel, None), every_with(on, Source::Default, api), "{channel}");
+            assert_eq!(resolve(&[], channel, None), every(on, Source::Default), "{channel}");
         }
     }
 
@@ -487,38 +476,15 @@ mod tests {
         }
     }
 
+    /// 2.7.0 graduates `opencode_api`, the last local-only flag: naming it changes nothing (2.5.1's `google_ai_plan`
+    /// went the same way).
     #[test]
-    fn opencode_api_defaults_to_on_in_local_and_dev_builds_and_stays_unavailable_in_releases() {
-        let resolve_api = |channel: &str, overrides: Option<&str>, experimental: Option<serde_json::Value>| {
-            let entries: Vec<Entry> = experimental.map(doc).into_iter().collect();
-            get(&entries, channel, overrides, "opencode_api")
-        };
-        assert_eq!(resolve_api("local", None, None), (true, "default"));
-        assert_eq!(resolve_api("dev", None, None), (true, "default"));
-        assert_eq!(resolve_api("dev", Some("all"), None), (true, "env"));
-        assert_eq!(resolve_api("dev", Some("-opencode_api"), None), (false, "env"));
-        assert_eq!(resolve_api("dev", None, Some(json!({"opencode_api": false}))), (false, "config"));
-        for channel in ["beta", "latest", "my-branch", "unknown"] {
-            assert_eq!(
-                [
-                    resolve_api(channel, None, None),
-                    resolve_api(channel, Some("opencode_api"), None),
-                    resolve_api(channel, None, Some(json!({"opencode_api": true})))
-                ],
-                [(false, "default"), (false, "default"), (false, "default")],
-                "{channel}"
-            );
+    fn no_flag_is_local_only() {
+        assert_eq!(LOCAL_ONLY, [""; 0]);
+        for key in ["opencode_api", "google_ai_plan"] {
+            assert_eq!(resolve_key(&[], "local", Some(key), key), None);
+            assert_eq!(resolve_key(&[doc(json!({ key: true }))], "latest", Some("all"), key), None);
         }
-    }
-
-    /// 2.5.1: `opencode_api` is the only local-only flag; `google_ai_plan` is gone, whatever the environment or
-    /// config say (its sign-in no longer has a gate).
-    #[test]
-    fn opencode_api_is_the_only_local_only_flag() {
-        assert_eq!(LOCAL_ONLY, ["opencode_api"]);
-        let key = "google_ai_plan";
-        assert_eq!(resolve_key(&[], "local", Some(key), key), None);
-        assert_eq!(resolve_key(&[doc(json!({ key: true }))], "latest", Some("all"), key), None);
     }
 
     /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, 2.6.4's ordinary ones and 2.7.0's
@@ -619,8 +585,7 @@ mod tests {
 
     #[test]
     fn all_flags_false_is_not_a_kill_switch_and_all_flags_in_opencode_flags_does_nothing() {
-        let api = State { enabled: true, source: Source::Default };
-        assert_eq!(resolve(&[doc(json!({"all_flags": false}))], "dev", None), every_with(true, Source::Default, api));
+        assert_eq!(resolve(&[doc(json!({"all_flags": false}))], "dev", None), every(true, Source::Default));
         assert_eq!(resolve(&[], "latest", Some("all_flags")), resolve(&[], "latest", None));
     }
 

@@ -178,6 +178,8 @@ impl Agents {
                 rule("question", "*", Allow),
                 rule("edit", "*", Deny),
                 rule("edit", &format!("{}/*", plan.display()), Allow),
+                // The OpenCode API from Code Mode changes things beyond files (2.7.0, #76688).
+                rule("opencode_api", "*", Deny),
             ]);
         });
         a
@@ -247,6 +249,19 @@ mod tests {
         assert_eq!(keys, ["id", "name", "request", "instructions", "description", "mode", "hidden", "permissions"]);
         assert_eq!(serde_json::from_value::<Agent>(value).unwrap(), *plan);
         assert!(serde_json::to_value(&agents.items["build"]).unwrap().get("instructions").is_none());
+    }
+
+    /// `plugin/plan.ts` (2.7.0, #76688): plan may not use the OpenCode API from Code Mode; no other agent has a rule
+    /// for it.
+    #[test]
+    fn plan_denies_the_opencode_api() {
+        let agents = Agents::builtin(std::path::Path::new("/home/plan-test"));
+        for (id, agent) in &agents.items {
+            let rules: Vec<_> = agent.permissions.iter().filter(|rule| rule.action == "opencode_api").collect();
+            assert_eq!(rules.len(), usize::from(id == "plan"), "{id}: {rules:?}");
+        }
+        let last = agents.items["plan"].permissions.last().unwrap();
+        assert_eq!((last.action.as_str(), last.resource.as_str(), last.effect), ("opencode_api", "*", Effect::Deny));
     }
 
     /// `plugin/agent.ts` (2.7.0, #77063): explore runs `execute` in every build, the rule standing after the `read`

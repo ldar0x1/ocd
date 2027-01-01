@@ -93,6 +93,11 @@ impl RunningServer {
         self.app.meta.clone()
     }
 
+    /// The server's API for Code Mode's `opencode://` requests.
+    pub fn internal_api(&self, allowlist: crate::internal::Allowlist) -> crate::internal::InternalApi {
+        crate::internal::InternalApi::new(self.app.clone(), allowlist)
+    }
+
     /// Mark the application ready: routes are served.
     pub fn set_ready(&self) {
         self.app.set_status(Status::Ready);
@@ -453,6 +458,10 @@ pub struct RouterHandle {
 }
 
 impl RouterHandle {
+    /// As [`RunningServer::internal_api`].
+    pub fn internal_api(&self, allowlist: crate::internal::Allowlist) -> crate::internal::InternalApi {
+        crate::internal::InternalApi::new(self.app.clone(), allowlist)
+    }
     pub fn set_ready(&self) {
         self.app.set_status(Status::Ready);
     }

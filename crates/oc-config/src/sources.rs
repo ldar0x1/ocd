@@ -278,7 +278,7 @@ pub struct Skill {
     pub path: PathBuf,
     pub content: String,
     /// The other files of an in-memory (`skill://`) skill by path from its root, sorted, without `SKILL.md`
-    /// (`Skill.files`). Only the Console plugin attaches them; they are not part of `Skill.Info`.
+    /// (`Skill.files`). The OpenCode skill (2.7.0) and the Console plugin's have them; they are not part of `Skill.Info`.
     #[serde(skip)]
     pub files: Vec<(String, String)>,
     /// Where a skill that didn't come from this machine came from (`Skill.Origin`): the MCP server that serves it

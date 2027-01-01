@@ -217,6 +217,10 @@ impl ToolHost for CoreHost {
         self.environments.clone()
     }
 
+    fn opencode_api(&self) -> Option<Arc<dyn oc_codemode::host::HttpClient>> {
+        (!self.automation).then(|| self.app.opencode_api())
+    }
+
     /// `SessionCwd.write`: kept in the session's metadata under `$opencode_experimental_cwd`.
     async fn set_cwd(&self, session_id: &str, cwd: Option<oc_tools::environment::Place>) -> Result<(), String> {
         self.app.db.session_cwd_set(session_id, cwd.map(|c| c.to_json()).as_ref()).map_err(|e| e.to_string())

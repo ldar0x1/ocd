@@ -16,6 +16,7 @@ futures.workspace = true
 indexmap.workspace = true
 regex.workspace = true
 url.workspace = true
+percent-encoding = "2"
 icu_locale_core = { version = "2", features = ["alloc"] }
 # Tool search splits non-ASCII words as `Intl.Segmenter` does, with ICU's dictionaries for the scripts written
 # without spaces (2.5.1, #69020).

@@ -144,6 +144,20 @@ fn headers_obj(proto: &Obj, data: HeadersData) -> Obj {
     Obj::new(Some(proto.clone()), ObjKind::Headers(RefCell::new(data)))
 }
 
+/// `new Headers(pairs)` for a host function: names lowercased, values trimmed, a repeated name joined. An `Err` is the
+/// message of the `TypeError` a name or value that isn't valid throws.
+pub fn checked(pairs: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
+    let mut data = HeadersData::default();
+    for (name, value) in pairs {
+        let (name, value) = (JsStr::from(name), JsStr::from(value));
+        append_checked(&mut data, &name, &value).map_err(|thrown| match thrown {
+            crate::interp::errors::Thrown::Pending(pending) => pending.message.clone(),
+            _ => format!("Invalid header name: '{}'", name.to_rust()),
+        })?;
+    }
+    Ok(data.list())
+}
+
 /// A Headers value for host pairs (extensions).
 pub fn headers_value(rt: &Rt, list: Vec<(String, String)>) -> Value {
     let mut data = HeadersData::default();

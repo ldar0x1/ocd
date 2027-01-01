@@ -21,6 +21,7 @@ use crate::host::{
     HttpRequest,
     HttpResponse, HttpStreamingResponse, SimpleExtension,
 };
+use crate::opencode_api::Api;
 
 pub const TIMEOUT_MS: u64 = 30_000;
 
@@ -31,13 +32,6 @@ pub type Authorize = Arc<dyn Fn(String, Vec<HostValue>) -> BoxFuture<'static, Re
 /// Checks each redirect before it is followed: `(next, args, url)`, the target without its fragment, the call's
 /// arguments and the URL the program fetched. An `Err` is the rejection the program sees.
 pub type CheckRedirect = Arc<dyn Fn(String, Vec<HostValue>, String) -> BoxFuture<'static, Result<(), HostValue>> + Send + Sync>;
-
-/// Checks an `opencode:///api/...` call once its URL is valid: `(url, method, path, args)`, where `method` is the
-/// call's method uppercased and `path` the API path and query the URL names. Scripts name the calling session
-/// with the `sessionID` global; `/api/session/current` is no alias (2.6.4, #70429).
-/// An `Err` is the rejection the program sees.
-pub type ApiAuthorize =
-    Arc<dyn Fn(String, String, String, Vec<HostValue>) -> BoxFuture<'static, Result<(), HostValue>> + Send + Sync>;
 
 /// Redirects followed before a fetch fails.
 pub const MAX_REDIRECTS: usize = 20;
@@ -63,79 +57,38 @@ pub fn extension_checked(
     extension_api(client, authorize, check_redirect, None)
 }
 
-/// [`extension_checked`] where an `opencode:///api/...` request fails with `api_refusal` (the session's
-/// `CodeModeApi.disabled` in a release build), or [`OPENCODE_UNAVAILABLE`] without one.
+/// [`extension_checked`] where an `opencode:///api/...` URL reaches the server's own OpenCode API (2.7.0, #76688); it is
+/// unavailable without one (see [`crate::opencode_api`]).
 pub fn extension_api(
     client: Arc<dyn HttpClient>,
     authorize: Option<Authorize>,
     check_redirect: Option<CheckRedirect>,
-    api_refusal: Option<String>,
+    api: Option<Api>,
 ) -> Arc<dyn crate::host::Extension> {
-    extension_full(client, authorize, check_redirect, api_refusal, None)
-}
-
-/// [`extension_api`] where a valid `opencode:///api/...` request is first checked with `api_authorize` (2.4.3,
-/// #65931: as the `opencode api` command that would make it), and refused only after that.
-pub fn extension_full(
-    client: Arc<dyn HttpClient>,
-    authorize: Option<Authorize>,
-    check_redirect: Option<CheckRedirect>,
-    api_refusal: Option<String>,
-    api_authorize: Option<ApiAuthorize>,
-) -> Arc<dyn crate::host::Extension> {
-    let fetch = Fetch { client, authorize, check_redirect, api_refusal, api_authorize };
+    let fetch = Fetch { client, authorize, check_redirect, api };
     Arc::new(SimpleExtension { name: "fetch".into(), globals: vec![("fetch".into(), Arc::new(fetch) as Arc<dyn HostFunction>)] })
-}
-
-/// `CodeModeApi.unavailable`: an `opencode://` request where no OpenCode API is provided.
-pub const OPENCODE_UNAVAILABLE: &str = "opencode:// URLs are unavailable in this environment.";
-/// `CodeModeApi.disabled`: what a session's `opencode://` request gets while the local-only `opencode_api` flag is
-/// off, as in every release build (2.4.1, #65725).
-pub const OPENCODE_DISABLED: &str =
-    "opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or \"experimental\": { \"opencode_api\": true }.";
-
-/// `CodeModeApi.path(raw)`'s check: only `opencode:///api/...` is accepted, with no host and nothing outside `/api/`.
-fn opencode_path_error(raw: &str, parsed: Option<&url::Url>) -> Option<HostValue> {
-    let valid = raw.starts_with("opencode:///") && parsed.is_some_and(|u| u.path().starts_with("/api/"));
-    (!valid).then(|| {
-        HostValue::error(
-            "TypeError",
-            format!("Invalid opencode URI \"{raw}\": use opencode:///api/..., for example \"opencode:///api/session\"."),
-        )
-    })
-}
-
-/// `CodeModeApi.path`'s result for a valid URL: its pathname and search.
-fn opencode_api_path(parsed: &url::Url) -> String {
-    match parsed.query() {
-        Some(query) if !query.is_empty() => format!("{}?{query}", parsed.path()),
-        _ => parsed.path().to_string(),
-    }
 }
 
 /// What a fetch body may be (2.4.3, #65917): any other object would be sent as "[object Object]", so it is refused.
 /// Since 2.7.0 the signal, a `file:` URL and credentials in the URL are checked first.
-fn refused_body(args: &[HostValue]) -> bool {
-    let body = args.get(1).and_then(|init| init.field("body"));
+pub(crate) fn refused_body(body: &HostValue) -> bool {
     matches!(
         body,
-        Some(
-            HostValue::Array(_)
-                | HostValue::WithRaw(..)
-                | HostValue::Object(_)
-                | HostValue::Date(_)
-                | HostValue::RegExp { .. }
-                | HostValue::Url(_)
-                | HostValue::Headers(_)
-                | HostValue::Map(_)
-                | HostValue::Set(_)
-                | HostValue::Error { .. }
-                | HostValue::DomException { .. }
-                | HostValue::Signal(_)
-                | HostValue::Live(_)
-                // 2.6.4: a typed array of another kind than Uint8Array.
-                | HostValue::Typed(..)
-        )
+        HostValue::Array(_)
+            | HostValue::WithRaw(..)
+            | HostValue::Object(_)
+            | HostValue::Date(_)
+            | HostValue::RegExp { .. }
+            | HostValue::Url(_)
+            | HostValue::Headers(_)
+            | HostValue::Map(_)
+            | HostValue::Set(_)
+            | HostValue::Error { .. }
+            | HostValue::DomException { .. }
+            | HostValue::Signal(_)
+            | HostValue::Live(_)
+            // 2.6.4: a typed array of another kind than Uint8Array.
+            | HostValue::Typed(..)
     )
 }
 
@@ -147,8 +100,7 @@ struct Fetch {
     client: Arc<dyn HttpClient>,
     authorize: Option<Authorize>,
     check_redirect: Option<CheckRedirect>,
-    api_refusal: Option<String>,
-    api_authorize: Option<ApiAuthorize>,
+    api: Option<Api>,
 }
 
 /// Rules match the URL, so `https://user@evil.com` would slip past a rule for `https://evil.com/*`.
@@ -182,6 +134,22 @@ impl HostFunction for Fetch {
         let input = string_of(args.first().unwrap_or(&HostValue::Undefined));
         let url = input.split('#').next().unwrap_or_default().to_string();
         let parsed = url::Url::parse(&url).ok();
+        // An `opencode:` URL, whether or not it parses, goes to the server's own API, with checks of its own (2.7.0).
+        let opencode = match &parsed {
+            Some(parsed) => parsed.scheme() == "opencode",
+            None => {
+                let written: String = url.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+                written.trim_start().get(..9).is_some_and(|scheme| scheme.eq_ignore_ascii_case("opencode:"))
+            }
+        };
+        if opencode {
+            if parsed.as_ref().is_some_and(has_credentials) {
+                return HostCall::Pending(Box::pin(async {
+                    Err(type_error("fetch cannot be used with credentials in the URL."))
+                }));
+            }
+            return HostCall::Pending(Box::pin(crate::opencode_api::fetch(url, args, signal, self.api.clone())));
+        }
         // `URL.parse(url)?.protocol === "file:"`: the host never reads local files for a program.
         if parsed.as_ref().is_some_and(|u| u.scheme() == "file") {
             return HostCall::Pending(Box::pin(async {
@@ -193,34 +161,7 @@ impl HostFunction for Fetch {
                 Err(HostValue::error("TypeError", "fetch cannot be used with credentials in the URL."))
             }));
         }
-        // `fetchOpencode`: a valid URL is checked as the `opencode api` command that would make the call (2.4.3,
-        // #65931); ocd has no in-process OpenCode API, so it is then refused. Its body is looked at after its URL,
-        // and only by a call that has an API to go on to (2.7.0: where there is none, that is the answer).
-        if let Some(api) = parsed.as_ref().filter(|u| u.scheme() == "opencode") {
-            if let Some(error) = opencode_path_error(&url, parsed.as_ref()) {
-                return HostCall::Pending(Box::pin(async move { Err(error) }));
-            }
-            if self.api_authorize.is_some() && refused_body(&args) {
-                return HostCall::Pending(Box::pin(async { Err(type_error(BODY_REFUSED)) }));
-            }
-            let path = opencode_api_path(api);
-            let method = args
-                .get(1)
-                .and_then(|init| init.field("method"))
-                .filter(|m| !matches!(m, HostValue::Undefined | HostValue::Null))
-                .map(string_of)
-                .unwrap_or_else(|| "GET".into())
-                .to_uppercase();
-            let refusal = HostValue::error("Error", self.api_refusal.as_deref().unwrap_or(OPENCODE_UNAVAILABLE));
-            let check = self.api_authorize.clone();
-            return HostCall::Pending(Box::pin(async move {
-                if let Some(check) = check {
-                    check(url, method, path, args).await?;
-                }
-                Err(refusal)
-            }));
-        }
-        if refused_body(&args) {
+        if args.get(1).and_then(|init| init.field("body")).is_some_and(refused_body) {
             return HostCall::Pending(Box::pin(async { Err(type_error(BODY_REFUSED)) }));
         }
         let client = self.client.clone();
@@ -272,10 +213,7 @@ impl HostFunction for Fetch {
                     }
                 };
                 let mut response = sent.map_err(transport_error)?;
-                let location = response.headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
-                let Some(location) =
-                    location.filter(|_| REDIRECT_STATUSES.contains(&response.status) && mode.as_deref() != Some("manual"))
-                else {
+                let Some(location) = redirect_location(&response).filter(|_| mode.as_deref() != Some("manual")) else {
                     response.url = target;
                     response.redirected = redirects > 0;
                     return Ok(response_value(response, &request.method, signal));
@@ -309,6 +247,12 @@ impl HostFunction for Fetch {
     }
 }
 
+/// Where a redirect response points.
+pub(crate) fn redirect_location(response: &HttpStreamingResponse) -> Option<String> {
+    let location = response.headers.iter().rev().find(|(name, _)| name.eq_ignore_ascii_case("location"))?;
+    REDIRECT_STATUSES.contains(&response.status).then(|| location.1.clone())
+}
+
 /// The request a browser sends after a redirect: 303, and 301/302 after a POST, become a GET without a body, and
 /// credentials are not sent to another origin.
 fn redirected(request: HttpRequest, status: u16, from: &str, to: &url::Url) -> HttpRequest {
@@ -334,7 +278,7 @@ fn redirected(request: HttpRequest, status: u16, from: &str, to: &url::Url) -> H
     }
 }
 pub fn fetch_function(client: Arc<dyn HttpClient>) -> Arc<dyn HostFunction> {
-    Arc::new(Fetch { client, authorize: None, check_redirect: None, api_refusal: None, api_authorize: None })
+    Arc::new(Fetch { client, authorize: None, check_redirect: None, api: None })
 }
 
 fn string_of(value: &HostValue) -> String {
@@ -348,40 +292,47 @@ fn string_of(value: &HostValue) -> String {
     }
 }
 
+/// `init.headers` as the program gave them.
+pub(crate) fn header_pairs(init: Option<&HostValue>) -> Result<Vec<(String, String)>, HostValue> {
+    Ok(match init.and_then(|i| i.field("headers")) {
+        Some(HostValue::Object(fields)) => fields.iter().map(|(k, v)| (k.clone(), string_of(v))).collect(),
+        Some(HostValue::Array(pairs)) => pairs
+            .iter()
+            .map(|pair| match pair {
+                HostValue::Array(kv) if kv.len() == 2 => Ok((string_of(&kv[0]), string_of(&kv[1]))),
+                _ => Err(HostValue::error("TypeError", "Header sequence must contain exactly two items")),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(HostValue::Headers(list)) => list.clone(),
+        _ => Vec::new(),
+    })
+}
+
+/// `String(params)`.
+pub(crate) fn search_params(pairs: &[(String, String)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.iter()).finish()
+}
+
+/// What a body is sent as.
+pub(crate) fn body_bytes(body: &HostValue) -> Vec<u8> {
+    match body {
+        HostValue::Bytes(b) | HostValue::Buffer(b) | HostValue::ArrayBuffer(b) => b.clone(),
+        HostValue::SearchParams(pairs) => search_params(pairs).into_bytes(),
+        // Bun's fetch sends a string body with no content type of its own (checked against Bun 1.4.4).
+        other => string_of(other).into_bytes(),
+    }
+}
+
 fn build_request(args: &[HostValue]) -> Result<HttpRequest, HostValue> {
     let url = string_of(args.first().unwrap_or(&HostValue::Undefined));
     let init = args.get(1);
     let method = init.and_then(|i| i.field("method")).filter(|m| !matches!(m, HostValue::Undefined)).map(string_of);
-    let mut headers: Vec<(String, String)> = Vec::new();
-    match init.and_then(|i| i.field("headers")) {
-        Some(HostValue::Object(fields)) => {
-            for (k, v) in fields {
-                headers.push((k.clone(), string_of(v)));
-            }
-        }
-        Some(HostValue::Array(pairs)) => {
-            for pair in pairs {
-                match pair {
-                    HostValue::Array(kv) if kv.len() == 2 => headers.push((string_of(&kv[0]), string_of(&kv[1]))),
-                    _ => return Err(HostValue::error("TypeError", "Header sequence must contain exactly two items")),
-                }
-            }
-        }
-        Some(HostValue::Headers(list)) => headers.extend(list.iter().cloned()),
-        _ => {}
+    let mut headers = header_pairs(init)?;
+    let body = init.and_then(|i| i.field("body")).filter(|body| !matches!(body, HostValue::Undefined | HostValue::Null));
+    if matches!(body, Some(HostValue::SearchParams(_))) && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        headers.push(("content-type".into(), "application/x-www-form-urlencoded;charset=UTF-8".into()));
     }
-    let body = match init.and_then(|i| i.field("body")) {
-        None | Some(HostValue::Undefined) | Some(HostValue::Null) => None,
-        Some(HostValue::Bytes(b) | HostValue::Buffer(b) | HostValue::ArrayBuffer(b)) => Some(b.clone()),
-        Some(HostValue::SearchParams(pairs)) => {
-            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-                headers.push(("content-type".into(), "application/x-www-form-urlencoded;charset=UTF-8".into()));
-            }
-            Some(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.iter()).finish().into_bytes())
-        }
-        // Bun's fetch sends a string body with no content type of its own (checked against Bun 1.4.4).
-        Some(other) => Some(string_of(other).into_bytes()),
-    };
+    let body = body.map(body_bytes);
     let method = method.map(|m| m.to_uppercase()).unwrap_or_else(|| "GET".into());
     Ok(HttpRequest { method, url, headers, body, timeout: Some(Duration::from_millis(TIMEOUT_MS)) })
 }
@@ -849,7 +800,7 @@ struct Meta {
     null_body: bool,
 }
 
-fn response_value(response: HttpStreamingResponse, method: &str, signal: Option<HostSignal>) -> HostValue {
+pub(crate) fn response_value(response: HttpStreamingResponse, method: &str, signal: Option<HostSignal>) -> HostValue {
     let status = response.status;
     let meta = Arc::new(Meta {
         url: response.url,
@@ -860,6 +811,19 @@ fn response_value(response: HttpStreamingResponse, method: &str, signal: Option<
         null_body: method.eq_ignore_ascii_case("HEAD") || matches!(status, 101 | 103 | 204 | 205 | 304),
     });
     live_response(meta, Body::with_signal(response.body, signal))
+}
+
+/// A response of this status with no body, headers or URL.
+pub(crate) fn empty_response(status: u16) -> HostValue {
+    let meta = Meta {
+        url: String::new(),
+        status,
+        status_text: String::new(),
+        redirected: false,
+        headers: Vec::new(),
+        null_body: true,
+    };
+    live_response(Arc::new(meta), Body::with_signal(Box::pin(futures::stream::empty()), None))
 }
 
 fn live_response(meta: Arc<Meta>, body: Arc<Body>) -> HostValue {

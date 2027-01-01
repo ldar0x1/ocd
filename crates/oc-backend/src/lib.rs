@@ -14,6 +14,7 @@ pub mod fuzzy;
 pub mod locations;
 pub mod machines;
 pub mod notify;
+pub mod opencode_api;
 pub mod persistent;
 pub mod plugins;
 pub mod pty_handoff;
@@ -73,6 +74,7 @@ pub async fn start(
     let pty = engine.persistent().await.clone();
     engine.shell().attach_daemon(pty);
     let server = oc_server::serve(engine.clone() as Arc<dyn oc_server::Backend>, opts).await?;
+    opencode_api::install(&engine.app, server.internal_api(opencode_api::ALLOWLIST));
     server.set_ready();
     start_v1_import(&engine);
     start_models_refresh(&engine);
@@ -182,5 +184,8 @@ pub fn router(
 ) -> anyhow::Result<(axum::Router, oc_server::RouterHandle)> {
     let engine = engine(app, runner);
     plugins::install(&engine, opts);
-    oc_server::router(engine as Arc<dyn oc_server::Backend>, opts)
+    let app = engine.app.clone();
+    let (router, handle) = oc_server::router(engine as Arc<dyn oc_server::Backend>, opts)?;
+    opencode_api::install(&app, handle.internal_api(opencode_api::ALLOWLIST));
+    Ok((router, handle))
 }

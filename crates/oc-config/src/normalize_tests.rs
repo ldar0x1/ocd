@@ -1237,8 +1237,8 @@ fn v2_3_0_provider_tls_and_freeform() {
 }
 
 /// 2.4.3's new flags are `experimental` booleans in registry order: `codemode_agents` after `full_codemode`,
-/// `browser_stream_tunnel` after `sqlite_fts` (2.4.3's `mcp_skills` is gone in 2.6.4 and its `compaction_jobs` in
-/// 2.7.0, each dropped like any unknown key).
+/// `browser_stream_tunnel` after `sqlite_fts` (2.4.3's `mcp_skills` is gone in 2.6.4, its `compaction_jobs` and
+/// 2.4.1's `opencode_api` in 2.7.0, each dropped like any unknown key).
 #[test]
 fn v2_4_3_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1246,14 +1246,14 @@ fn v2_4_3_experimental_flag_keys() {
         "opencode_api": true, "codemode_agents": true, "full_codemode": false,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"full_codemode":false,"codemode_agents":true,"opencode_api":true,"sqlite_fts":false,"browser_stream_tunnel":true}"#;
+    let expected = r#"{"full_codemode":false,"codemode_agents":true,"sqlite_fts":false,"browser_stream_tunnel":true}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
     let experimental = info.experimental.unwrap();
     assert_eq!(
-        ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel"].map(|k| experimental.flag(k)),
-        [Some(true), None, None, Some(true)]
+        ["codemode_agents", "mcp_skills", "opencode_api", "compaction_jobs", "browser_stream_tunnel"].map(|k| experimental.flag(k)),
+        [Some(true), None, None, None, Some(true)]
     );
 }
 
@@ -1309,15 +1309,15 @@ fn v2_6_4_experimental_flag_keys() {
 }
 
 /// 2.7.0's `tool_updates` and `side_threads` are `experimental` booleans in registry order (`tool_updates` after
-/// `model_speeds`, `side_threads` after `sidebar_multi_select`); the removed `no_project` is dropped without a word,
-/// like any unknown key, whatever its value, and so is the graduated `compaction_jobs`; a non-boolean new flag is
-/// dropped with a diagnostic. (The other four flags 2.7.0 graduates are still keys here until their batches remove
-/// them.)
+/// `model_speeds`, `side_threads` after `sidebar_multi_select`); the removed `no_project` and the graduated
+/// `compaction_jobs` and `opencode_api` are dropped without a word, like any unknown key, whatever their value; a
+/// non-boolean new flag is dropped with a diagnostic. (`subagent_join` and `codemode_shell_timeout`, which 2.7.0
+/// graduates too, are still keys here until their batch removes them.)
 #[test]
 fn v2_7_0_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
         "side_threads": true, "sidebar_multi_select": false, "no_project": true, "tool_updates": false,
-        "full_codemode": true, "model_speeds": true,
+        "opencode_api": true, "full_codemode": true, "model_speeds": true,
     } }));
     assert!(d.is_empty(), "{d:?}");
     let expected = r#"{"model_speeds":true,"tool_updates":false,"full_codemode":true,"sidebar_multi_select":false,"side_threads":true}"#;
@@ -1330,7 +1330,7 @@ fn v2_7_0_experimental_flag_keys() {
         [Some(false), Some(true), None]
     );
 
-    let (encoded, d) = normalized(json!({ "experimental": { "no_project": "yes", "portkey": true } }));
+    let (encoded, d) = normalized(json!({ "experimental": { "no_project": "yes", "opencode_api": 1, "portkey": true } }));
     assert!(d.is_empty(), "{d:?}");
     assert_eq!(encoded["experimental"], json!({ "portkey": true }));
 
@@ -1478,7 +1478,8 @@ fn relay_urls() {
 /// 2.4.1 `experimental` keys (`normalization.test.ts`): every registered flag as a boolean, `all_flags`,
 /// `video_generate` (a boolean or `{model}` like `image_generate`), `part_rows` and the deprecated `codemode_vm`
 /// (the retired `codemodeVm` alias is ignored), in the schema's key order. The retired `background_compaction` and
-/// `shell_timeout_background` are dropped without a diagnostic, like any unknown key, and so is `mcp_events`.
+/// `shell_timeout_background` are dropped without a diagnostic, like any unknown key, and so are `mcp_events` and
+/// (2.7.0) `opencode_api`.
 /// (`model_speeds`, retired in 2.4.6, is a flag again in 2.5.1.)
 #[test]
 fn v2_4_1_experimental_keys() {
@@ -1491,7 +1492,7 @@ fn v2_4_1_experimental_keys() {
         "portable_shell_scanner": true,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"portable_shell_scanner":true,"codemode_vm":false,"all_flags":true,"todo":true,"media_blob":true,"artifacts":true,"console_watches":false,"model_speeds":false,"full_codemode":true,"machines":true,"home_memory":false,"project_overlay":true,"opencode_api":false,"sqlite_fts":true,"video_generate":{"model":{"providerID":"xai","model":"grok-imagine-video"}},"part_rows":true,"image_generate":{"model":{"providerID":"openai","model":"gpt-image-2"}},"subagent_depth":0}"#;
+    let expected = r#"{"portable_shell_scanner":true,"codemode_vm":false,"all_flags":true,"todo":true,"media_blob":true,"artifacts":true,"console_watches":false,"model_speeds":false,"full_codemode":true,"machines":true,"home_memory":false,"project_overlay":true,"sqlite_fts":true,"video_generate":{"model":{"providerID":"xai","model":"grok-imagine-video"}},"part_rows":true,"image_generate":{"model":{"providerID":"openai","model":"gpt-image-2"}},"subagent_depth":0}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);

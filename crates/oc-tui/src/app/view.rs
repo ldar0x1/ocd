@@ -1275,7 +1275,8 @@ impl App {
         let bar = Seg::new("┃", Style::default().fg(bar_c.tui()).bg(bg.tui()));
         let inner = width.saturating_sub(5).max(1);
         let mut body: Vec<SLine> = Vec::new();
-        let fmt = |p: &str| transcript::format_path(p, Some(&self.location_dir()));
+        let here = self.location_dir();
+        let fmt = |p: &str| if p == here { ".".to_string() } else { transcript::format_path(p, Some(&here)) };
         let metadata = self.permission_metadata(req);
         let (icon, title, lines, diff) = F::permission_presentation(&req.action, &req.resources, metadata.as_ref(), &fmt);
         // The header sits in a box with its own 1-cell padding, one column right of the bar's padding.
@@ -1286,7 +1287,11 @@ impl App {
         } else {
             body.push(SLine::new(vec![pad(1), s("△", t.text.feedback.warning.base), s(" Permission required", t.text.base)]));
             if req.action != "shell" {
-                body.push(SLine::new(vec![pad(3), s(format!("{icon} "), t.text.muted), s(title, t.text.base)]));
+                // A long title goes on below its own first row.
+                for (i, row) in wrap(&[s(title, t.text.base)], inner.saturating_sub(4).max(1), Wrap::Word).into_iter().enumerate() {
+                    let mark = if i == 0 { format!("{icon} ") } else { "  ".into() };
+                    body.push(SLine::new(row).prefixed(&[pad(3), s(mark, t.text.muted)]));
+                }
             }
         }
         let options: Vec<&str> = if req.save.as_ref().is_some_and(|s| !s.is_empty()) { vec!["once", "always", "reject"] } else { vec!["once", "reject"] };

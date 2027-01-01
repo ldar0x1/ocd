@@ -1963,9 +1963,6 @@ pub struct Experimental {
     /// Flag: the per-project personal config dir (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_overlay: Option<bool>,
-    /// Local-only flag: `opencode:///api/...` from Code Mode (never on in an ocd build).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub opencode_api: Option<bool>,
     /// Flag: the SQLite full-text index of sessions (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
@@ -2038,7 +2035,6 @@ impl Experimental {
             "machines" => self.machines,
             "home_memory" => self.home_memory,
             "project_overlay" => self.project_overlay,
-            "opencode_api" => self.opencode_api,
             "sqlite_fts" => self.sqlite_fts,
             "portkey" => self.portkey,
             "bifrost" => self.bifrost,
@@ -2076,7 +2072,6 @@ impl Decode for Experimental {
             machines: opt(o, "machines")?,
             home_memory: opt(o, "home_memory")?,
             project_overlay: opt(o, "project_overlay")?,
-            opencode_api: opt(o, "opencode_api")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
             portkey: opt(o, "portkey")?,
             bifrost: opt(o, "bifrost")?,
