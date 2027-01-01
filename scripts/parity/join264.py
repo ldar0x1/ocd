@@ -1,11 +1,11 @@
-"""opencode 2.6.4's `subagent_join` core (batch S18 of the 2.6.4 catch-up; opt-in in a release, so every scenario
-names it in the project's config): a succeeded subagent turn whose child still owns background work is held, and one
+"""opencode 2.6.4's `subagent_join` core (batch S18 of the 2.6.4 catch-up; opt-in until 2.7.0, whose only behaviour it
+is, and every scenario still names it in the project's config): a succeeded subagent turn whose child still owns background work is held, and one
 report carrying the final text of each of its turns goes out once that work is done, never tagged `state="running"`
 or listing running work (#71464); a shell marked `persistent: true` runs in the background with no timeout, is listed
 with `persistent`, never holds a report and can be cancelled quietly (#71445); and `run` neither waits on this
 prompt's persistent shells nor leaves them running: it cancels them quietly as it exits (#71528).
 
-Compared against the official 2.6.4 binary. The parent's and the child's requests race each other, so the requests
+Compared against the official 2.7.0 binary (2.6.4's until then). The parent's and the child's requests race each other, so the requests
 are recorded per session, as the `subagent` group does."""
 import time
 

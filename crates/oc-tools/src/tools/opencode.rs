@@ -398,7 +398,7 @@ mod tests {
                 Ok(())
             }
             async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
-                Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model: None, directory: String::new() })
+                Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model: None, directory: String::new(), closed: false })
             }
             async fn providers_list(&self) -> Result<Vec<ProviderSummary>, String> {
                 Ok(vec![ProviderSummary { id: "test".into(), name: "Test".into() }])
@@ -463,7 +463,7 @@ mod tests {
                 if denied { Err(PermissionError::Declined) } else { Ok(()) }
             }
             async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
-                Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model: None, directory: "/project".into() })
+                Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model: None, directory: "/project".into(), closed: false })
             }
             async fn session_rename(&self, session_id: &str, title: &str) -> Result<(), String> {
                 self.done.lock().push(format!("rename {session_id} {title}"));

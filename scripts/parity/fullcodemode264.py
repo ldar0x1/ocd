@@ -1,5 +1,5 @@
-"""opencode 2.6.4 full Code Mode follow-ups (opt-in: `experimental.full_codemode`, and `codemode_shell_timeout` for the
-shell's timeout): the background wording without `wait` (#69949, #70518), a background script's file results saved
+"""opencode 2.6.4 full Code Mode follow-ups (opt-in: `experimental.full_codemode`; the shell's timeout was
+`codemode_shell_timeout`'s until 2.7.0): the background wording without `wait` (#69949, #70518), a background script's file results saved
 into its job output (#69949), the Code Mode batching line in place of the parallel tool line (#69826), Bun's
 ArrayBuffer (#70511) and the Code Mode shell's timeout (#69797)."""
 import re
@@ -9,8 +9,6 @@ from parity.codemode264 import _surface
 from parity.fullcodemode231 import FLAG
 from parity.loop import run_prompt
 from parity.registry import scenario
-
-TIMEOUT_FLAG = {"experimental": {"full_codemode": True, "codemode_shell_timeout": True}}
 
 # A 1x1 PNG, written by the script so a read attaches it as an image.
 PNG = [
@@ -136,8 +134,8 @@ def fcm264_bun_array_buffer(ctx):
 
 @scenario("fcm264", timeout=120)
 def fcm264_shell_timeout(ctx):
-    """With `codemode_shell_timeout`: `tools.shell` lists a `timeout` and its output has no `shellID` or `pid`; a
-    command past its timeout is stopped and the call throws with the output so far; 0 is the default."""
+    """`tools.shell` lists a `timeout` and a finished command's output has no `shellID` or `pid`; a command past its
+    timeout is stopped and the call throws with the output so far; 0 is no timeout (the default before 2.7.0)."""
     code = "\n".join([
         "const stopped = await tools.shell({ command: \"printf partial; sleep 30\", timeout: 300 }).then(() => \"ran\", (e) => e.message)",
         "const quick = await tools.shell({ command: \"printf quick\", timeout: 0 })",
@@ -146,4 +144,4 @@ def fcm264_shell_timeout(ctx):
     run_prompt(ctx, [
         {"tools": [execute(code, "call_timeout")]},
         {"text": "Done."},
-    ], text="time it out", config_extra=TIMEOUT_FLAG, events=_events, after=lambda ctx, sid: _first_request(ctx))
+    ], text="time it out", config_extra=FLAG, events=_events, after=lambda ctx, sid: _first_request(ctx))

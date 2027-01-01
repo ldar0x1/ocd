@@ -144,6 +144,7 @@ const ARITY: &[(&str, usize)] = &[
     ("npx", 2),
     ("nvm", 2),
     ("nx", 2),
+    ("opencode api", 3),
     ("openssl", 2),
     ("openssl req", 3),
     ("openssl x509", 3),
@@ -1100,6 +1101,22 @@ FOR {line}");
             eprintln!("DIFF {line}");
         }
         assert!(failed.is_empty());
+    }
+
+    /// shell-parse.test.ts "scopes opencode api saved prefixes to the method or subcommand" (2.7.0).
+    #[test]
+    fn opencode_api_saves_the_method_or_subcommand() {
+        let scan = run("opencode api get /api/info && opencode api post /api/session && opencode api session.list && opencode api --help && opencode api get", "bash").unwrap();
+        assert_eq!(
+            scan.commands,
+            vec![
+                cmd("opencode api get /api/info", "opencode api get *"),
+                cmd("opencode api post /api/session", "opencode api post *"),
+                cmd("opencode api session.list", "opencode api session.list *"),
+                cmd("opencode api --help", "opencode api --help *"),
+                cmd("opencode api get", "opencode api get *"),
+            ]
+        );
     }
 
     #[test]

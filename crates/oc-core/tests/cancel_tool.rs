@@ -259,10 +259,10 @@ async fn the_cancel_tool_cancels_the_callers_own_background_work() {
     // Cancelled once, it is gone.
     assert_eq!(cancel(json!(["cm_own"])).await, "No running background work with id cm_own.");
 
-    // A subagent is a child session of the caller: an idle one with no report on the way is missing, one whose report
+    // A subagent is a child session of the caller: an idle one with no report on the way says so (2.7.0), one whose report
     // waits in the caller's inbox had already finished, and a busy one is stopped with its work.
     let idle = session(Some(&caller)).await;
-    assert_eq!(cancel(json!([idle.clone()])).await, format!("No running background work with id {idle}."));
+    assert_eq!(cancel(json!([idle.clone()])).await, format!("{idle} is already idle."));
     let reported = session(Some(&caller)).await;
     oc_core::inbox::admit(
         &app.bus,

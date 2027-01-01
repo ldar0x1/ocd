@@ -22,8 +22,6 @@ enum Reply {
     Tool(&'static str, Value),
     /// Wait for the notify, then answer with text.
     Gated(Arc<tokio::sync::Notify>, String),
-    /// Wait for the notify, then call the tool.
-    GatedTool(Arc<tokio::sync::Notify>, &'static str, Value),
 }
 
 /// A request as the responder sees it: whether it is a subagent's (its history holds the subagent prefix), the last
@@ -132,6 +130,41 @@ impl Harness {
         panic!("{session}: expected {count} reports, got {:#?}", self.reports(session));
     }
 
+    /// The child a session launched, once there is one.
+    async fn wait_child(&self, parent: &str) -> String {
+        for _ in 0..1500 {
+            let found: i64 = self.app.db.with(|c| c.query_row("SELECT count(*) FROM session_v2 WHERE parent_id = ?", [parent], |r| r.get(0))).unwrap();
+            if found > 0 {
+                return self.child_of(parent);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{parent}: no child");
+    }
+
+    /// Until an assistant message of the session has this text.
+    async fn wait_text(&self, session: &str, expected: &str) {
+        let found = |m: &Message| matches!(m, Message::Assistant(a) if a.content.iter().any(|c| matches!(c, oc_schema::message::AssistantContent::Text { text, .. } if text == expected)));
+        for _ in 0..1500 {
+            if self.messages(session).iter().any(found) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{session}: no {expected:?} in {:#?}", self.messages(session));
+    }
+
+    /// Until every background row is acknowledged.
+    async fn wait_settled(&self) {
+        for _ in 0..1500 {
+            if self.app.jobs.pending_background().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{:#?}", self.app.jobs.pending_background());
+    }
+
     fn child_of(&self, parent: &str) -> String {
         self.app.db.with(|c| c.query_row("SELECT id FROM session_v2 WHERE parent_id = ? ORDER BY time_created DESC LIMIT 1", [parent], |r| r.get(0))).unwrap()
     }
@@ -226,10 +259,6 @@ async fn subagent_reports() {
                         gate.notified().await;
                         text(&t)
                     }
-                    Reply::GatedTool(gate, name, args) => {
-                        gate.notified().await;
-                        tool(name, &args, n)
-                    }
                 }
             }
         }),
@@ -280,7 +309,7 @@ async fn subagent_reports() {
     assert_eq!(
         launched,
         [
-            format!("The subagent is working in the background (sessionID: {child}). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work."),
+            format!("The subagent is working in the background (sessionID: {child}). You will receive a <background-result kind=\"subagent\"> message when it goes idle."),
             "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.".into(),
             "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.".into(),
             "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.".into(),
@@ -341,8 +370,7 @@ async fn subagent_reports() {
     h.idle(&child).await;
     assert!(h.app.jobs.pending_background().is_empty());
 
-    // ---- "reports immediately with running background work and again after the shell exits", with the
-    // `state="running"` tag (#63675) only in the model-facing text
+    // ---- a child that leaves a shell running reports once, when it joined the shell's result (2.7.0, #75744)
     let release = root.join("release-a");
     let command = wait_command(&h.app, &release);
     let p = h.session("Parent", None).await;
@@ -361,17 +389,17 @@ async fn subagent_reports() {
         }
     });
     h.prompt(&p, "start").await;
-    let first = h.wait_reports(&p, 1).await;
-    let child = h.child_of(&p);
-    assert!(first[0].1.starts_with(&format!("<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"running\" description=\"run tests\">\nStarted tests\n\nBackground work still running:\n- shell (")), "{}", first[0].1);
-    assert!(first[0].1.contains(&format!("): {command}\n</background-result>")), "{}", first[0].1);
-    assert_eq!(first[0].2["state"], "completed");
-    std::fs::write(&release, "go").unwrap();
-    let second = h.wait_reports(&p, 2).await;
-    assert_ne!(second[1].0, first[0].0);
-    assert_eq!(second[1].1, format!("<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"completed\" description=\"run tests\">\nTests green\n</background-result>"));
+    let child = h.wait_child(&p).await;
+    h.wait_text(&child, "Started tests").await;
     h.idle(&child).await;
-    assert!(h.app.jobs.pending_background().is_empty());
+    assert!(h.reports(&p).is_empty(), "held while the shell runs: {:#?}", h.reports(&p));
+    assert!(h.app.jobs.pending_background().iter().any(|row| row["id"] == json!(child) && row["status"] == "running"));
+    std::fs::write(&release, "go").unwrap();
+    let reports = h.wait_reports(&p, 1).await;
+    assert_eq!(reports[0].1, format!("<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"completed\" description=\"run tests\">\nStarted tests\n\nTests green\n</background-result>"));
+    h.idle(&child).await;
+    h.wait_settled().await;
+    assert_eq!(h.reports(&p).len(), 1);
 
     // ---- "nested subagents report one level at a time"
     let release = root.join("release-b");
@@ -379,10 +407,6 @@ async fn subagent_reports() {
     let p = h.session("Parent", None).await;
     let args = launch("child review", "review the child fixture");
     let cmd = command.clone();
-    // The grandchild starts its work once the child's first busy period has ended: a grandchild report arriving while
-    // the child is still answering its launch joins that period, and the root would see one report, not two.
-    let go = Arc::new(tokio::sync::Notify::new());
-    let gate = go.clone();
     h.respond(move |req| {
         if !req.child {
             return parent(req, &args);
@@ -395,12 +419,10 @@ async fn subagent_reports() {
             } else if req.last.contains("\"tool\"") {
                 Reply::Text("grandchild started tests".into())
             } else {
-                Reply::GatedTool(gate.clone(), "shell", json!({"command": cmd, "background": true, "description": "Wait"}))
+                Reply::Tool("shell", json!({"command": cmd, "background": true, "description": "Wait"}))
             }
         } else if req.last.contains("grandchild finished") {
             Reply::Text("child saw grandchild finish".into())
-        } else if req.last.contains(r#"<background-result kind=\"subagent\" "#) {
-            Reply::Text("child saw first grandchild report".into())
         } else if req.last.contains("\"tool\"") {
             Reply::Text("child launched grandchild".into())
         } else {
@@ -408,34 +430,23 @@ async fn subagent_reports() {
         }
     });
     h.prompt(&p, "start").await;
-    let first_root = h.wait_reports(&p, 1).await;
-    let child = h.child_of(&p);
-    assert!(first_root[0].1.contains("child launched grandchild") && first_root[0].1.contains("Background work still running:"), "{}", first_root[0].1);
-    go.notify_one();
-    let first_child = h.wait_reports(&child, 1).await;
-    let grandchild = first_child[0].2["childID"].as_str().unwrap().to_string();
-    assert!(first_child[0].1.contains("grandchild started tests") && first_child[0].1.contains("Background work still running:\n- shell ("));
-    let second_root = h.wait_reports(&p, 2).await;
-    assert!(second_root[1].1.contains("child saw first grandchild report"), "{}", second_root[1].1);
-    assert!(second_root[1].1.contains("Background work still running:\n- shell (") && second_root[1].1.contains(&format!(", in {grandchild})")), "{}", second_root[1].1);
+    let child = h.wait_child(&p).await;
+    h.wait_text(&child, "child launched grandchild").await;
+    let grandchild = h.wait_child(&child).await;
+    h.wait_text(&grandchild, "grandchild started tests").await;
+    h.idle(&grandchild).await;
+    h.idle(&child).await;
+    assert!(h.reports(&child).is_empty() && h.reports(&p).is_empty(), "both are held while the shell runs");
     std::fs::write(&release, "go").unwrap();
-    let child_reports = h.wait_reports(&child, 2).await;
-    for _ in 0..500 {
-        if h.reports(&p).iter().any(|r| r.1.contains("child saw grandchild finish")) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    h.idle(&p).await;
-    let root_reports = h.reports(&p);
-    assert!(child_reports[1].1.contains("grandchild finished") && !child_reports[1].1.contains("Background work still running:"));
-    assert!(child_reports.iter().all(|r| r.2["childID"] == grandchild));
-    assert!(root_reports.iter().any(|r| r.1.contains("child saw grandchild finish")));
-    assert!(root_reports.iter().all(|r| r.2["childID"] == child));
-    assert!(!root_reports.iter().any(|r| r.1.contains(&format!("<background-result kind=\"subagent\" sessionID=\"{grandchild}\""))));
+    let root_reports = h.wait_reports(&p, 1).await;
+    let child_reports = h.reports(&child);
+    assert_eq!(child_reports.len(), 1);
+    assert_eq!(child_reports[0].1, format!("<background-result kind=\"subagent\" sessionID=\"{grandchild}\" state=\"completed\" description=\"grandchild review\">\ngrandchild started tests\n\ngrandchild finished\n</background-result>"));
+    assert_eq!(root_reports[0].1, format!("<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"completed\" description=\"child review\">\nchild launched grandchild\n\nchild saw grandchild finish\n</background-result>"));
     h.idle(&child).await;
     h.idle(&grandchild).await;
-    assert!(h.app.jobs.pending_background().is_empty());
+    h.wait_settled().await;
+    assert_eq!(h.reports(&p).len(), 1);
 
     // ---- a user interruption of a running child reports "Subagent cancelled" and releases its claim
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -775,7 +786,7 @@ async fn restart_cases(h: &Harness) {
     // "delivers a completed outbox row at boot without touching the child"
     let p = h.session("Parent", None).await;
     let child = h.session("Finished child", Some(&p)).await;
-    // 2.3.1 (#64026): the row keeps the raw body and the outstanding-work snapshot the replay formats from.
+    // A row an older version saved with a snapshot of running work replays as its final result (2.7.0).
     let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, .. } = recovery(&p, &child, "Finished child") else { unreachable!() };
     let snapshot = JobRecovery::Subagent {
         outstanding: Some(vec![serde_json::json!({"kind": "shell", "sessionID": child.clone(), "shellID": "sh_1", "command": "sleep 9"})]),
@@ -791,7 +802,7 @@ async fn restart_cases(h: &Harness) {
     assert_eq!(reports[0].0, "msg_outbox_row");
     assert_eq!(
         reports[0].1,
-        format!("<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"running\" description=\"Finished child\">\nstored answer\n\nBackground work still running:\n- shell (sh_1): sleep 9\n</background-result>")
+        format!("<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"completed\" description=\"Finished child\">\nstored answer\n</background-result>")
     );
     assert!(h.messages(&child).is_empty());
     assert!(h.job_rows(&p).is_empty());

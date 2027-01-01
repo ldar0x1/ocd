@@ -1277,7 +1277,8 @@ fn v2_4_5_experimental_flag_keys() {
 /// after `codemode_vm`; the removed `litellm`, `identities` and `mcp_skills` (their features are on in every build)
 /// are dropped without a word, like any unknown key; a non-boolean new flag is dropped with a diagnostic. (2.6.4's
 /// `identity_status`, `codemode_wait` and `idle_compaction` are gone again in 2.6.7: see
-/// [`v2_6_7_experimental_flag_keys`]; its `no_project` is gone in 2.7.0: see [`v2_7_0_experimental_flag_keys`].)
+/// [`v2_6_7_experimental_flag_keys`]; its `no_project`, `subagent_join` and `codemode_shell_timeout` are gone in 2.7.0: see
+/// [`v2_7_0_experimental_flag_keys`].)
 #[test]
 fn v2_6_4_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1287,7 +1288,7 @@ fn v2_6_4_experimental_flag_keys() {
         "media_blob": true, "env_secrets": false,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"subagent_join":true,"codemode_shell_timeout":false,"portkey":true,"bifrost":false,"sidebar_multi_select":true}"#;
+    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"portkey":true,"bifrost":false,"sidebar_multi_select":true}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
@@ -1295,7 +1296,7 @@ fn v2_6_4_experimental_flag_keys() {
     assert_eq!(
         ["session_asset", "codemode_wait", "subagent_join", "codemode_shell_timeout", "idle_compaction", "portkey"]
             .map(|k| experimental.flag(k)),
-        [Some(false), None, Some(true), Some(false), None, Some(true)]
+        [Some(false), None, None, None, None, Some(true)]
     );
     assert_eq!(
         ["bifrost", "identity_status", "no_project", "sidebar_multi_select"].map(|k| experimental.flag(k)),
@@ -1310,9 +1311,8 @@ fn v2_6_4_experimental_flag_keys() {
 
 /// 2.7.0's `tool_updates` and `side_threads` are `experimental` booleans in registry order (`tool_updates` after
 /// `model_speeds`, `side_threads` after `sidebar_multi_select`); the removed `no_project` and the graduated
-/// `compaction_jobs` and `opencode_api` are dropped without a word, like any unknown key, whatever their value; a
-/// non-boolean new flag is dropped with a diagnostic. (`subagent_join` and `codemode_shell_timeout`, which 2.7.0
-/// graduates too, are still keys here until their batch removes them.)
+/// `subagent_join`, `codemode_shell_timeout`, `compaction_jobs` and `opencode_api` are dropped without a word, like any
+/// unknown key, whatever their value; a non-boolean new flag is dropped with a diagnostic.
 #[test]
 fn v2_7_0_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1334,12 +1334,14 @@ fn v2_7_0_experimental_flag_keys() {
     assert!(d.is_empty(), "{d:?}");
     assert_eq!(encoded["experimental"], json!({ "portkey": true }));
 
-    // `compaction_jobs` graduated: `true`, `false` and a value of the wrong type all go without a diagnostic.
-    for value in [json!(true), json!(false), json!("yes"), json!(1)] {
-        let (encoded, d) = normalized(json!({ "experimental": { "compaction_jobs": value, "portkey": true } }));
-        assert!(d.is_empty(), "{d:?}");
-        assert_eq!(encoded["experimental"], json!({ "portkey": true }));
-        assert_eq!(Info::decode(&encoded).unwrap().experimental.unwrap().flag("compaction_jobs"), None);
+    // The graduated flags: `true`, `false` and a value of the wrong type all go without a diagnostic.
+    for key in ["compaction_jobs", "subagent_join", "codemode_shell_timeout"] {
+        for value in [json!(true), json!(false), json!("yes"), json!(1)] {
+            let (encoded, d) = normalized(json!({ "experimental": { key: value, "portkey": true } }));
+            assert!(d.is_empty(), "{key}: {d:?}");
+            assert_eq!(encoded["experimental"], json!({ "portkey": true }));
+            assert_eq!(Info::decode(&encoded).unwrap().experimental.unwrap().flag(key), None);
+        }
     }
 
     let (encoded, d) = normalized(json!({ "experimental": { "tool_updates": "yes", "side_threads": 1, "portkey": true } }));

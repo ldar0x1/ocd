@@ -25,11 +25,10 @@
 //! 2.7.0 adds `tool_updates` and `side_threads`, removes `no_project` with scratch sessions, and reads each flag from
 //! the highest-priority document that sets that key (#75956) instead of from the one document every other
 //! `experimental` setting comes from. It also graduates `subagent_join`, `codemode_shell_timeout`, `opencode_api`,
-//! `compaction_jobs` and `litellm_gateways`. `opencode_api` (Code Mode's `fetch("opencode:///api/...")`, now under
-//! the `opencode_api` permission), `compaction_jobs` (checkpoints always list the session's subagents and background
-//! jobs) and `litellm_gateways` (every provider with `canonical: "litellm"` is a gateway) are gone from here; the
-//! other two keys stay, with 2.6.7's texts and positions, until the batch that makes their behaviour unconditional
-//! removes them (see docs/UPGRADE-2.7.0.md).
+//! `compaction_jobs` and `litellm_gateways`, whose behaviour is the only one since: a subagent reports once its own work
+//! has joined, `tools.shell` takes a `timeout` and `persistent`, Code Mode's `fetch("opencode:///api/...")` is there
+//! under the `opencode_api` permission, checkpoints always list the session's subagents and background jobs, and every
+//! provider with `canonical: "litellm"` is a gateway.
 
 use indexmap::IndexMap;
 
@@ -69,16 +68,8 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     ("full_codemode", "Enable the full Code Mode work in progress."),
     (
-        "subagent_join",
-        "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports.",
-    ),
-    (
         "codemode_repl",
         "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode.",
-    ),
-    (
-        "codemode_shell_timeout",
-        "Give the shell tool in Code Mode a `timeout` (default 10 minutes, max 2 hours) that stops the command and returns its output so far with `timedOut: true`, instead of letting it run until it exits.",
     ),
     (
         "codemode_agents",
@@ -292,9 +283,7 @@ mod tests {
                 "model_speeds",
                 "tool_updates",
                 "full_codemode",
-                "subagent_join",
                 "codemode_repl",
-                "codemode_shell_timeout",
                 "codemode_agents",
                 "machines",
                 "home_memory",
@@ -310,45 +299,19 @@ mod tests {
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        // 2.7.0's registry has 22 keys. This one has 24 while two of the five flags 2.7.0 graduates (`subagent_join`,
-        // `codemode_shell_timeout`) wait for the batch that makes their behaviour unconditional (`opencode_api`,
-        // `compaction_jobs` and `litellm_gateways` are gone); without them the keys and their order are 2.7.0's.
-        assert_eq!(REGISTRY.len(), 24);
-        let graduating = ["subagent_join", "codemode_shell_timeout"];
-        assert_eq!(
-            REGISTRY.iter().map(|(k, _)| *k).filter(|k| !graduating.contains(k)).collect::<Vec<_>>(),
-            [
-                "todo",
-                "media_blob",
-                "session_asset",
-                "artifacts",
-                "console_watches",
-                "model_promotions",
-                "model_speeds",
-                "tool_updates",
-                "full_codemode",
-                "codemode_repl",
-                "codemode_agents",
-                "machines",
-                "home_memory",
-                "project_overlay",
-                "sqlite_fts",
-                "portkey",
-                "bifrost",
-                "browser_stream_tunnel",
-                "rich_media",
-                "mcp_apps",
-                "sidebar_multi_select",
-                "side_threads"
-            ]
-        );
-        // 2.7.0 removes `no_project` with scratch sessions and graduates `opencode_api` and `compaction_jobs`; 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
+        // 2.7.0's count; the texts are checked against its source in `registry_is_2_7_0s`.
+        assert_eq!(REGISTRY.len(), 22);
+        // 2.7.0 removes `no_project` with scratch sessions and graduates `subagent_join`, `codemode_shell_timeout`,
+        // `opencode_api`, `compaction_jobs` and `litellm_gateways`; 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
         // `identity_status` (its behaviour is the default); 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
         // `gateway_discovery`, `go_onboarding` and `session_tools` came and went between 2.5.1 and 2.6.4); 2.5.1 retires
         // `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its
         // behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules`
         // alias; 2.3.1 retired `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
         let gone = [
+            "subagent_join",
+            "codemode_shell_timeout",
+            "litellm_gateways",
             "opencode_api",
             "no_project",
             "compaction_jobs",
@@ -374,9 +337,17 @@ mod tests {
         for gone in gone {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["opencode_api", "no_project", "compaction_jobs", "codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["subagent_join", "codemode_shell_timeout", "litellm_gateways", "opencode_api", "no_project", "compaction_jobs", "codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
+    }
+
+    /// The keys, their order and every text are 2.7.0's (`ConfigFlag.registry`, dumped from its source).
+    #[test]
+    fn registry_is_2_7_0s() {
+        let upstream: Vec<(String, String)> = serde_json::from_str(include_str!("../tests/fixtures/flags-2.7.0.json")).unwrap();
+        let ours: Vec<(String, String)> = REGISTRY.iter().map(|(key, text)| (key.to_string(), text.to_string())).collect();
+        assert_eq!(ours, upstream);
     }
 
     /// `ConfigExperimental.Info`'s annotations: opt-in-only and local-only flags keep the registry's text.
@@ -427,21 +398,15 @@ mod tests {
             "browser_stream_tunnel",
             "model_promotions",
             "session_asset",
-            "subagent_join",
-            "codemode_shell_timeout",
             "portkey",
             "bifrost",
             "sidebar_multi_select",
         ] {
             assert!(schema_description(key).unwrap().ends_with(" Defaults to on in local and dev builds and off in releases."), "{key}");
         }
-        // 2.6.7: `identity_status` has graduated; `codemode_wait`,
-        // `idle_compaction` and `env_secrets` are gone; `subagent_join` no longer mentions the wait tool.
-        assert_eq!(
-            schema_description("subagent_join").unwrap(),
-            "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports. Defaults to on in local and dev builds and off in releases."
-        );
-        for key in ["litellm", "identities", "mcp_skills", "identity_status", "codemode_wait", "idle_compaction", "env_secrets", "compaction_jobs", "litellm_gateways"] {
+        // 2.6.7: `identity_status` has graduated; `codemode_wait`, `idle_compaction` and `env_secrets` are gone. 2.7.0
+        // graduates five more.
+        for key in ["litellm", "identities", "mcp_skills", "identity_status", "codemode_wait", "idle_compaction", "env_secrets", "compaction_jobs", "litellm_gateways", "subagent_join", "codemode_shell_timeout"] {
             assert_eq!(schema_description(key), None, "{key}");
         }
         assert_eq!(schema_description("mcp_events"), None);
@@ -499,8 +464,6 @@ mod tests {
             "mcp_apps",
             "codemode_repl",
             "session_asset",
-            "subagent_join",
-            "codemode_shell_timeout",
             "portkey",
             "bifrost",
             "sidebar_multi_select",
@@ -516,10 +479,10 @@ mod tests {
 
     /// `flag.test.ts` "%s defaults to on in local and dev builds, off in releases, and follows overrides and
     /// wildcards" (2.5.1 adds `codemode_repl` and `mcp_apps`; 2.7.0 lists `codemode_agents` where 2.6.4 had
-    /// `subagent_join`, which stays here while it is still a flag; 2.7.0's two new flags behave the same).
+    /// `subagent_join`; 2.7.0's two new flags behave the same).
     #[test]
     fn ordinary_flags_follow_build_defaults_overrides_and_wildcards() {
-        for key in ["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps", "codemode_agents", "subagent_join", "tool_updates", "side_threads"] {
+        for key in ["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps", "codemode_agents", "tool_updates", "side_threads"] {
             assert_eq!(get(&[], "local", None, key), (true, "default"));
             assert_eq!(get(&[], "dev", None, key), (true, "default"));
             assert_eq!(get(&[], "latest", None, key), (false, "default"));

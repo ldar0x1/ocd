@@ -9,13 +9,10 @@
 //! - `llm(prompt, { schema, system, model, label, retries })` is one model call without tools or history, on the
 //!   model's `low` variant unless one is named, asked again up to 3 times while its answer misses the schema.
 //! - After a usage or rate limit no new call starts in that script.
-//! - With `full_codemode` too, an `agent()` wait lets its child take its own background scripts' notices before it
-//!   reads the reply (2.4.6).
-//! - With `subagent_join` (2.6.4, #71470) an `agent()` wait and a worker's `ask()` join the work the child owns
-//!   (unacknowledged background jobs other than persistent shells, pending prompts and active descendants in its
-//!   subtree) before reading anything, with no round cap; the reply is the final text of every turn since the
-//!   attempt's own task prompt (or since the ask); the task no longer tells the child to wait for its background work;
-//!   and a worker's `stop()` stops everything the worker owns.
+//! - An `agent()` wait and a worker's `ask()` join the work the child owns (unacknowledged background jobs other than
+//!   persistent shells, pending prompts and active descendants in its subtree) before reading anything, with no round
+//!   cap; the reply is the final text of every turn since the attempt's own task prompt (or since the ask); and a
+//!   worker's `stop()` stops everything the worker owns (2.6.4, #71470; for everyone since 2.7.0, #75744).
 //!
 //! ocd keeps no interpreter snapshots, so a script never resumes after a restart: an `agent()` child whose script
 //! is gone is released and closed at boot, like a worker.
@@ -320,9 +317,15 @@ fn follow_up_structured(message: &str) -> String {
     )
 }
 
-/// The task an `agent()` child or a worker's first turn gets. With `subagent_join` (2.6.4, #71470) the script itself
-/// waits for the child's owned work, so the line telling the child to wait for its background work goes.
-pub fn frame(prompt: &str, structured: bool, subagent_join: bool) -> String {
+/// The task an `agent()` child or a worker's first turn gets. The script itself waits for the work the child owns
+/// (2.6.4, #71470).
+pub fn frame(prompt: &str, structured: bool) -> String {
+    frame_with(prompt, structured, false)
+}
+
+/// [`frame`]; `legacy` has the line that told a child to wait for its own background work, as releases before 2.7.0
+/// sent it (without `subagent_join`): a call those started may resume with it in the child's history.
+fn frame_with(prompt: &str, structured: bool, legacy: bool) -> String {
     let last = if structured {
         format!("- When you are done, call the `{OUTPUT_TOOL}` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply.")
     } else {
@@ -332,7 +335,7 @@ pub fn frame(prompt: &str, structured: bool, subagent_join: bool) -> String {
         "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.",
         "- Do the task below, and only that task.",
     ];
-    if !subagent_join {
+    if legacy {
         lines.push("- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.");
     }
     lines.extend([last.as_str(), "", "Task:", prompt]);
@@ -478,10 +481,6 @@ fn recorded_output(app: &App, session_id: &str, output: &Output, after_id: Optio
     None
 }
 
-fn assistant_text(a: &oc_schema::message::Assistant) -> String {
-    crate::job::subagent_text(Some(&Message::Assistant(Box::new(a.clone()))))
-}
-
 fn assistant_error(session_id: &str, a: &oc_schema::message::Assistant) -> Option<CallError> {
     let error = a.error.as_ref()?;
     Some(CallError { message: format!("{} (session {session_id})", error.message), limit: is_limit(&error.kind) })
@@ -534,41 +533,8 @@ fn aborted(a: &oc_schema::message::Assistant) -> bool {
     a.error.as_ref().is_some_and(|error| error.kind == "aborted")
 }
 
-/// Rounds an `agent()` wait allows its child to take its own script notices before giving up (`BACKGROUND_ROUNDS`).
-const BACKGROUND_ROUNDS: usize = 100;
-
-/// `awaitScripts` (2.4.6, #68385, #68401): a child can end its turn while its own Code Mode script still runs in the
-/// background. The script's notice is a later turn that wakes the child, so wait for it and resume the child again
-/// before reading its reply; closing the child first would cancel the script and report the interim text. A settled
-/// script is no longer in the job table while its delivery admits the notice, so this waits on the delivery.
-async fn await_scripts(app: &Arc<App>, child: &str) -> Option<CallError> {
-    let mut turn = 0;
-    while turn < BACKGROUND_ROUNDS {
-        if crate::codemode_job::wait_background(child).await {
-            continue;
-        }
-        // A wake may already have started the child's next turn, which promotes the notice and leaves none in the
-        // inbox while it still runs. Wait for that turn before reading the reply.
-        if app.coordinator().is_active(child) {
-            app.coordinator().await_idle(child).await;
-            continue;
-        }
-        let notice = crate::inbox::list(&app.bus, child).unwrap_or_default().iter().any(|item| {
-            item.kind == "synthetic" && item.payload.pointer("/metadata/source").and_then(Value::as_str) == Some("codemode")
-        });
-        if !notice {
-            return None;
-        }
-        turn += 1;
-        if let Err(error) = resume_child(app, child).await {
-            return Some(error);
-        }
-    }
-    None
-}
-
 // ------------------------------------------------------------------------------------------------------------------
-// `subagent_join` (2.6.4, #71470): an `agent()` child or a worker's ask waits for the work it owns.
+// An `agent()` child or a worker's ask waits for the work it owns (2.6.4, #71470; for everyone since 2.7.0, #75744).
 
 /// Where an attempt's or an ask's turns start: the sequence of its task prompt (or of the child's history before the
 /// ask) and the assistant message before it.
@@ -831,9 +797,6 @@ pub fn stop_tree<'a>(app: &'a App, session: &'a str) -> BoxFuture<'a, ()> {
 pub struct Setup {
     pub app: Arc<App>,
     pub engine: Weak<crate::runner::Engine>,
-    /// `full_codemode` at the location: only then does a script outlive its session's turn as a background job, so an
-    /// `agent()` wait also waits for its child's own scripts.
-    pub full_codemode: bool,
 }
 
 /// A run's limit state: once a call hits a usage or rate limit, no more start (`RunState`).
@@ -1116,83 +1079,21 @@ impl Run {
             })
             .await
             .map_err(|e| fail(e.to_string()))?;
-        admit(app, &id, &frame(&input.prompt, input.output.is_some(), self.join()), true).await?;
+        admit(app, &id, &frame(&input.prompt, input.output.is_some()), true).await?;
         Ok(id)
-    }
-
-    /// `subagent_join` at the script's location.
-    fn join(&self) -> bool {
-        self.ctx.config.subagent_join
     }
 
     /// `agent.wait`: reads the child's result from its history, retrying the task in the same child while retries
     /// remain. Every attempt sends exactly one task prompt, so their count is the attempt budget for errors and schema
-    /// misses alike.
+    /// misses alike. Each attempt reads after its own task prompt, waits for the work the child owns before reading
+    /// anything (only a succeeded turn waits: a failed one rejects at once), and answers with the final text of every
+    /// turn since its task, or the value recorded since then.
     async fn wait_agent(&self, child: &str, input: &AgentInput) -> Result<Value, CallError> {
-        if self.join() {
-            return self.wait_agent_joined(child, input).await;
-        }
-        let app = &self.setup.app;
-        let task = frame(&input.prompt, input.output.is_some(), false);
-        let retries = input.retries as usize;
-        let task_prompts = || user_texts(app, child).iter().filter(|t| **t == task).count();
-        loop {
-            let resumed = resume_child(app, child).await;
-            let background = if self.setup.full_codemode { await_scripts(app, child).await } else { None };
-            let last = last_assistant(app, child);
-            // An aborted turn rejects this call rather than retrying (`failedTurn`, 2.6.4 #71173).
-            let retry = |error: CallError, aborted: bool| -> Result<(), CallError> {
-                if aborted || error.limit || task_prompts() > retries { Err(error) } else { Ok(()) }
-            };
-            if let Some(error) = last.as_ref().and_then(|l| assistant_error(child, l)) {
-                retry(error, last.as_ref().is_some_and(aborted))?;
-                admit(app, child, &task, true).await?;
-                continue;
-            }
-            resumed?;
-            if let Some(error) = background {
-                return Err(error);
-            }
-            let Some(output) = &input.output else {
-                return Ok(Value::String(last.as_ref().map(assistant_text).unwrap_or_default()));
-            };
-            if let Some(value) = recorded_output(app, child, output, None) {
-                return Ok(value);
-            }
-            // One reminder per attempt: a model that answered in text usually calls the tool when told.
-            if last_user_text(app, child).as_deref() != Some(REMINDER) {
-                admit(app, child, REMINDER, true).await?;
-                let reminder = resume_child(app, child).await;
-                if let Some(value) = recorded_output(app, child, output, None) {
-                    return Ok(value);
-                }
-                if let Err(failure) = reminder {
-                    let last = last_assistant(app, child);
-                    if let Some(error) = last.as_ref().and_then(|l| assistant_error(child, l)) {
-                        retry(error, last.as_ref().is_some_and(aborted))?;
-                        admit(app, child, &task, true).await?;
-                        continue;
-                    }
-                    return Err(failure);
-                }
-            }
-            // A schema miss is a failed attempt too.
-            if task_prompts() > retries {
-                return Err(fail(format!("The agent finished without returning a result that matches the schema (session {child}).")));
-            }
-            admit(app, child, &task, true).await?;
-        }
-    }
-
-    /// `agent.wait` under `subagent_join` (2.6.4, #71470): each attempt reads after its own task prompt, waits for the
-    /// work the child owns before reading anything (only a succeeded turn waits: a failed one rejects at once), and
-    /// answers with the final text of every turn since its task, or the value recorded since then.
-    async fn wait_agent_joined(&self, child: &str, input: &AgentInput) -> Result<Value, CallError> {
         let app = &self.setup.app;
         let structured = input.output.is_some();
-        let task = frame(&input.prompt, structured, true);
-        // A task sent before the flag changed still counts as one.
-        let variants = [frame(&input.prompt, structured, false), task.clone()];
+        let task = frame(&input.prompt, structured);
+        // A task an older version sent still counts as one.
+        let variants = [task.clone(), frame_with(&input.prompt, structured, true)];
         let is_task = |text: &str| variants.iter().any(|v| v == text);
         let retries = input.retries as usize;
         let task_prompts = || user_texts(app, child).iter().filter(|t| is_task(t)).count();
@@ -1292,7 +1193,7 @@ impl Run {
             .await
             .map_err(|e| fail(e.to_string()))?;
         open_worker(&id);
-        let worker = Worker::spawn(app, id, self.limits.clone(), self.join());
+        let worker = Worker::spawn(app, id, self.limits.clone());
         // Closed with the script from here on.
         self.workers.lock().push(worker.clone());
         Ok(worker)
@@ -1417,15 +1318,13 @@ pub struct Worker {
     tx: mpsc::UnboundedSender<Command>,
     exited: watch::Receiver<bool>,
     limits: Arc<Limits>,
-    /// `subagent_join` at the script's location: an ask waits for the work the worker owns.
-    join: bool,
 }
 
 impl Worker {
-    fn spawn(app: Arc<App>, id: String, limits: Arc<Limits>, join: bool) -> Arc<Worker> {
+    fn spawn(app: Arc<App>, id: String, limits: Arc<Limits>) -> Arc<Worker> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (exited_tx, exited) = watch::channel(false);
-        let worker = Arc::new(Worker { id, app, state: Mutex::new(WorkerState::default()), tx, exited, limits, join });
+        let worker = Arc::new(Worker { id, app, state: Mutex::new(WorkerState::default()), tx, exited, limits });
         let looped = worker.clone();
         tokio::spawn(async move {
             looped.run(rx).await;
@@ -1492,16 +1391,8 @@ impl Worker {
     }
 
     async fn on_stop(&self) {
-        // Under `subagent_join` a stop also stops the work earlier asks left running, persistent shells included, so
-        // the next ask starts clean.
-        if self.join {
-            stop_tree(&self.app, &self.id).await;
-            return;
-        }
-        cancel_pending_inbox(&self.app, &self.id).await;
-        self.app.stop_execution(&self.id, crate::coordinator::Reason::User).await;
-        self.app.coordinator().await_idle(&self.id).await;
-        cancel_pending_inbox(&self.app, &self.id).await;
+        // The work earlier asks left running stops too, persistent shells included, so the next ask starts clean.
+        stop_tree(&self.app, &self.id).await;
     }
 
     async fn on_close(&self) {
@@ -1549,48 +1440,37 @@ impl Worker {
     }
 
     async fn run_ask(&self, input: Arc<AskInput>) -> Result<Value, CallError> {
-        // Under `subagent_join` the ask's turns are read after the worker's history as it stood before the ask.
-        let join_seq = if self.join { latest_sequence(&self.app, &self.id) } else { None };
+        // The ask's turns are read after the worker's history as it stood before the ask.
+        let join_seq = latest_sequence(&self.app, &self.id);
         let ask_after = last_assistant(&self.app, &self.id).map(|a| a.id);
         let cursor = Cursor { after_id: ask_after.clone(), after_seq: join_seq };
         let first_turn = user_texts(&self.app, &self.id).is_empty();
         let text = if first_turn {
-            frame(&input.message, input.output.is_some(), self.join)
+            frame(&input.message, input.output.is_some())
         } else if input.output.is_none() {
             input.message.clone()
         } else {
             follow_up_structured(&input.message)
         };
         let Some(output) = &input.output else {
-            let last = self.drain_turn(&text).await?;
-            if self.join {
-                self.join_quiescence(&cursor, ask_after.as_deref()).await?;
-                return Ok(joined_text(&self.app, &self.id, Some(&cursor)));
-            }
-            return Ok(Value::String(match last {
-                Some(last) if Some(&last.id) != ask_after.as_ref() => assistant_text(&last),
-                _ => String::new(),
-            }));
+            self.drain_turn(&text).await?;
+            self.join_quiescence(&cursor, ask_after.as_deref()).await?;
+            return Ok(joined_text(&self.app, &self.id, Some(&cursor)));
         };
         if self.is_closing() {
             return Err(self.closed_error());
         }
         self.set_marker(Some(output), false);
         let result = async {
-            self.drain_turn(&text).await?;
-            if self.join {
+            // One reminder: a model that answered in text usually calls the tool when told.
+            for prompt in [text.as_str(), REMINDER] {
+                self.drain_turn(prompt).await?;
                 self.join_quiescence(&cursor, ask_after.as_deref()).await?;
+                if let Some(value) = recorded_output(&self.app, &self.id, output, ask_after.as_deref()) {
+                    return Ok(value);
+                }
             }
-            if let Some(value) = recorded_output(&self.app, &self.id, output, ask_after.as_deref()) {
-                return Ok(value);
-            }
-            self.drain_turn(REMINDER).await?;
-            if self.join {
-                self.join_quiescence(&cursor, ask_after.as_deref()).await?;
-            }
-            recorded_output(&self.app, &self.id, output, ask_after.as_deref()).ok_or_else(|| {
-                fail(format!("The agent finished without returning a result that matches the schema (session {}).", self.id))
-            })
+            Err(fail(format!("The agent finished without returning a result that matches the schema (session {}).", self.id)))
         }
         .await;
         if !self.is_closing() {
@@ -2044,15 +1924,18 @@ mod tests {
         assert_eq!(title("  first line\nsecond"), "first line");
         let long = "y".repeat(61);
         assert_eq!(title(&long), format!("{}…", "y".repeat(59)));
-        assert!(frame("do it", true, false).ends_with("Task:\ndo it"));
-        assert!(frame("do it", false, false).contains("If asked for JSON, reply with only the JSON"));
-        // codemode-agents-e2e.test.ts (2.6.4, #71470) "frame() wording keeps flag-off guidance and drops wait guidance".
+        assert!(frame("do it", true).ends_with("Task:\ndo it"));
+        assert!(frame("do it", false).contains("If asked for JSON, reply with only the JSON"));
+        // codemode-agents-e2e.test.ts "frame() wording leaves waiting to the joined call" (2.7.0); the older text, whose
+        // task a resumed call may find, differs by that one line.
         let wait = "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.\n";
-        assert!(frame("do it", false, false).contains(wait));
-        let joined = frame("do it", false, true);
-        assert!(!joined.contains("wait for it before finishing") && !joined.contains("Anything still running when the worker closes is stopped"));
-        assert_eq!(joined, frame("do it", false, false).replace(wait, ""));
-        assert_eq!(frame("do it", true, true), frame("do it", true, false).replace(wait, ""));
+        for structured in [false, true] {
+            let text = frame("do it", structured);
+            assert!(!text.contains("wait for it before finishing") && !text.contains("Anything still running when the worker closes is stopped"));
+            let legacy = frame_with("do it", structured, true);
+            assert!(legacy.contains(wait));
+            assert_eq!(legacy.replace(wait, ""), text);
+        }
     }
 
     /// `readInitial` (no `previous`) or `readUpdate`: the values stored after reading `source`, and the text rendered.

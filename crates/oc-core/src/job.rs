@@ -1283,20 +1283,8 @@ pub fn list_background(jobs: Vec<ListedJob>, filter: &ListFilter, parent: impl F
     items.filter(|item| descends(item.session_id())).collect()
 }
 
-const STILL_RUNNING: &str = "\n\nBackground work still running:\n";
-
 fn clean(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `SubagentCompletion.formatBody`: the report body, then the background work still running for the child or its
-/// descendants (`SessionBackground.outstanding` items), each from another session marked with it.
-pub fn format_body(body: &str, child_session_id: &str, background: &[Value]) -> String {
-    if background.is_empty() {
-        return body.to_string();
-    }
-    let lines: Vec<String> = background.iter().map(|item| background_line(item, child_session_id)).collect();
-    format!("{body}{STILL_RUNNING}{}", lines.join("\n"))
 }
 
 /// `SubagentCompletion.line`: one running background item as a list line, naming the session it runs in when that
@@ -1324,10 +1312,8 @@ pub struct SubagentNotice {
     pub metadata: serde_json::Map<String, Value>,
 }
 
-/// `SubagentCompletion.deliver`'s notice for a finished period (`None` while running). The body is formatted from the
-/// recovery's `outstanding` snapshot, and the model-facing tag says `running` for a completed report with work still
-/// outstanding; the metadata keeps the real status. Older rows lack the snapshot and replay their recorded status
-/// with their full body (2.3.1, #64026).
+/// `SubagentCompletion.deliver`'s notice for a finished period (`None` while running): the report's status and body. An
+/// older row's snapshot of the work still running (`outstanding`) is ignored (2.7.0, #75744).
 pub fn subagent_notice(
     status: JobStatus,
     output: Option<String>,
@@ -1335,20 +1321,7 @@ pub fn subagent_notice(
     notification_id: Option<String>,
     recovery: &JobRecovery,
 ) -> Option<SubagentNotice> {
-    subagent_notice_with(status, output, error, notification_id, recovery, false)
-}
-
-/// [`subagent_notice`]; with `join` (`subagent_join`, 2.6.4 #71464) a report lists nothing, ever: no still-running
-/// list and no `state="running"`, whatever snapshot the row recorded.
-pub fn subagent_notice_with(
-    status: JobStatus,
-    output: Option<String>,
-    error: Option<String>,
-    notification_id: Option<String>,
-    recovery: &JobRecovery,
-    join: bool,
-) -> Option<SubagentNotice> {
-    let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, outstanding, .. } = recovery else { return None };
+    let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, .. } = recovery else { return None };
     if status == JobStatus::Running {
         return None;
     }
@@ -1357,9 +1330,6 @@ pub fn subagent_notice_with(
         JobStatus::Error => error.unwrap_or_else(|| "Subagent failed".into()),
         _ => output.or(error).unwrap_or_else(|| "Subagent cancelled".into()),
     };
-    let outstanding = if join { &[][..] } else { outstanding.as_deref().unwrap_or_default() };
-    let state = if status == JobStatus::Completed && !outstanding.is_empty() { "running" } else { status.as_str() };
-    let body = format_body(&body, child_session_id, outstanding);
     let mut metadata = serde_json::Map::new();
     metadata.insert("source".into(), "subagent".into());
     metadata.insert("childID".into(), child_session_id.clone().into());
@@ -1369,7 +1339,7 @@ pub fn subagent_notice_with(
         id: notification_id,
         session_id: parent_session_id.clone(),
         text: oc_tools::background_result::render(
-            &format!("kind=\"subagent\" sessionID=\"{child_session_id}\" state=\"{state}\" description=\"{description}\""),
+            &format!("kind=\"subagent\" sessionID=\"{child_session_id}\" state=\"{}\" description=\"{description}\"", status.as_str()),
             &body,
         ),
         description: description.clone(),
@@ -1387,20 +1357,7 @@ pub async fn deliver_subagent(
     notification_id: Option<String>,
     recovery: &JobRecovery,
 ) -> Result<(), crate::session::SessionError> {
-    deliver_subagent_with(app, status, output, error, notification_id, recovery, false).await
-}
-
-/// [`deliver_subagent`], with `join` as [`subagent_notice_with`] takes it.
-pub async fn deliver_subagent_with(
-    app: &crate::app::App,
-    status: JobStatus,
-    output: Option<String>,
-    error: Option<String>,
-    notification_id: Option<String>,
-    recovery: &JobRecovery,
-    join: bool,
-) -> Result<(), crate::session::SessionError> {
-    let Some(notice) = subagent_notice_with(status, output, error, notification_id.clone(), recovery, join) else { return Ok(()) };
+    let Some(notice) = subagent_notice(status, output, error, notification_id.clone(), recovery) else { return Ok(()) };
     app.sessions.synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None, true).await?;
     if let Some(n) = &notification_id {
         app.jobs.complete_background(n);
@@ -1494,7 +1451,7 @@ pub fn outstanding_from(app: &crate::app::App, running: Vec<JobRecovery>, sessio
 /// `SubagentJob.start`: a background job named after the child whose run is the child's execution
 /// (`execution.resume`). The busy period's settled hook owns the report. Only an explicit caller cancel interrupts
 /// the child; anything else leaves it resumable. `continued`: restart recovery continues the child's interrupted
-/// turn, so prompts queued in it wait for that turn to end (#67880). With `subagent_join` a held report keeps the job
+/// turn, so prompts queued in it wait for that turn to end (#67880). A held report keeps the job
 /// running across idle turns until it is acknowledged or cancelled, and cancelling it idle stops its tree.
 pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notification_id: Option<String>, continued: bool) -> JobInfo {
     let JobRecovery::Subagent { child_session_id, description, .. } = &recovery else {
@@ -1700,11 +1657,9 @@ mod completion_tests {
         }
     }
 
-    /// subagent-completion.test.ts "leaves the report body unchanged when no background work runs" and "formats
-    /// shell, image, and subagent items with descendant session context" (2.3.0).
+    /// The item lines the checkpoints and the goal prompts list running work with, a descendant's item naming its session.
     #[test]
-    fn format_body_lists_running_work() {
-        assert_eq!(format_body("Report body", "ses_child", &[]), "Report body");
+    fn background_lines_name_other_sessions() {
         let items = [
             json!({"kind": "shell", "sessionID": "ses_child", "shellID": "shell_1", "command": "bun test\n  --watch"}),
             json!({"kind": "shell", "sessionID": "ses_grandchild", "shellID": "shell_2", "command": "  echo   hi  "}),
@@ -1715,11 +1670,8 @@ mod completion_tests {
             json!({"kind": "codemode", "sessionID": "ses_grandchild", "jobID": "cm_2"}),
         ];
         assert_eq!(
-            format_body("Report body", "ses_child", &items),
+            items.iter().map(|item| background_line(item, "ses_child")).collect::<Vec<_>>(),
             [
-                "Report body",
-                "",
-                "Background work still running:",
                 "- shell (shell_1): bun test --watch",
                 "- shell (shell_2, in ses_grandchild): echo hi",
                 "- image (openai/gpt-image-1): /tmp/chart.png",
@@ -1728,19 +1680,18 @@ mod completion_tests {
                 "- Code Mode script (cm_1)",
                 "- Code Mode script (cm_2, in ses_grandchild)",
             ]
-            .join("\n")
         );
     }
 
-    /// "labels a completed report with pending background work as running, only in the model text" and "preserves a
-    /// pre-formatted cancelled body so restart replay keeps running-work context".
+    /// subagent-completion.test.ts "ignores a recorded outstanding snapshot when delivering a report", "delivers final
+    /// statuses and acknowledges only their notifications" (2.7.0) and "preserves a pre-formatted cancelled body".
     #[test]
     fn notice_state_and_body() {
         let r = recovery();
         let text = |status, output: Option<&str>, error: Option<&str>| {
             subagent_notice(status, output.map(str::to_string), error.map(str::to_string), None, &r).map(|n| n.text)
         };
-        // 2.3.1 (#64026): the state and the still-running list come from the outstanding-work snapshot.
+        // A row 2.3.1 to 2.6.7 wrote may hold a snapshot of the work still running: it changes nothing.
         let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, .. } = r.clone() else { unreachable!() };
         let snapshot = JobRecovery::Subagent {
             outstanding: Some(vec![json!({"kind": "shell", "sessionID": child_session_id, "shellID": "shell_1", "command": "bun test"})]),
@@ -1750,13 +1701,13 @@ mod completion_tests {
             agent,
             description,
         };
-        let running = subagent_notice(JobStatus::Completed, Some("All green".into()), None, Some("msg_n".into()), &snapshot).unwrap();
+        let recorded = subagent_notice(JobStatus::Completed, Some("All green".into()), None, Some("msg_n".into()), &snapshot).unwrap();
         assert_eq!(
-            running.text,
-            "<background-result kind=\"subagent\" sessionID=\"ses_deliver_child\" state=\"running\" description=\"Deliver report\">\nAll green\n\nBackground work still running:\n- shell (shell_1): bun test\n</background-result>"
+            recorded.text,
+            "<background-result kind=\"subagent\" sessionID=\"ses_deliver_child\" state=\"completed\" description=\"Deliver report\">\nAll green\n</background-result>"
         );
-        assert_eq!(running.metadata["state"], "completed");
-        assert_eq!((running.id.as_deref(), running.session_id.as_str()), (Some("msg_n"), "ses_deliver_parent"));
+        assert_eq!(recorded.metadata["state"], "completed");
+        assert_eq!((recorded.id.as_deref(), recorded.session_id.as_str()), (Some("msg_n"), "ses_deliver_parent"));
         assert_eq!(text(JobStatus::Error, None, Some("boom")).unwrap(), "<background-result kind=\"subagent\" sessionID=\"ses_deliver_child\" state=\"error\" description=\"Deliver report\">\nboom\n</background-result>");
         assert_eq!(
             text(JobStatus::Cancelled, None, None).unwrap(),
@@ -1765,7 +1716,7 @@ mod completion_tests {
         // A running job has nothing to report.
         assert!(text(JobStatus::Running, None, None).is_none());
         assert_eq!(text(JobStatus::Completed, Some("All done"), None).unwrap(), "<background-result kind=\"subagent\" sessionID=\"ses_deliver_child\" state=\"completed\" description=\"Deliver report\">\nAll done\n</background-result>");
-        // An older row without the snapshot replays its recorded status and keeps its full body.
+        // A body an older version formatted itself is replayed as it is.
         let old = "All green\n\nBackground work still running:\n- shell (shell_1): bun test";
         assert_eq!(
             text(JobStatus::Completed, Some(old), None).unwrap(),

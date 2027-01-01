@@ -23,6 +23,8 @@ const DESCRIPTION: &str = "Cancel background work by the id from its <background
 enum Outcome {
     Cancelled,
     Finished,
+    /// A child with nothing running and no report on its way (2.7.0).
+    Idle,
     Missing,
 }
 
@@ -30,6 +32,7 @@ fn line(outcome: Outcome, id: &str) -> String {
     match outcome {
         Outcome::Cancelled => format!("Cancelled {id}."),
         Outcome::Finished => format!("{id} had already finished."),
+        Outcome::Idle => format!("{id} is already idle."),
         Outcome::Missing => format!("No running background work with id {id}."),
     }
 }
@@ -50,18 +53,19 @@ fn cancel_job(app: &App, id: &str) -> Outcome {
     if app.jobs.cancel_quiet(id) { Outcome::Cancelled } else { Outcome::Finished }
 }
 
-/// Whether the caller's inbox holds a subagent report from `child`, delivered after this call.
-fn reported(app: &App, caller: &str, child: &str) -> bool {
+/// `hasPendingReport`: whether the caller's inbox holds a report admitted already, whose metadata names `id` by `key`
+/// (a subagent's `childID`, a job's `jobID`): it is delivered after this call.
+fn reported(app: &App, caller: &str, key: &str, id: &str) -> bool {
     crate::inbox::list(&app.bus, caller)
         .unwrap_or_default()
         .iter()
-        .any(|item| item.kind == "synthetic" && item.payload["metadata"]["childID"].as_str() == Some(child))
+        .any(|item| item.kind == "synthetic" && item.payload["metadata"][key].as_str() == Some(id))
 }
 
 /// A subagent is a child session of the caller. Its job entry goes once it reports while its own work still runs, so
 /// it's found by session too. Stopping it stops its jobs and subagents, waits until they're idle, and keeps every
 /// report in the tree from reaching the caller.
-async fn stop_subagent(app: &App, caller: &str, id: &str, join: bool) -> Outcome {
+async fn stop_subagent(app: &App, caller: &str, id: &str) -> Outcome {
     let Ok(child) = app.sessions.get(id) else { return Outcome::Missing };
     if child.parent_id.as_deref() != Some(caller) {
         return Outcome::Missing;
@@ -73,17 +77,17 @@ async fn stop_subagent(app: &App, caller: &str, id: &str, join: bool) -> Outcome
         return Outcome::Missing;
     }
     let active: Vec<String> = app.coordinator.get().map(|c| c.active()).unwrap_or_default();
-    // With `subagent_join` a held child is busy while its job runs or prompts wait in its subtree (2.6.4).
+    // A held child is busy while its job runs or prompts wait in its subtree (2.6.4).
     let busy = active.contains(&child.id)
-        || (join && app.jobs.get(&child.id).is_some_and(|job| job.status == JobStatus::Running))
-        || (join && !crate::subagent_report::pending_inbox(app, &child.id).is_empty())
+        || app.jobs.get(&child.id).is_some_and(|job| job.status == JobStatus::Running)
+        || !crate::subagent_report::pending_inbox(app, &child.id).is_empty()
         || !crate::job::outstanding(app, &child.id, &active).is_empty();
     // Idle: either its report is still on the way, or nothing is coming, as when it was already cancelled.
     if !busy {
-        return if reported(app, caller, &child.id) { Outcome::Finished } else { Outcome::Missing };
+        return if reported(app, caller, "childID", &child.id) { Outcome::Finished } else { Outcome::Idle };
     }
     crate::codemode_agents::stop_tree(app, &child.id).await;
-    if reported(app, caller, &child.id) { Outcome::Finished } else { Outcome::Cancelled }
+    if reported(app, caller, "childID", &child.id) { Outcome::Finished } else { Outcome::Cancelled }
 }
 
 #[async_trait]
@@ -125,14 +129,22 @@ impl Tool for CancelTool {
         let mut lines = Vec::new();
         for id in ids.into_iter().filter(|id| seen.insert(id.clone())) {
             // Read per ID: an earlier ID's stop can take a while, and work finishes meanwhile.
-            let job = app
+            let owned: Vec<_> = app
                 .jobs
                 .background_jobs()
                 .into_iter()
-                .find(|job| job.id == id && job.session_id() == ctx.session_id && job.status == JobStatus::Running);
-            let outcome = match job {
-                Some(job) if job.kind() != "subagent" => cancel_job(&app, &id),
-                _ => stop_subagent(&app, &ctx.session_id, &id, ctx.config.subagent_join).await,
+                .filter(|job| job.id == id && job.session_id() == ctx.session_id && job.kind() != "subagent")
+                .collect();
+            let outcome = if owned.iter().any(|job| job.status == JobStatus::Running) {
+                cancel_job(&app, &id)
+            } else if owned.iter().any(|job| matches!(job.status, JobStatus::Completed | JobStatus::Error))
+                || reported(&app, &ctx.session_id, "jobID", &id)
+            {
+                // A settled job stays listed until its notice is admitted, which then waits in the caller's inbox. A
+                // cancelled one is never reported as finished (2.7.0).
+                Outcome::Finished
+            } else {
+                stop_subagent(&app, &ctx.session_id, &id).await
             };
             lines.push(line(outcome, &id));
         }
@@ -149,6 +161,7 @@ mod tests {
     fn lines() {
         assert_eq!(line(Outcome::Cancelled, "cm_1"), "Cancelled cm_1.");
         assert_eq!(line(Outcome::Finished, "cm_1"), "cm_1 had already finished.");
+        assert_eq!(line(Outcome::Idle, "ses_1"), "ses_1 is already idle.");
         assert_eq!(line(Outcome::Missing, "cm_1"), "No running background work with id cm_1.");
     }
 }

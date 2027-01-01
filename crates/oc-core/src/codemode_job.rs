@@ -210,7 +210,6 @@ pub fn resume(
     output: Output,
     execute: BoxFuture<'static, Exit>,
     worker: bool,
-    started: impl FnOnce(),
 ) {
     // Nobody waits on a resumed script's result but its job: the notice reads the job's output.
     let (result_tx, _) = tokio::sync::watch::channel::<Option<Exit>>(None);
@@ -228,7 +227,6 @@ pub fn resume(
         background: true,
         run,
     });
-    started();
     let Some(notification_id) = info.notification_id else { return };
     let delivery = Delivery::register(&session_id);
     tokio::spawn(async move {

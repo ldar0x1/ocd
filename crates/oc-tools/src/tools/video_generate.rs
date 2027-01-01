@@ -442,7 +442,7 @@ mod tests {
         }
         async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
             let model = self.session_provider.lock().clone().map(|p| oc_schema::ModelRef { id: "chat".into(), provider_id: p, variant: None });
-            Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model, directory: String::new() })
+            Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model, directory: String::new(), closed: false })
         }
         async fn video_start(&self, session_id: &str, request: Value, _name: Option<String>) -> Result<String, String> {
             assert_eq!(session_id, "ses_test");

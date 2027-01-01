@@ -50,7 +50,7 @@ pub struct App {
     pub search_build: Arc<crate::session_search::build::SearchBuild>,
     /// The `home_memory` maintenance tick.
     pub home_memory: crate::home_memory::HomeMemory,
-    /// Subagent reports per busy period, held across idle turns with `subagent_join` (2.6.4, #71464).
+    /// Subagent reports per busy period, held across idle turns (2.6.4, #71464).
     pub subagent_report: Arc<crate::subagent_report::SubagentReport>,
     /// Background summaries held per session (`compaction.background`). Here rather than with the runner so a stop
     /// reaches them for an idle session too (2.7.0, #76460).

@@ -505,8 +505,7 @@ fn run_titles_the_session_beside_its_first_step() {
     assert_eq!(common::text(&out.stdout).matches("Mock title").count(), 3, "{}", common::text(&out.stdout));
 }
 
-/// noninteractive.test.ts (2.6.4, #71445, #71528): with `subagent_join` on, a persistent shell the prompt started
-/// doesn't hold the run, which exits once the turn settles and cancels the shell quietly: no notice starts another
+/// noninteractive.test.ts (2.6.4, #71445, #71528): a persistent shell the prompt started doesn't hold the run, which exits once the turn settles and cancels the shell quietly: no notice starts another
 /// turn.
 #[cfg(unix)]
 #[test]
@@ -515,10 +514,6 @@ fn run_does_not_wait_on_a_persistent_shell() {
     let env = common::Env::new();
     let (provider, requests) = start_mock();
     write_config(&env, provider);
-    let path = env.path("work/opencode.json");
-    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    config["experimental"] = json!({"subagent_join": true});
-    std::fs::write(&path, config.to_string()).unwrap();
     let started = Instant::now();
     let out = env.run(&["run", "--standalone", "PERSISTENT_SHELL"]);
     assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));

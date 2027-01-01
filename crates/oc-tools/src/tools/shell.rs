@@ -23,11 +23,9 @@ use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefiniti
 pub const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
 /// The longest a direct call waits in the foreground before its command moves to the background (2.6.4, #70287).
 pub const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
-/// A Code Mode command's default timeout with `codemode_shell_timeout`, which stops it: there it never moves to the
-/// background (`CODEMODE_TIMEOUT_MS`, 2.6.4 #69797).
+/// A Code Mode command's default timeout, which stops it: there it never moves to the background
+/// (`CODEMODE_TIMEOUT_MS`, 2.6.4 #69797; without an upper limit, and with 0 for none, since 2.7.0 #76971).
 pub const CODEMODE_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
-/// The longest timeout a Code Mode command takes with `codemode_shell_timeout` (`CODEMODE_MAX_TIMEOUT_MS`).
-pub const CODEMODE_MAX_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1_000;
 /// How much of a finished command's output a Code Mode script reads back (`CODEMODE_MAX_BYTES`, 2.6.7 #74292): its
 /// structured `output` is re-read up to 1 MiB with no line cap once the model's snapshot was cut. A larger
 /// `tool_output.max_bytes` raises it.
@@ -38,8 +36,8 @@ pub const INTERRUPT_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// How long a stopped command's job may take to settle from its exit before the call releases it.
 const JOB_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// `ShellPersistent.wording.marker` (2.6.4, #71445): the `persistent` input's description, with `subagent_join` on.
-pub const PERSISTENT_MARKER: &str = "Set persistent: true only when someone will use the process after you finish your task; a process started only to help you complete the task is not persistent.";
+/// `ShellPersistent.wording.marker` (2.6.4, #71445): the `persistent` input's description.
+pub const PERSISTENT_MARKER: &str = "Set persistent: true only when someone will use the process after you finish your task; a process started only to help you complete the task is not persistent. Returns immediately and ignores timeout.";
 /// `ShellPersistent.wording.cleanup`: the description's line about stopping what nobody needs.
 pub const PERSISTENT_CLEANUP: &str = "Before your final message, stop any background process you started that nobody needs after you finish.";
 /// What a persistent shell asked for by an automation's code fails with.
@@ -63,19 +61,8 @@ pub fn description(shell: Option<&str>) -> String {
 }
 
 /// [`description`] for the direct tool or, with `code_mode`, for `tools.shell` (`full_codemode`), which has no
-/// timeout or background parameter (2.4.5).
+/// background parameter (2.4.5).
 pub fn description_for(shell: Option<&str>, code_mode: bool) -> String {
-    description_with(shell, code_mode, false)
-}
-
-/// [`description_for`], where `code_mode_timeout` (`codemode_shell_timeout`) says a Code Mode command's timeout
-/// stops it (2.6.4, #69797).
-pub fn description_with(shell: Option<&str>, code_mode: bool, code_mode_timeout: bool) -> String {
-    description_full(shell, code_mode, code_mode_timeout, false)
-}
-
-/// [`description_with`], where `persistent` (`subagent_join`, 2.6.4 #71445) adds the cleanup line.
-pub fn description_full(shell: Option<&str>, code_mode: bool, code_mode_timeout: bool, persistent: bool) -> String {
     let mut parts = vec!["Execute a shell command and return its output.".to_string()];
     if let Some(shell) = shell {
         parts.push(format!("Commands run on {} using {shell}.", os_name()));
@@ -85,73 +72,38 @@ pub fn description_full(shell: Option<&str>, code_mode: bool, code_mode_timeout:
             "Quote file paths containing spaces or special characters.",
             "Prefer dedicated tools over shell commands when possible.",
             "When output is large, the full result is saved to a file and a truncated preview is returned.",
-            "Rely on automatic truncation unless filtering the output is more useful.",
         ]
         .map(String::from),
     );
-    // Code Mode has no background parameter, and no timeout without `codemode_shell_timeout`.
+    // Code Mode has no background parameter.
     if code_mode {
-        parts.push(if code_mode_timeout {
-            "A command still running after its timeout is stopped and the call throws.".into()
-        } else {
-            "Commands run until they exit.".into()
-        });
+        parts.push("A command still running after its timeout is stopped and the call throws.".into());
     } else {
         parts.push("Commands still running after their timeout move to the background.".into());
         parts.push("Background commands return immediately, and you will be notified when they complete.".into());
     }
-    if persistent {
-        parts.push(PERSISTENT_CLEANUP.into());
-    }
+    parts.push(PERSISTENT_CLEANUP.into());
     parts.push("The current session ID is available in the OPENCODE_SESSION_ID environment variable.".into());
     parts.join(" ")
 }
 
-/// The input and output schemas of `tools.shell` (`CodeModeInput`, 2.4.5): no `timeout` or `background`. `shell` is
-/// the compatible shell's name.
+/// The definition of `tools.shell` (`CodeModePersistentInput`, 2.4.5): no `background`, and a `timeout` that stops the
+/// command. Its output is the direct tool's: a `persistent` command returns at once, still running. `shell` is the
+/// compatible shell's name.
 pub fn code_mode_definition(shell: Option<&str>) -> ToolDefinition {
-    code_mode_definition_for(shell, false)
-}
-
-/// [`code_mode_definition`], or with `timeout` (`codemode_shell_timeout`, 2.6.4 #69797) `CodeModeTimeoutInput`, whose
-/// `timeout` stops the command, and `CodeModeOutput`, without `shellID` or `pid`: a Code Mode command is never moved
-/// to the background, so its result is always final.
-pub fn code_mode_definition_for(shell: Option<&str>, timeout: bool) -> ToolDefinition {
-    code_mode_definition_join(shell, timeout, false)
-}
-
-/// [`code_mode_definition_for`] with `join` (`subagent_join`, 2.6.4 #71445): the input takes `persistent`, the
-/// description says to stop what nobody needs, and the output keeps `shellID` (a persistent command returns at once,
-/// still running).
-pub fn code_mode_definition_join(shell: Option<&str>, timeout: bool, join: bool) -> ToolDefinition {
-    let mut definition = super::definition("shell", description_full(shell, true, timeout, join), include_str!("../../schemas/shell.json"));
+    let mut definition = super::definition("shell", description_for(shell, true), include_str!("../../schemas/shell.json"));
     if let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.shift_remove("background");
         properties.shift_remove("timeout");
-        if timeout {
-            properties.insert(
-                "timeout".into(),
-                json!({
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": format!("Stops the command and throws after this many milliseconds (default {CODEMODE_TIMEOUT_MS}, max {CODEMODE_MAX_TIMEOUT_MS}).")
-                }),
-            );
-        }
-        if join {
-            properties.insert("persistent".into(), persistent_property());
-        }
-    }
-    if timeout && !join && let Some(output) = definition.output_schema.as_mut() {
-        if let Some(properties) = output.get_mut("properties").and_then(Value::as_object_mut) {
-            properties.shift_remove("shellID");
-            properties.shift_remove("pid");
-            properties.insert("fullOutputPath".into(), json!({ "type": "string", "description": "File with the full output, when output was truncated" }));
-            properties.insert(
-                "output".into(),
-                json!({ "type": "string", "description": "Combined stdout and stderr as one string; there are no separate stdout or stderr fields." }),
-            );
-        }
+        properties.insert(
+            "timeout".into(),
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": format!("Stops the command and throws after this many milliseconds (default {CODEMODE_TIMEOUT_MS}, 0 for no timeout).")
+            }),
+        );
+        properties.insert("persistent".into(), persistent_property());
     }
     definition
 }
@@ -161,11 +113,10 @@ fn persistent_property() -> Value {
     json!({ "type": "boolean", "description": PERSISTENT_MARKER })
 }
 
-/// The direct tool's definition; with `join` (`subagent_join`) its input takes `persistent` and its description says
-/// to stop what nobody needs.
-pub fn direct_definition(shell: Option<&str>, join: bool) -> ToolDefinition {
-    let mut definition = super::definition("shell", description_full(shell, false, false, join), include_str!("../../schemas/shell.json"));
-    if join && let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+/// The direct tool's definition.
+pub fn direct_definition(shell: Option<&str>) -> ToolDefinition {
+    let mut definition = super::definition("shell", description(shell), include_str!("../../schemas/shell.json"));
+    if let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.insert("persistent".into(), persistent_property());
     }
     definition
@@ -231,8 +182,8 @@ fn structured(output: &ShellOutput) -> Value {
 }
 
 /// `timedOut`: the error a Code Mode or automation call fails with once its timeout stopped the command (2.6.4,
-/// #69797). Only `codemode_shell_timeout` caps the timeout (`capped`), so only then does the message name the maximum.
-fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput, capped: bool) -> ToolError {
+/// #69797).
+fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput) -> ToolError {
     let line = command.trim().split('\n').next().unwrap_or_default();
     // `line.slice(0, 80)` counts UTF-16 units; a cut never splits a character here.
     let units: usize = line.chars().map(char::len_utf16).sum();
@@ -248,13 +199,9 @@ fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput, capped: bo
     };
     let seconds = timeout as f64 / 1_000.0;
     let seconds = if seconds.fract() == 0.0 { format!("{}", seconds as u64) } else { format!("{seconds}") };
-    let mut parts = vec![if !capped {
-        format!("`{shown}` was stopped at its {seconds}-second timeout. If it needs longer, pass a larger timeout.")
-    } else if timeout >= CODEMODE_MAX_TIMEOUT_MS {
-        format!("`{shown}` was stopped at its {seconds}-second timeout, the maximum.")
-    } else {
-        format!("`{shown}` was stopped at its {seconds}-second timeout. If it needs longer, pass a larger timeout (max {CODEMODE_MAX_TIMEOUT_MS}).")
-    }];
+    let mut parts = vec![format!(
+        "`{shown}` was stopped at its {seconds}-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout)."
+    )];
     let printed = &output.base.output;
     parts.push(if printed.is_empty() {
         "It printed nothing.".to_string()
@@ -357,7 +304,6 @@ struct Input {
     workdir: Option<String>,
     timeout: Option<u64>,
     background: Option<bool>,
-    /// Read only with `subagent_join` on; otherwise the key is ignored, as an unknown one is.
     persistent: Option<bool>,
 }
 
@@ -723,7 +669,7 @@ impl Tool for ShellTool {
 
     fn definition(&self, ctx: &DefinitionContext) -> ToolDefinition {
         let shell = ctx.shell.as_deref().map(select::name);
-        direct_definition(shell.as_deref(), ctx.subagent_join)
+        direct_definition(shell.as_deref())
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
@@ -741,23 +687,21 @@ impl Tool for ShellTool {
             }
         };
         let leaf = format!("Unable to execute command: {}", input.command);
-        // `subagent_join` (2.6.4, #71445): a persistent command outlives its call, so it always runs in the background
-        // and without a timeout; an automation's code has nobody to keep one for.
-        let join = ctx.config.subagent_join;
-        if join && input.persistent == Some(true) && ctx.host.automation() {
+        // A persistent command outlives its call, so it always runs in the background and without a timeout (2.6.4,
+        // #71445); an automation's code has nobody to keep one for.
+        let persistent = input.persistent == Some(true);
+        if persistent && ctx.host.automation() {
             return Err(ToolError::new(PERSISTENT_IN_AUTOMATION));
         }
-        let persistent = join && input.persistent == Some(true);
         let background = input.background == Some(true) || persistent;
         // A background command's timeout stops it, and so does a Code Mode command's: only the script's own timeout
-        // moves the script, with the command, to the background. Without `codemode_shell_timeout` a Code Mode command
-        // runs until it exits, or until an automation's time limit stops the program (2.4.5, 2.6.4 #69797).
+        // moves the script, with the command, to the background.
         let stops = background || ctx.codemode;
-        let code_mode_timeout = ctx.codemode && ctx.config.codemode_shell_timeout;
-        // A foreground or Code Mode timeout of 0 falls back to the default, so it can't block until the command exits.
-        // A direct one is capped at ten minutes (2.6.4, #70287), a Code Mode one at two hours.
-        let timeout = if code_mode_timeout {
-            input.timeout.filter(|t| *t > 0).unwrap_or(CODEMODE_TIMEOUT_MS).min(CODEMODE_MAX_TIMEOUT_MS)
+        // A Code Mode timeout defaults to ten minutes, has no upper limit, and 0 means none (2.7.0, #76971). A direct
+        // foreground one of 0 falls back to the default, so it can't block a turn, and is capped at ten minutes (2.6.4,
+        // #70287).
+        let timeout = if ctx.codemode {
+            input.timeout.unwrap_or(CODEMODE_TIMEOUT_MS)
         } else if stops {
             input.timeout.unwrap_or(0)
         } else {
@@ -916,7 +860,7 @@ struct Mode {
     timeout_backgrounds: bool,
     /// Started by an automation's code: no job, and the call waits until the command exits.
     automation: bool,
-    /// Marked persistent (`subagent_join`): its job and recovery carry the marker.
+    /// Marked persistent: its job and recovery carry the marker.
     persistent: bool,
 }
 
@@ -957,7 +901,6 @@ impl ShellTool {
                     &info.command,
                     timeout.unwrap_or_default(),
                     &output,
-                    ctx.codemode && ctx.config.codemode_shell_timeout,
                 )),
                 (Ok(_), Some(output)) => {
                     let structured = resolve_output(&self.service, &ctx, &info, &output).await;
@@ -1063,7 +1006,7 @@ impl ShellTool {
         let timeout = final_timeout.load(Ordering::SeqCst);
         // A Code Mode command its timeout stopped fails the call; the script may catch it.
         if ctx.codemode && output.base.timeout == Some(true) {
-            return Err(timed_out_error(&info.command, timeout, &output, ctx.config.codemode_shell_timeout));
+            return Err(timed_out_error(&info.command, timeout, &output));
         }
         let structured = resolve_output(&self.service, &ctx, &info, &output).await;
         Ok(tool_result_with(output, Some(timeout), structured))
@@ -1107,40 +1050,28 @@ mod tests {
         // 2.3.1 (#63699, #63718).
         assert_eq!(
             description(None),
-            "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
+            "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. Before your final message, stop any background process you started that nobody needs after you finish. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
         );
         assert!(description(Some("bash")).contains(&format!("Commands run on {} using bash. Quote", os_name())));
     }
 
-    /// tool-shell.test.ts (2.6.4, #71445): with `subagent_join` both shell surfaces take `persistent`, described by the
-    /// marker, and say to stop what nobody needs; without it neither changes.
+    /// tool-shell.test.ts (2.7.0): both shell surfaces take `persistent`, described by the marker, and say to stop what
+    /// nobody needs; only the direct one takes `background`.
     #[test]
     fn persistent_definitions() {
-        let direct = direct_definition(Some("bash"), true);
-        assert!(direct.description.contains(PERSISTENT_CLEANUP));
-        assert!(direct.description.ends_with(&format!("{PERSISTENT_CLEANUP} The current session ID is available in the OPENCODE_SESSION_ID environment variable.")));
-        assert_eq!(direct.input_schema["properties"]["persistent"], json!({ "type": "boolean", "description": PERSISTENT_MARKER }));
-        assert!(direct.input_schema["properties"].get("background").is_some());
-        let off = direct_definition(Some("bash"), false);
-        assert_eq!(off.description, description(Some("bash")));
-        assert!(off.input_schema["properties"].get("persistent").is_none());
-
-        let code_mode = code_mode_definition_join(None, false, true);
-        assert!(code_mode.description.contains(PERSISTENT_CLEANUP));
-        assert_eq!(code_mode.input_schema["properties"]["persistent"]["description"], json!(PERSISTENT_MARKER));
-        assert!(code_mode.input_schema["properties"].get("background").is_none());
-        let plain = code_mode_definition_for(None, false);
-        assert!(!plain.description.contains(PERSISTENT_CLEANUP));
-        assert!(plain.input_schema["properties"].get("persistent").is_none());
-        // With `codemode_shell_timeout` too, the output keeps `shellID`: a persistent command returns still running.
-        let timed = code_mode_definition_join(None, true, true);
-        assert!(timed.output_schema.as_ref().unwrap()["properties"].get("shellID").is_some());
-        assert!(code_mode_definition_for(None, true).output_schema.as_ref().unwrap()["properties"].get("shellID").is_none());
+        for definition in [direct_definition(Some("bash")), code_mode_definition(Some("bash"))] {
+            assert!(definition.description.ends_with(&format!("{PERSISTENT_CLEANUP} The current session ID is available in the OPENCODE_SESSION_ID environment variable.")));
+            assert_eq!(definition.input_schema["properties"]["persistent"], json!({ "type": "boolean", "description": PERSISTENT_MARKER }));
+            assert!(definition.output_schema.as_ref().unwrap()["properties"].get("shellID").is_some());
+        }
+        assert!(PERSISTENT_MARKER.ends_with(" Returns immediately and ignores timeout."));
+        let keys = |definition: ToolDefinition| definition.input_schema["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(direct_definition(None)), ["command", "workdir", "timeout", "background", "persistent"]);
+        assert_eq!(keys(code_mode_definition(None)), ["command", "workdir", "timeout", "persistent"]);
     }
 
-
-    /// tool-shell.test.ts (2.6.4, #69797): the `timedOut` text, with the maximum named only where
-    /// `codemode_shell_timeout` caps the timeout, and the first line of a long command cut at 80 characters.
+    /// tool-shell.test.ts (2.6.4, #69797; 2.7.0): the `timedOut` text, and the first line of a long command cut at 80
+    /// characters.
     #[test]
     fn timed_out_texts() {
         let output = |text: &str, path: Option<&str>| ShellOutput {
@@ -1148,21 +1079,21 @@ mod tests {
             full_output_path: path.map(String::from),
             ..Default::default()
         };
-        let message = |command: &str, timeout: u64, out: &ShellOutput, capped: bool| timed_out_error(command, timeout, out, capped).message;
+        let message = |command: &str, timeout: u64, out: &ShellOutput| timed_out_error(command, timeout, out).message;
         assert_eq!(
-            message("sleep 5", 50, &output("", None), false),
-            "`sleep 5` was stopped at its 0.05-second timeout. If it needs longer, pass a larger timeout.\n\nIt printed nothing."
+            message("sleep 5", 50, &output("", None)),
+            "`sleep 5` was stopped at its 0.05-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nIt printed nothing."
         );
         assert_eq!(
-            message("sleep 5", 200, &output("partial\n", None), true),
-            "`sleep 5` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (max 7200000).\n\nOutput so far:\npartial"
+            message("sleep 5", 200, &output("partial\n", None)),
+            "`sleep 5` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nOutput so far:\npartial"
         );
         assert_eq!(
-            message("  sleep 9000\necho never", CODEMODE_MAX_TIMEOUT_MS, &output("x", Some("/out/sh_1.log")), true),
-            "`sleep 9000` was stopped at its 7200-second timeout, the maximum.\n\nOutput so far:\nx\n\nFull output: /out/sh_1.log"
+            message("  sleep 9000\necho never", 7_200_000, &output("x", Some("/out/sh_1.log"))),
+            "`sleep 9000` was stopped at its 7200-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nOutput so far:\nx\n\nFull output: /out/sh_1.log"
         );
         let long = "x".repeat(100);
-        assert!(message(&long, 1_000, &output("", None), true).starts_with(&format!("`{}…` was stopped at its 1-second timeout.", "x".repeat(80))));
+        assert!(message(&long, 1_000, &output("", None)).starts_with(&format!("`{}…` was stopped at its 1-second timeout.", "x".repeat(80))));
     }
 
     fn info(pid: Option<u32>) -> oc_schema::message::ShellInfo {

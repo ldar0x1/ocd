@@ -1,9 +1,9 @@
-//! `codemode_agents` under `subagent_join` (2.6.4, #71470; opt-in in a release): an `agent()` wait and a worker's
+//! `codemode_agents` and the work their children own (2.6.4, #71470; for everyone since 2.7.0, #75744): an `agent()` wait and a worker's
 //! `ask()` join the work their child owns (background shell, Code Mode, image, video and subagent jobs, pending
 //! prompts in its subtree and active descendants) before reading anything, with no round cap; the reply is the final
 //! text of every turn since the attempt's task prompt or since the ask; a persistent shell is not waited for and is
 //! stopped on close or by `stop()`; a failed turn rejects at once; a retry reads only its own attempt; the task drops
-//! the "wait for background work" line. `codemode-agents-e2e.test.ts` "subagent_join", against an OpenAI-compatible
+//! the "wait for background work" line. `codemode-agents-e2e.test.ts` "joined subagent work", against an OpenAI-compatible
 //! mock provider. One test function: the scenarios share one engine (the XDG environment is process-wide), each on
 //! its own sessions.
 
@@ -263,8 +263,7 @@ impl Tool for Custom {
 struct Harness {
     app: Arc<App>,
     engine: Arc<Engine>,
-    join: std::path::PathBuf,
-    plain: std::path::PathBuf,
+    dir: std::path::PathBuf,
     script: Arc<Script>,
     codes: Arc<Mutex<HashMap<String, String>>>,
     bg: Arc<Background>,
@@ -285,10 +284,10 @@ impl Harness {
     }
 
     /// Runs `code` in a new session of the project (`h.run`), returning what the script returned.
-    fn run(&self, word: &str, code: &str, join: bool) -> tokio::task::JoinHandle<String> {
+    fn run(&self, word: &str, code: &str) -> tokio::task::JoinHandle<String> {
         self.codes.lock().insert(word.to_string(), code.to_string());
         let (app, word) = (self.app.clone(), word.to_string());
-        let directory = if join { &self.join } else { &self.plain }.display().to_string();
+        let directory = self.dir.display().to_string();
         tokio::spawn(async move {
             let session = app
                 .sessions
@@ -462,18 +461,14 @@ async fn codemode_agents_join_owned_work() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     let agents = ["reviewer", "reviewerA", "reviewerB", "descendant", "stopping", "active", ROUNDER];
-    let project = |name: &str, join: bool| {
-        let dir = root.join(name);
+    let dir = {
+        let dir = root.join("project");
         std::fs::create_dir_all(&dir).unwrap();
         let mut models = json!({"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}});
         let mut configured = json!({});
         for agent in agents {
             models[agent] = json!({"name": agent, "limit": {"context": 100000, "output": 4096}});
             configured[agent] = json!({"mode": "subagent", "model": format!("mock/{agent}")});
-        }
-        let mut experimental = json!({"codemode_agents": true, "full_codemode": false});
-        if join {
-            experimental["subagent_join"] = json!(true);
         }
         let config = json!({
             "model": "mock/m1",
@@ -485,13 +480,11 @@ async fn codemode_agents_join_owned_work() {
             }},
             "agents": configured,
             "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
-            "experimental": experimental
+            "experimental": {"codemode_agents": true, "full_codemode": false}
         });
         std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
         dir.canonicalize().unwrap()
     };
-    let join_dir = project("join", true);
-    let plain_dir = project("plain", false);
 
     let global = oc_util::Global::acquire().unwrap();
     let db = oc_storage::Database::open(&global.database("latest"), &global.data).unwrap();
@@ -502,10 +495,10 @@ async fn codemode_agents_join_owned_work() {
     engine.extra_tools.lock().push(Arc::new(BgJob(Arc::downgrade(&app), bg.clone())));
     engine.extra_tools.lock().push(Arc::new(Wait("wait_bg", bg.clone())));
     engine.extra_tools.lock().push(Arc::new(Wait("wait_checkpoint", bg.clone())));
-    let h = Harness { app: app.clone(), engine: engine.clone(), join: join_dir, plain: plain_dir, script: script.clone(), codes, bg };
+    let h = Harness { app: app.clone(), engine: engine.clone(), dir, script: script.clone(), codes, bg };
     let _ = &h.engine;
 
-    // ---- "agent() completes more than 100 background notice rounds under subagent_join". Each round takes a few
+    // ---- "agent() completes more than 100 background notice rounds". Each round takes a few
     // seconds, so this one runs beside the scenarios below, with an agent and jobs of its own.
     let (tx, mut rounds_started) = mpsc::unbounded_channel();
     *h.bg.rounds.lock() = Some(tx);
@@ -520,7 +513,7 @@ async fn codemode_agents_join_owned_work() {
     let rounds_run = {
         let h = h.clone();
         tokio::spawn(async move {
-            let run = h.run("rounds", &format!(r#"return await agent("Do work", {{ agent: "{ROUNDER}" }})"#), true);
+            let run = h.run("rounds", &format!(r#"return await agent("Do work", {{ agent: "{ROUNDER}" }})"#));
             for _ in 0..rounds {
                 let job = take(&mut rounds_started).await;
                 h.idle(&job.session_id).await;
@@ -534,7 +527,7 @@ async fn codemode_agents_join_owned_work() {
     for kind in ["shell", "codemode", "image", "video", "subagent"] {
         let mut started = h.background();
         h.script.set("reviewer", vec![call("call-bg", "bg_job", json!({"kind": kind})), t("Turn 1 done"), t("Turn 2 done")]);
-        let run = h.run(&format!("joins_{kind}"), r#"return await agent("Do work", { agent: "reviewer" })"#, true);
+        let run = h.run(&format!("joins_{kind}"), r#"return await agent("Do work", { agent: "reviewer" })"#);
         let job = take(&mut started).await;
         h.idle(&job.session_id).await;
         still_running(&run).await;
@@ -545,7 +538,7 @@ async fn codemode_agents_join_owned_work() {
     // ---- "agent() does not join a persistent shell and stops it on close".
     let mut started = h.background();
     h.script.set("reviewer", vec![call("call-bg", "bg_job", json!({"kind": "shell", "persistent": true})), t("Server running")]);
-    let out = join(h.run("persistent", r#"return await agent("Start server", { agent: "reviewer" })"#, true)).await;
+    let out = join(h.run("persistent", r#"return await agent("Start server", { agent: "reviewer" })"#)).await;
     assert_eq!(out, "Server running");
     let job = take(&mut started).await;
     assert!(h.app.jobs.get(&job.id).is_none_or(|j| j.status != JobStatus::Running), "the persistent shell still runs");
@@ -558,7 +551,7 @@ async fn codemode_agents_join_owned_work() {
         vec![call("call-bg", "bg_job", json!({"kind": "shell"})), t("Working on it"), call("call-out", "structured_output", json!({"bugs": ["off by one"]}))],
     );
     let before = h.script.requests.lock().len();
-    let run = h.run("structured", &format!(r#"return JSON.stringify(await agent("Find bugs", {{ agent: "reviewer", schema: {BUGS} }}))"#), true);
+    let run = h.run("structured", &format!(r#"return JSON.stringify(await agent("Find bugs", {{ agent: "reviewer", schema: {BUGS} }}))"#));
     let job = take(&mut started).await;
     h.idle(&job.session_id).await;
     still_running(&run).await;
@@ -583,7 +576,6 @@ const first = await w.ask("Start background")
 const second = await w.ask("Follow up")
 await w.close()
 return JSON.stringify({ id: w.id, first, second })"#,
-            true,
         );
         let job = take(&mut started).await;
         assert!(oc_core::codemode_agents::is_open_worker(&job.session_id));
@@ -608,7 +600,6 @@ return JSON.stringify({ id: w.id, first, second })"#,
 const value = await w.ask("Return n", { schema: { type: "object", properties: { n: { type: "integer" } }, required: ["n"], additionalProperties: false } })
 await w.close()
 return JSON.stringify(value)"#,
-        true,
     );
     let job = take(&mut started).await;
     h.idle(&job.session_id).await;
@@ -632,7 +623,6 @@ const jobs = await w.jobs()
 const next = await w.ask("Fresh")
 await w.close()
 return JSON.stringify({ first: await first, jobs, next })"#,
-        true,
     );
     let job = take(&mut started).await;
     h.idle(&job.session_id).await;
@@ -656,27 +646,19 @@ const after = (await w.jobs()).length
 const next = await w.ask("Fresh")
 await w.close()
 return JSON.stringify({ first, before, after, next })"#,
-        true,
     ))
     .await;
     assert_eq!(parse(&out), json!({"first": "Persistent started", "before": 1, "after": 0, "next": "Fresh answer"}));
     assert!(none_listed(&h.app, &take(&mut started).await.session_id));
 
-    // ---- "frame() wording keeps flag-off guidance and drops wait guidance with subagent_join=<join>".
-    for join_flag in [false, true] {
-        h.script.set("reviewer", vec![t("ok")]);
-        let from = h.script.requests("reviewer").len();
-        let out = join(h.run(&format!("frame_{join_flag}"), r#"return await agent("Frame check", { agent: "reviewer" })"#, join_flag)).await;
-        assert_eq!(out, "ok");
-        let prompt = h.script.requests("reviewer")[from].clone();
-        assert!(prompt.contains("Frame check"));
-        if join_flag {
-            assert!(!prompt.contains("wait for it before finishing"));
-            assert!(!prompt.contains("Anything still running when the worker closes is stopped"));
-        } else {
-            assert!(prompt.contains("wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped."));
-        }
-    }
+    // ---- "frame() wording leaves waiting to the joined call".
+    h.script.set("reviewer", vec![t("ok")]);
+    let from = h.script.requests("reviewer").len();
+    assert_eq!(join(h.run("frame", r#"return await agent("Frame check", { agent: "reviewer" })"#)).await, "ok");
+    let prompt = h.script.requests("reviewer")[from].clone();
+    assert!(prompt.contains("Frame check"));
+    assert!(!prompt.contains("wait for it before finishing"));
+    assert!(!prompt.contains("Anything still running when the worker closes is stopped"));
 
     // ---- "agent() omits intermediate narration that shares a step with a tool call".
     let mut started = h.background();
@@ -688,7 +670,7 @@ return JSON.stringify({ first, before, after, next })"#,
             t("Turn 2 done"),
         ],
     );
-    let run = h.run("narration", r#"return await agent("Do work", { agent: "reviewer" })"#, true);
+    let run = h.run("narration", r#"return await agent("Do work", { agent: "reviewer" })"#);
     let job = take(&mut started).await;
     h.idle(&job.session_id).await;
     still_running(&run).await;
@@ -700,7 +682,7 @@ return JSON.stringify({ first, before, after, next })"#,
     // ---- "agent() fails immediately when Turn 1 errors while its background job is still running".
     let mut started = h.background();
     h.script.set("reviewer", vec![call("call-bg", "bg_job", json!({"kind": "shell"})), Step::Fail("provider exploded".into())]);
-    let run = h.run("turn1_fails", r#"return await agent("Do work", { agent: "reviewer" }).then(() => "no error", (error) => error.message)"#, true);
+    let run = h.run("turn1_fails", r#"return await agent("Do work", { agent: "reviewer" }).then(() => "no error", (error) => error.message)"#);
     let _job = take(&mut started).await;
     let out = join(run).await;
     assert!(out.contains("provider exploded"), "{out}");
@@ -714,7 +696,6 @@ return JSON.stringify({ first, before, after, next })"#,
 const first = await w.ask("Start background").then((value) => ({ ok: true, value }), (error) => ({ ok: false, message: error.message }))
 await w.close()
 return JSON.stringify(first)"#,
-        true,
     );
     let job = take(&mut started).await;
     assert!(oc_core::codemode_agents::is_open_worker(&job.session_id));
@@ -737,7 +718,6 @@ return JSON.stringify(first)"#,
         &format!(
             r#"return JSON.stringify(await agent("Find bugs", {{ agent: "reviewer", schema: {BUGS} }}).then((value) => ({{ ok: true, value }}), (error) => ({{ ok: false, message: error.message }})))"#
         ),
-        true,
     );
     let job = take(&mut started).await;
     h.idle(&job.session_id).await;
@@ -757,7 +737,6 @@ return JSON.stringify(first)"#,
         "interrupt_turn2",
         r#"const settled = await Promise.allSettled([agent("A", { agent: "reviewerA" }), agent("B", { agent: "reviewerB" })])
 return JSON.stringify({ results: settled.map((result) => result.status === "fulfilled" ? { status: result.status, value: result.value } : { status: result.status, message: result.reason.message }) })"#,
-        true,
     );
     let job = take(&mut started).await;
     let child_a = job.session_id.clone();
@@ -779,7 +758,7 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
         "reviewer",
         vec![call("call-bg", "bg_job", json!({"kind": "shell"})), t("Attempt 1 interim"), Step::Fail("provider exploded".into()), t("Attempt 2 answer")],
     );
-    let run = h.run("retry_text", r#"return await agent("Do work", { agent: "reviewer", retries: 1 })"#, true);
+    let run = h.run("retry_text", r#"return await agent("Do work", { agent: "reviewer", retries: 1 })"#);
     let job = take(&mut started).await;
     h.idle(&job.session_id).await;
     h.finish(&job).await;
@@ -802,7 +781,6 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
     let run = h.run(
         "retry_structured",
         &format!(r#"return JSON.stringify(await agent("Find bugs", {{ agent: "reviewer", retries: 1, schema: {BUGS} }}))"#),
-        true,
     );
     let job = take(&mut started).await;
     h.idle(&job.session_id).await;
@@ -870,7 +848,7 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
     h.script.set("reviewer", vec![call("call-seed", "seed_idle_descendant", json!({})), t("child done")]);
     h.script.set("descendant", vec![call("call-hold", "hold_descendant", json!({})), t("descendant drained")]);
     let from = h.script.requests("descendant").len();
-    let run = h.run("idle_descendant", r#"return await agent("Do work", { agent: "reviewer" })"#, true);
+    let run = h.run("idle_descendant", r#"return await agent("Do work", { agent: "reviewer" })"#);
     tokio::time::timeout(Duration::from_secs(60), held.notified()).await.expect("the descendant's turn started");
     still_running(&run).await;
     release.add_permits(1);
@@ -906,7 +884,7 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
     }
     h.script.set("reviewer", vec![call("call-seed", "seed_unresumable_descendant", json!({})), t("child done")]);
     let from = h.script.requests("descendant").len();
-    let out = join(h.run("unresumable_descendant", r#"return await agent("Do work", { agent: "reviewer" })"#, true)).await;
+    let out = join(h.run("unresumable_descendant", r#"return await agent("Do work", { agent: "reviewer" })"#)).await;
     assert_eq!(out, "child done");
     assert!(unresumable.lock().is_some());
     assert_eq!(h.script.requests("descendant").len(), from);
@@ -956,7 +934,7 @@ return JSON.stringify({ results: settled.map((result) => result.status === "fulf
     }
     h.script.set("reviewer", vec![call("call-seed", "seed_stopping_and_active", json!({})), t("child done")]);
     h.script.set("active", vec![call("call-hold", "hold_active_descendant", json!({})), t("active done")]);
-    let run = h.run("stopping_and_active", r#"return await agent("Do work", { agent: "reviewer" })"#, true);
+    let run = h.run("stopping_and_active", r#"return await agent("Do work", { agent: "reviewer" })"#);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while active.lock().is_none() || h.script.requests("active").is_empty() {
         assert!(tokio::time::Instant::now() < deadline, "the active descendant never started");

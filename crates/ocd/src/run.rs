@@ -993,7 +993,7 @@ fn only_uncancellable(jobs: &[Value]) -> bool {
     !jobs.is_empty() && jobs.iter().all(|j| matches!(j.get("kind").and_then(Value::as_str), Some("image" | "video")))
 }
 
-/// A shell job marked `persistent` (2.6.4's `subagent_join`): one someone uses after the task ends.
+/// A shell job marked `persistent` (2.6.4): one someone uses after the task ends.
 fn is_persistent_shell(job: &Value) -> bool {
     job.get("kind").and_then(Value::as_str) == Some("shell") && job.get("persistent") == Some(&Value::Bool(true))
 }

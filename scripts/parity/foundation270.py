@@ -8,9 +8,6 @@ fail decoding (#75521).
 
 Compared against the official 2.7.0 binary. No scenario turns on `machines`: every `OPENCODE_FLAGS` with `all` names
 `-machines` (the harness refuses it otherwise), and every `all_flags` in a config file sets `machines: false`.
-
-Masks for what later batches of the catch-up still owe. Each is left out of both dumps, so the scenario compares
-everything else; the batch named removes its entry (and the group must stay identical without it):
 """
 import json
 import os
@@ -25,14 +22,6 @@ from parity.registry import scenario
 
 METHODS = ("get", "put", "post", "delete", "patch")
 MIGRATION = "20261228052453_tool_state"
-
-# MASK: the flags 2.7.0 graduates. ocd keeps each as a flag (in the registry, the config schema and the
-# OpenAPI document) until the batch that makes its behaviour unconditional removes it, and its entry here
-# (`compaction_jobs` went with S3, `litellm_gateways` with S15; both are compared again):
-PENDING_FLAGS = {
-    "subagent_join": "S2",
-    "codemode_shell_timeout": "S2",
-}
 
 
 def _enum_of(v):
@@ -74,13 +63,6 @@ def _find(v, pred):
     return out
 
 
-def _unmasked(experimental):
-    """A config's `experimental` block without the flags that are still to graduate (see PENDING_FLAGS)."""
-    if not isinstance(experimental, dict):
-        return experimental
-    return {k: v for k, v in experimental.items() if k not in PENDING_FLAGS}
-
-
 def _flags(ctx, label, directory=None):
     _, body = ctx.call(label, "GET", "/api/experimental/flag", record=False,
                        **({"headers": {"x-opencode-directory": directory}} if directory else {}))
@@ -92,8 +74,7 @@ def foundation270_openapi(ctx):
     """/openapi.json: every operation with its method and path (2.7.0 has 216: no `experimental.location.scratch`,
     and the three `experimental.session.side.*`), the `types` of `GET /api/event` (unchanged), the
     `experimental` config keys in order with their descriptions, from every object schema with `all_flags`
-    (`tool_updates` after `model_speeds`, `side_threads` last, no `no_project`; the graduating ones that are still
-    flags masked), and the schemas 2.7.0 changes: `Model.ToolUpdate` wherever `supportsToolUpdates` names it, the voice token's
+    (`tool_updates` after `model_speeds`, `side_threads` last, no `no_project` and none of the five graduated ones), and the schemas 2.7.0 changes: `Model.ToolUpdate` wherever `supportsToolUpdates` names it, the voice token's
     `expiresAt`, and the automation trigger's description."""
     ctx.set_script([])
     ctx.make_project()
@@ -108,8 +89,7 @@ def foundation270_openapi(ctx):
     types = next((p for p in params if p.get("name") == "types"), {})
     ctx.rec("event.types", _enum_of(types.get("schema")) or [])
     schemas = doc["components"]["schemas"]
-    described = {json.dumps([[k, (p or {}).get("description")] for k, p in s["properties"].items()
-                             if k not in PENDING_FLAGS])
+    described = {json.dumps([[k, (p or {}).get("description")] for k, p in s["properties"].items()])
                  for s in _find(schemas, lambda s: isinstance(s.get("properties"), dict) and "all_flags" in s["properties"])}
     ctx.rec("config.experimental.descriptions", [json.loads(d) for d in sorted(described)])
     updates = {json.dumps(_resolve(doc, s["properties"]["supportsToolUpdates"]), sort_keys=True)
@@ -180,8 +160,7 @@ def foundation270_config(ctx):
     """The config keeps `tool_updates` and `side_threads` in schema order (`tool_updates` after `model_speeds`,
     `side_threads` after `sidebar_multi_select`) and drops the removed `no_project` like any unknown key; one of the
     new keys that isn't a boolean is dropped (in its own directory, so the rest of the document stays). The five
-    graduating flags are named too; those that are still flags are left out of the comparison until their batches
-    (see PENDING_FLAGS)."""
+    graduated flags are named too and dropped the same way."""
     ctx.set_script([])
     ctx.make_project(config_extra={"experimental": {
         "side_threads": True, "sidebar_multi_select": False, "no_project": True, "tool_updates": False,
@@ -202,9 +181,8 @@ def foundation270_config(ctx):
         for entry in entries:
             experimental = (entry.get("info") or {}).get("experimental") if isinstance(entry, dict) else None
             if experimental is not None:
-                kept = _unmasked(experimental)
                 # The dump sorts keys, so the order the document was encoded in is recorded on its own.
-                blocks.append({"path": entry.get("path"), "keys": list(kept), "experimental": kept})
+                blocks.append({"path": entry.get("path"), "keys": list(experimental), "experimental": experimental})
         ctx.rec(f"{label}.experimental", {"status": status, "blocks": blocks})
 
 

@@ -117,7 +117,7 @@ impl ToolHost for MockHost {
 
     async fn session_get(&self, session_id: &str) -> Result<crate::host::SessionSummary, String> {
         let model = self.parent_model.lock().clone().ok_or("sessions are not supported")?;
-        Ok(crate::host::SessionSummary { id: session_id.into(), parent_id: None, agent: Some("build".into()), model, directory: String::new() })
+        Ok(crate::host::SessionSummary { id: session_id.into(), parent_id: None, agent: Some("build".into()), model, directory: String::new(), closed: false })
     }
 
     async fn agent_resolve(&self, name: &str) -> Result<Option<crate::host::AgentSummary>, String> {
@@ -1356,91 +1356,56 @@ impl crate::websearch::WebSearchStore for NullStore {
     }
 }
 
-/// tool-shell.test.ts (2.4.5): with `full_codemode`, `tools.shell` takes no `timeout` or `background` ("drops a timeout
-/// a Code Mode shell call still passes and runs the command"): the command runs until it exits. The same tool called
-/// directly (an agent without `execute`) keeps the direct input and its 2-minute default.
-#[cfg(unix)]
-#[tokio::test]
-async fn code_mode_shell_has_no_timeout_or_background() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(MockHost::default());
-    let mut ctx = context(dir.path(), host.clone());
-    ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
-    let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
-    let shell: Arc<dyn Tool> = Arc::new(tools::shell::ShellTool::new(service.clone()));
-    let tool = tools::code_mode::variant(&shell, Some("sh"), false).unwrap();
-    let options = tool.options();
-    assert!(options.codemode && options.pinned && !options.idempotent);
-    // The direct definition stays the registered one; Code Mode lists its own.
-    assert_eq!(tool.definition(&DefinitionContext::default()), shell.definition(&DefinitionContext::default()));
-    let listed = tool.codemode_definition().unwrap();
-    assert!(listed.description.contains("Commands run until they exit."), "{}", listed.description);
-    let mut code_ctx = ctx.clone();
-    code_ctx.codemode = true;
-    let ok = run(tool.as_ref(), json!({"command": "printf body; exit 7"}), code_ctx.clone()).await.unwrap();
-    let output = ok.output.unwrap();
-    assert_eq!((output["output"].clone(), output["exitCode"].clone()), (json!("body"), json!(7)));
-    // A timeout the call still passes is dropped: the command finishes instead of moving to the background.
-    let ok = run(tool.as_ref(), json!({"command": "sleep 0.3; printf done", "timeout": 10}), code_ctx.clone()).await.unwrap();
-    let output = ok.output.unwrap();
-    assert_eq!(output["output"], json!("done"), "{output}");
-    assert!(output.get("shellID").is_none(), "{output}");
-    // A `background` key is not part of the input either: the command runs in the foreground.
-    let ok = run(tool.as_ref(), json!({"command": "printf fore", "background": true}), code_ctx.clone()).await.unwrap();
-    let output = ok.output.unwrap();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "wallTimeSeconds", "output"]);
-    assert_eq!(output["output"], json!("fore"));
-    assert_eq!(*host.shell_timeouts.lock(), [0, 0, 0]);
-    // A Code Mode call saves no durable data.
-    assert!(host.durable.lock().is_empty());
-    // Called directly, the same tool keeps the direct 2-minute default.
-    run(tool.as_ref(), json!({"command": "printf direct"}), ctx.clone()).await.unwrap();
-    assert_eq!(host.shell_timeouts.lock().last(), Some(&120_000));
-    // Only `execute` saves durable data on its running part (2.4.6, #68371): a direct shell call saves nothing.
-    assert!(host.durable.lock().is_empty());
-}
-
-/// tool-shell.test.ts (2.6.4, #69797) "stops a Code Mode shell at its timeout and fails the call with the output so
-/// far" and "moves only the script to the background at the script's timeout" (its timeouts): with
-/// `codemode_shell_timeout`, `tools.shell` keeps its `timeout`, which stops the command (default 10 minutes, at most
-/// 2 hours; 0 is the default), and the call throws with the capped wording. Without the flag the timeout is dropped.
+/// tool-shell.test.ts (2.4.5 to 2.7.0) "gives Code Mode shells a timeout that stops the command and no background
+/// parameter", "stops a Code Mode shell at its timeout and fails the call with the output so far" and "moves only the
+/// script to the background at the script's timeout" (its timeouts): `tools.shell` has a `timeout` that stops the
+/// command (default 10 minutes, 0 for none, no upper limit), and no `background`. The same tool called directly (an
+/// agent without `execute`) keeps the direct input and its 2-minute default.
 #[cfg(unix)]
 #[tokio::test]
 async fn code_mode_shell_timeout_stops_the_command() {
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(MockHost::default());
     let mut ctx = context(dir.path(), host.clone());
-    ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), codemode_shell_timeout: true, ..ToolConfig::default() });
-    ctx.codemode = true;
+    ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
     let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
     let shell: Arc<dyn Tool> = Arc::new(tools::shell::ShellTool::new(service.clone()));
-    let tool = tools::code_mode::variant(&shell, Some("sh"), true).unwrap();
+    let tool = tools::code_mode::variant(&shell, Some("sh")).unwrap();
+    let options = tool.options();
+    assert!(options.codemode && options.pinned && !options.idempotent);
+    // The direct definition stays the registered one; Code Mode lists its own.
+    assert_eq!(tool.definition(&DefinitionContext::default()), shell.definition(&DefinitionContext::default()));
     let listed = tool.codemode_definition().unwrap();
     assert!(listed.description.contains("A command still running after its timeout is stopped and the call throws."), "{}", listed.description);
-    assert!(listed.input_schema["properties"].get("timeout").is_some());
+    let mut code_ctx = ctx.clone();
+    code_ctx.codemode = true;
+    let ok = run(tool.as_ref(), json!({"command": "printf body; exit 7"}), code_ctx.clone()).await.unwrap();
+    let output = ok.output.unwrap();
+    assert_eq!((output["output"].clone(), output["exitCode"].clone()), (json!("body"), json!(7)));
     let command = "echo $$ > pid; printf partial; sleep 60";
-    let error = run(tool.as_ref(), json!({"command": command, "timeout": 200}), ctx.clone()).await.unwrap_err();
+    let error = run(tool.as_ref(), json!({"command": command, "timeout": 200}), code_ctx.clone()).await.unwrap_err();
     assert_eq!(
         error.message,
-        format!("`{command}` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (max 7200000).\n\nOutput so far:\npartial")
+        format!("`{command}` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nOutput so far:\npartial")
     );
     // The call settles once the command's whole process group has exited.
     let pid: i32 = std::fs::read_to_string(dir.path().join("pid")).unwrap().trim().parse().unwrap();
     assert!(pid > 0);
     assert!(service.list().iter().all(|info| info.status != oc_schema::message::ShellStatus::Running));
-    // 0 means the default, and a timeout above the maximum is capped.
-    run(tool.as_ref(), json!({"command": "printf quick", "timeout": 0}), ctx.clone()).await.unwrap();
-    let ok = run(tool.as_ref(), json!({"command": "printf long", "timeout": 9_000_000}), ctx.clone()).await.unwrap();
-    let output = ok.output.unwrap();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "wallTimeSeconds", "output"]);
-    run(tool.as_ref(), json!({"command": "printf default"}), ctx.clone()).await.unwrap();
-    assert_eq!(*host.shell_timeouts.lock(), [200, 600_000, 7_200_000, 600_000]);
-    // Without the flag the same call drops its timeout and runs until the command exits.
-    let mut off = ctx.clone();
-    off.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
-    let ok = run(tool.as_ref(), json!({"command": "sleep 0.3; printf done", "timeout": 10}), off).await.unwrap();
-    assert_eq!(ok.output.unwrap()["output"], json!("done"));
-    assert_eq!(host.shell_timeouts.lock().last(), Some(&0));
+    // 0 disables the timeout, and a large one is not capped.
+    run(tool.as_ref(), json!({"command": "sleep 0.3; printf done", "timeout": 0}), code_ctx.clone()).await.unwrap();
+    let ok = run(tool.as_ref(), json!({"command": "printf long", "timeout": 9_000_000}), code_ctx.clone()).await.unwrap();
+    // A result without `shellID` is final.
+    assert_eq!(ok.output.unwrap().as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "wallTimeSeconds", "output"]);
+    // A `background` key is not part of the input: the command runs in the foreground.
+    let ok = run(tool.as_ref(), json!({"command": "printf fore", "background": true}), code_ctx.clone()).await.unwrap();
+    assert_eq!(ok.output.unwrap()["output"], json!("fore"));
+    assert_eq!(*host.shell_timeouts.lock(), [600_000, 200, 0, 9_000_000, 600_000]);
+    // Called directly, the same tool keeps the direct 2-minute default. Only `execute` saves durable data on its
+    // running part (2.4.6, #68371).
+    run(tool.as_ref(), json!({"command": "printf direct"}), ctx.clone()).await.unwrap();
+    assert_eq!(host.shell_timeouts.lock().last(), Some(&120_000));
+    assert!(host.durable.lock().is_empty());
 }
 
 /// A Code Mode `tools.shell` and the direct tool over one service, with `max_lines`/`max_bytes` as
@@ -1457,7 +1422,7 @@ fn code_mode_shell(dir: &Path, max_lines: Option<usize>, max_bytes: Option<usize
     });
     let service = crate::shell::service::ShellService::new(dir.join(".data"), None);
     let shell: Arc<dyn Tool> = Arc::new(tools::shell::ShellTool::new(service));
-    let tool = tools::code_mode::variant(&shell, Some("sh"), false).unwrap();
+    let tool = tools::code_mode::variant(&shell, Some("sh")).unwrap();
     let mut code_ctx = ctx.clone();
     code_ctx.codemode = true;
     (tool, code_ctx, ctx)
@@ -1572,11 +1537,11 @@ async fn automation_shell_has_no_job_and_fails_at_its_timeout() {
     let shell = tools::shell::ShellTool::new(service.clone());
     let error = run(&shell, json!({"command": "sleep 5", "timeout": 50}), ctx.clone()).await.unwrap_err();
     // 2.6.4 (#69797): the call fails with `timedOut`'s text, naming the command and its timeout.
-    assert_eq!(error.message, "`sleep 5` was stopped at its 0.05-second timeout. If it needs longer, pass a larger timeout.\n\nIt printed nothing.");
+    assert_eq!(error.message, "`sleep 5` was stopped at its 0.05-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nIt printed nothing.");
     let error = run(&shell, json!({"command": "printf 'partial\\n'; sleep 5", "timeout": 1_000}), ctx.clone()).await.unwrap_err();
     assert_eq!(
         error.message,
-        "`printf 'partial\\n'; sleep 5` was stopped at its 1-second timeout. If it needs longer, pass a larger timeout.\n\nOutput so far:\npartial"
+        "`printf 'partial\\n'; sleep 5` was stopped at its 1-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nOutput so far:\npartial"
     );
     assert!(service.list().iter().all(|info| info.status != oc_schema::message::ShellStatus::Running));
     let ok = run(&shell, json!({"command": "printf done", "timeout": 10_000}), ctx.clone()).await.unwrap();

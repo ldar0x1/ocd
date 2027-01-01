@@ -195,6 +195,8 @@ pub struct SessionSummary {
     pub model: Option<ModelRef>,
     /// The session's location directory (`session.location.directory`).
     pub directory: String,
+    /// A Code Mode `agent()` child or worker that is closed or being torn down, which takes no new prompt.
+    pub closed: bool,
 }
 
 /// `Agent.Info` subset.
@@ -252,7 +254,7 @@ pub enum JobRecovery {
         #[serde(rename = "shellID")]
         shell_id: String,
         command: String,
-        /// `ShellPersistent`'s marker (2.6.4, #71445, behind `subagent_join`): the shell outlives its session's report,
+        /// `ShellPersistent`'s marker (2.6.4, #71445): the shell outlives its session's report,
         /// is never waited on and is stopped only by a cancel. Absent on unmarked and older rows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         persistent: Option<bool>,
@@ -265,11 +267,11 @@ pub enum JobRecovery {
         child_session_id: String,
         agent: String,
         description: String,
-        /// The child's background work still running when it reported (`outstanding`, 2.3.1 #64026): a report's
-        /// state and its still-running list come from this snapshot. Absent before the report and on older rows.
+        /// The child's background work still running when it reported (`outstanding`, 2.3.1 #64026). A report waits for
+        /// that work since 2.7.0, so it always saves an empty list, and a list an older version saved is ignored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outstanding: Option<Vec<serde_json::Value>>,
-        /// The report cursor of a held subagent (`afterSeq`, 2.6.4 #71464, `subagent_join`): only turns after this
+        /// The report cursor of a held subagent (`afterSeq`, 2.6.4 #71464): only turns after this
         /// sequence belong to its next report.
         #[serde(rename = "afterSeq", default, skip_serializing_if = "Option::is_none")]
         after_seq: Option<i64>,

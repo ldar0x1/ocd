@@ -29,14 +29,8 @@ pub const WRITE_DESCRIPTION: &str = "Create a new file or overwrite an existing 
 pub const PATCH_DESCRIPTION: &str = "Apply multi-file edits inside `*** Begin Patch` ... `*** End Patch`. Start each operation with `*** Add File: <path>` (every content line prefixed with `+`), `*** Delete File: <path>`, or `*** Update File: <path>` (optional `*** Move to: <path>`, then `@@ [context]` hunks with space/`-`/`+` line prefixes).";
 
 /// The Code Mode registration of a built-in tool, or `None` for a tool that stays direct. `shell` is the compatible
-/// shell's name, which both the direct and the Code Mode description of `shell` name; `shell_timeout` is
-/// `codemode_shell_timeout`, which gives `tools.shell` a `timeout` that stops its command (2.6.4, #69797).
-pub fn variant(tool: &Arc<dyn Tool>, shell: Option<&str>, shell_timeout: bool) -> Option<Arc<dyn Tool>> {
-    variant_with(tool, shell, shell_timeout, false)
-}
-
-/// [`variant`], where `join` (`subagent_join`, 2.6.4 #71445) lets `tools.shell` mark a command `persistent`.
-pub fn variant_with(tool: &Arc<dyn Tool>, shell: Option<&str>, shell_timeout: bool, join: bool) -> Option<Arc<dyn Tool>> {
+/// shell's name, which both the direct and the Code Mode description of `shell` name.
+pub fn variant(tool: &Arc<dyn Tool>, shell: Option<&str>) -> Option<Arc<dyn Tool>> {
     // Registered by another plugin under a built-in's name: left alone.
     if tool.options().namespace.is_some() {
         return None;
@@ -47,15 +41,13 @@ pub fn variant_with(tool: &Arc<dyn Tool>, shell: Option<&str>, shell_timeout: bo
         "read" | "websearch" => true,
         _ => return None,
     };
-    Some(Arc::new(CodeModeTool { inner: tool.clone(), idempotent, shell: shell.map(String::from), shell_timeout, join }))
+    Some(Arc::new(CodeModeTool { inner: tool.clone(), idempotent, shell: shell.map(String::from) }))
 }
 
 struct CodeModeTool {
     inner: Arc<dyn Tool>,
     idempotent: bool,
     shell: Option<String>,
-    shell_timeout: bool,
-    join: bool,
 }
 
 #[async_trait]
@@ -78,7 +70,7 @@ impl Tool for CodeModeTool {
         let direct = || self.inner.definition(&DefinitionContext::default());
         let described = |description: &str| ToolDefinition { description: description.into(), ..direct() };
         match self.inner.name() {
-            "shell" => Some(super::shell::code_mode_definition_join(self.shell.as_deref(), self.shell_timeout, self.join)),
+            "shell" => Some(super::shell::code_mode_definition(self.shell.as_deref())),
             "read" => Some(described(READ_DESCRIPTION)),
             "edit" => Some(described(EDIT_DESCRIPTION)),
             "write" => Some(described(WRITE_DESCRIPTION)),
@@ -100,13 +92,8 @@ impl Tool for CodeModeTool {
             && self.inner.name() == "shell"
             && let Some(object) = input.as_object_mut()
         {
-            // Code Mode input has no background parameter, and no timeout without `codemode_shell_timeout`: decoding
-            // drops the keys, so the command runs in the foreground until it exits or its timeout stops it (2.4.5,
-            // 2.6.4).
+            // Code Mode input has no background parameter: decoding drops the key (2.4.5).
             object.shift_remove("background");
-            if !ctx.config.codemode_shell_timeout {
-                object.shift_remove("timeout");
-            }
         }
         self.inner.execute(input, ctx).await
     }
@@ -114,49 +101,29 @@ impl Tool for CodeModeTool {
 
 #[cfg(test)]
 mod tests {
+    /// tool-shell.test.ts "gives Code Mode shells a timeout that stops the command and no background parameter"
+    /// (2.7.0): `tools.shell` takes a `timeout` and `persistent`, and its output is the direct tool's.
     #[test]
-    fn shell_definition_has_no_timeout_or_background() {
+    fn shell_definition() {
         let definition = super::super::shell::code_mode_definition(Some("bash"));
         let properties = definition.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.keys().collect::<Vec<_>>(), ["command", "workdir"]);
-        assert!(!definition.description.contains("Background commands return immediately"));
-        assert!(definition.description.contains("using bash."));
-        assert!(definition.description.ends_with(
-            "Commands run until they exit. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
-        ));
-        let output = definition.output_schema.unwrap();
-        assert!(output["properties"]["shellID"]["description"].as_str().unwrap().contains("A result without shellID is final"));
-    }
-
-    /// tool-shell.test.ts (2.6.4, #69797) "gives Code Mode shells a timeout that stops the command and no background
-    /// parameter": with `codemode_shell_timeout`, `tools.shell` takes a `timeout`, and its output has no `shellID` or
-    /// `pid` (a Code Mode command never moves to the background).
-    #[test]
-    fn shell_definition_with_the_timeout_flag() {
-        let definition = super::super::shell::code_mode_definition_for(Some("bash"), true);
-        let properties = definition.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.keys().collect::<Vec<_>>(), ["command", "workdir", "timeout"]);
+        assert_eq!(properties.keys().collect::<Vec<_>>(), ["command", "workdir", "timeout", "persistent"]);
         assert_eq!(
             properties["timeout"],
             serde_json::json!({
                 "type": "integer",
                 "minimum": 0,
-                "description": "Stops the command and throws after this many milliseconds (default 600000, max 7200000)."
+                "description": "Stops the command and throws after this many milliseconds (default 600000, 0 for no timeout)."
             })
         );
+        assert!(definition.description.contains("using bash."));
         assert!(definition.description.ends_with(
-            "A command still running after its timeout is stopped and the call throws. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
+            "A command still running after its timeout is stopped and the call throws. Before your final message, stop any background process you started that nobody needs after you finish. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
         ));
         assert!(!definition.description.contains("after their timeout move to the background"));
+        assert!(!definition.description.contains("Background commands return immediately"));
         let output = definition.output_schema.unwrap();
-        let keys: Vec<&String> = output["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["exitCode", "signal", "killed", "truncated", "fullOutputPath", "wallTimeSeconds", "output"]);
-        assert_eq!(output["properties"]["fullOutputPath"]["description"], "File with the full output, when output was truncated");
-        assert_eq!(
-            output["properties"]["output"]["description"],
-            "Combined stdout and stderr as one string; there are no separate stdout or stderr fields."
-        );
-        assert_eq!(output["required"], serde_json::json!(["exitCode", "truncated", "wallTimeSeconds", "output"]));
-        assert_eq!(super::super::shell::code_mode_definition_for(Some("bash"), false), super::super::shell::code_mode_definition(Some("bash")));
+        assert!(output["properties"]["shellID"]["description"].as_str().unwrap().contains("A result without shellID is final"));
+        assert_eq!(output, super::super::shell::direct_definition(Some("bash")).output_schema.unwrap());
     }
 }

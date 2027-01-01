@@ -408,7 +408,7 @@ impl Coordinator {
     }
 
     /// Waits for the key's execution in progress, if any, and says how it ended; starts nothing (a Code Mode
-    /// `agent()` wait joining its child's background-woken turn under `subagent_join`).
+    /// `agent()` wait joining its child's background-woken turn).
     pub async fn join(&self, key: &str) -> Option<Exit> {
         let exec = self.inner.executions.lock().get(key).cloned()?;
         Some(Self::wait(&exec).await)

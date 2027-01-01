@@ -19,7 +19,7 @@
 //! resumed (nothing saved, another build's, or the flag off) is reported interrupted, its saved run discarded and its
 //! running call failed with "Interrupted by server restart."; the commands such a call started are stopped. With
 //! `full_codemode`, the interruption notice of a script that was still running wakes its idle owner unless the owner
-//! is a Code Mode worker. Under `subagent_join` a resumed script's job starts only once surviving subagent jobs are
+//! is a Code Mode worker. A resumed script's job starts only once surviving subagent jobs are
 //! restored and rehydrated (2.6.4, #71470), its call still settled before any session continues its turn.
 
 use std::collections::HashSet;
@@ -34,7 +34,7 @@ use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::SessionError;
 use oc_tools::host::{JobRecovery, JobStatus};
 
-use crate::job::{parse_status, subagent_notice_with, SubagentNotice};
+use crate::job::{parse_status, subagent_notice, SubagentNotice};
 use crate::session::SessionError as Admission;
 use crate::runner::Engine;
 
@@ -501,16 +501,9 @@ impl Engine {
     /// `CodeModeJob.resume`: starts a resumed script as a background job under its run's ID and settles its call as
     /// still running (`backgrounded`) before its result can be delivered, so the session's continued turn sees it
     /// moved on rather than finding it still running and settling it interrupted.
-    fn start_resumed(self: &Arc<Self>, script: ResumedScript, settled: bool) {
+    fn start_resumed(&self, script: ResumedScript) {
         let ResumedScript { session_id, call, notification_id, execute, output, worker } = script;
-        let this = self.clone();
-        let (run_id, session) = (call.run_id.clone(), session_id.clone());
-        let started = move || {
-            if !settled {
-                this.settle_resumed_call(&session_id, &call);
-            }
-        };
-        crate::codemode_job::resume(self.app.clone(), run_id, session, notification_id, output, execute, worker, started);
+        crate::codemode_job::resume(self.app.clone(), call.run_id, session_id, notification_id, output, execute, worker);
     }
 
     /// Settles a resumed script's running call as moved to the background job of its run.
@@ -724,10 +717,8 @@ impl Engine {
         output: Option<String>,
         error: Option<String>,
     ) {
-        let JobRecovery::Subagent { parent_session_id, child_session_id, outstanding, .. } = recovery else { return };
-        // A report with a still-running list replays it only while `subagent_join` is off for the child (2.6.4).
-        let join = outstanding.as_ref().is_some_and(|o| !o.is_empty()) && self.subagent_join_of(child_session_id).await;
-        let Some(notice) = subagent_notice_with(status, output, error, Some(bg_nid.to_string()), recovery, join) else { return };
+        let JobRecovery::Subagent { parent_session_id, child_session_id, .. } = recovery else { return };
+        let Some(notice) = subagent_notice(status, output, error, Some(bg_nid.to_string()), recovery) else { return };
         match notices.synthetic(&self.app, notice, resume).await {
             Ok(()) => self.app.jobs.complete_background(bg_nid),
             Err(Admission::NotFound(_)) => self.app.jobs.complete_background(bg_nid),
@@ -777,8 +768,8 @@ impl Engine {
             return Recovered::None;
         }
         // An unclaimed running row is a held child whose turn already settled and released its claim: it is
-        // rehydrated as held below, but only while `subagent_join` is on for it, so flag-off restarts recover as before.
-        if !suspended_claims.contains(child_session_id) && self.subagent_join_of(child_session_id).await {
+        // rehydrated as held below.
+        if !suspended_claims.contains(child_session_id) {
             return Recovered::Held;
         }
         // An exhausted child is terminalized directly on the bus, outside the coordinator, so no report settles it.
@@ -788,14 +779,6 @@ impl Engine {
             return Recovered::None;
         }
         Recovered::Resume
-    }
-
-    /// `subagentJoinFor`: `subagent_join` at the session's location (off for a session that is gone).
-    async fn subagent_join_of(&self, session_id: &str) -> bool {
-        match self.app.sessions.get(session_id) {
-            Ok(session) => self.subagent_join_for(&session, false).await,
-            Err(_) => false,
-        }
     }
 
     /// `resumeSuspendedSessions` (called at managed server boot). Returns how many sessions it resumed.
@@ -1051,8 +1034,8 @@ impl Engine {
             if bg.status != JobStatus::Running {
                 continue;
             }
-            // A held child (no claim, `subagent_join` on) is neither resumed nor suspended.
-            if !suspended_claims.contains(child_session_id) && self.subagent_join_of(child_session_id).await {
+            // A held child (no claim) is neither resumed nor suspended.
+            if !suspended_claims.contains(child_session_id) {
                 continue;
             }
             children.insert(child_session_id.clone());
@@ -1162,31 +1145,21 @@ impl Engine {
         }
         // Resumed scripts start after the shell sweeps and before subagents and direct resumes, deepest children first
         // (recovery appends a kept child's script after its parent's), so a kept child's call is settled before its
-        // parent's wait resumes that child. Under `subagent_join` a resumed script's waits read the surviving subagent
-        // jobs, so its job starts only once those are restored and rehydrated (2.6.4, #71470); its call is settled
-        // here all the same. Started when dropped, so a sweep that fails part way still runs the scripts whose calls
-        // it settled.
+        // parent's wait resumes that child. A resumed script's waits read the surviving subagent jobs, so its job starts
+        // only once those are restored and rehydrated (2.6.4, #71470); its call is settled here all the same. Started
+        // when dropped, so a sweep that fails part way still runs the scripts whose calls it settled.
         struct StartLater(Arc<Engine>, Vec<ResumedScript>);
         impl Drop for StartLater {
             fn drop(&mut self) {
                 for script in std::mem::take(&mut self.1).into_iter().rev() {
-                    self.0.start_resumed(script, true);
+                    self.0.start_resumed(script);
                 }
             }
         }
-        let mut join_scripts = StartLater(self.clone(), Vec::new());
-        let mut normal = Vec::new();
-        for script in scripts {
-            if self.subagent_join_of(&script.session_id).await {
-                self.settle_resumed_call(&script.session_id, &script.call);
-                join_scripts.1.push(script);
-            } else {
-                normal.push(script);
-            }
+        for script in &scripts {
+            self.settle_resumed_call(&script.session_id, &script.call);
         }
-        for script in normal.into_iter().rev() {
-            self.start_resumed(script, false);
-        }
+        let scripts = StartLater(self.clone(), scripts);
         let mut resumable = Vec::new();
         let mut held = Vec::new();
         for bg in s.pending.iter().filter(|b| matches!(b.recovery, JobRecovery::Subagent { .. })) {
@@ -1257,7 +1230,7 @@ impl Engine {
             self.app.subagent_report.restore_held(child_session_id, *after_seq);
             crate::job::rehydrate_subagent(&self.app, bg.recovery.clone(), bg.notification_id.clone());
         }
-        drop(join_scripts);
+        drop(scripts);
         // Pokes wait for the last phase; a recheck that waits for its session to go idle pokes once that phase began.
         let defer = notices.defer.clone();
         let options = crate::subagent_report::Recheck { restart: true, poke: Some(Arc::new(move || !defer.load(Ordering::SeqCst))) };

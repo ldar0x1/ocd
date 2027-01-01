@@ -1941,16 +1941,10 @@ pub struct Experimental {
     /// Flag: the full Code Mode work in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
-    /// Flag: subagent work joins before it reports (2.6.4; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_join: Option<bool>,
     /// Flag: Code Mode top-level declarations kept across execute calls (2.4.6; needs `full_codemode`; opt-in only until
     /// 2.5.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode_repl: Option<bool>,
-    /// Flag: a `timeout` for the shell tool in Code Mode (2.6.4; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codemode_shell_timeout: Option<bool>,
     /// Flag: `agent()` and `llm()` in Code Mode scripts (2.4.3; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode_agents: Option<bool>,
@@ -2028,9 +2022,7 @@ impl Experimental {
             "model_speeds" => self.model_speeds,
             "tool_updates" => self.tool_updates,
             "full_codemode" => self.full_codemode,
-            "subagent_join" => self.subagent_join,
             "codemode_repl" => self.codemode_repl,
-            "codemode_shell_timeout" => self.codemode_shell_timeout,
             "codemode_agents" => self.codemode_agents,
             "machines" => self.machines,
             "home_memory" => self.home_memory,
@@ -2065,9 +2057,7 @@ impl Decode for Experimental {
             model_speeds: opt(o, "model_speeds")?,
             tool_updates: opt(o, "tool_updates")?,
             full_codemode: opt(o, "full_codemode")?,
-            subagent_join: opt(o, "subagent_join")?,
             codemode_repl: opt(o, "codemode_repl")?,
-            codemode_shell_timeout: opt(o, "codemode_shell_timeout")?,
             codemode_agents: opt(o, "codemode_agents")?,
             machines: opt(o, "machines")?,
             home_memory: opt(o, "home_memory")?,

@@ -1,4 +1,4 @@
-//! `subagent_join` (2.6.4, #71445, #71464, #71864; opt-in in a release): held subagent reports, persistent shells,
+//! Joined subagent reports (2.6.4, #71445, #71464, #71864; for everyone since 2.7.0, #75744): held subagent reports, persistent shells,
 //! and the cancel tool on a held child, against an OpenAI-compatible mock provider. `subagent-report.test.ts`,
 //! `subagent-completion.test.ts`, `session-store.test.ts`, `subagent-join-restart.test.ts`, `tool-cancel.test.ts`,
 //! `tool-subagent.test.ts` and `subagent-idle-e2e.test.ts`. One test function: the scenarios share one engine (the
@@ -280,14 +280,14 @@ fn tool_context(h: &Harness, session: &str) -> ToolContext {
         cancel: tokio_util::sync::CancellationToken::new(),
         stop: Default::default(),
         progress: Arc::new(|_| {}),
-        config: Arc::new(ToolConfig { subagent_join: true, ..Default::default() }),
+        config: Arc::new(ToolConfig::default()),
         host: Arc::new(NoHost),
     }
 }
 
 /// subagent-completion.test.ts (2.6.4, #71464).
 #[test]
-fn joins_texts_and_hides_outstanding_under_join() {
+fn joins_texts_and_ignores_a_recorded_snapshot() {
     let message = |text: &str| -> Message {
         serde_json::from_value(json!({
             "id": "msg_a", "type": "assistant", "agent": "build",
@@ -310,9 +310,7 @@ fn joins_texts_and_hides_outstanding_under_join() {
         outstanding: Some(vec![json!({"kind": "shell", "sessionID": "ses_c", "shellID": "sh_1", "command": "sleep 9"})]),
         after_seq: None,
     };
-    let shown = oc_core::job::subagent_notice(JobStatus::Completed, Some("done".into()), None, None, &recovery).unwrap();
-    assert!(shown.text.contains("state=\"running\"") && shown.text.contains("Background work still running:"));
-    let joined = oc_core::job::subagent_notice_with(JobStatus::Completed, Some("done".into()), None, None, &recovery, true).unwrap();
+    let joined = oc_core::job::subagent_notice(JobStatus::Completed, Some("done".into()), None, None, &recovery).unwrap();
     assert_eq!(joined.text, body("ses_c", "completed", "Audit", "done"));
 }
 
@@ -376,7 +374,7 @@ async fn subagent_join() {
         project.join("opencode.json"),
         json!({
             "model": "mock/m1",
-            "experimental": {"subagent_depth": 2, "subagent_join": true},
+            "experimental": {"subagent_depth": 2},
             "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
             "providers": {"mock": {
                 "name": "Mock",
@@ -396,7 +394,7 @@ async fn subagent_join() {
     engine.install();
     let h = Harness { app, engine, project: project.clone(), responder };
 
-    // ---- tool-subagent.test.ts "subagent_join wording simplifies idle wording while leaving flag-off unchanged"
+    // ---- tool-subagent.test.ts the wording of a launch
     let p = h.session("Parent", None).await;
     let args = launch("check things", "look around");
     h.respond(move |req| if req.child { Reply::Text("child done".into()) } else { parent(req, &args) });
@@ -628,17 +626,8 @@ async fn subagent_join() {
     let output = cancel.execute(json!({"ids": [child]}), tool_context(&h, &p)).await.unwrap();
     assert_eq!(output.output, Some(json!(format!("Cancelled {child}."))));
     assert!(oc_core::inbox::list(&h.app.bus, &grandchild).unwrap().is_empty());
-    // Without the flag the same idle child is nobody's running work.
-    let p = h.session("Parent", None).await;
-    let child = h.session("Idle child", Some(&p)).await;
-    let grandchild = h.session("Grandchild", Some(&child)).await;
-    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &grandchild, &oc_schema::id::message(), "user", json!({"text": "pending"}), Delivery::Queue, false)
-        .await
-        .unwrap();
-    let mut off = tool_context(&h, &p);
-    off.config = Arc::new(ToolConfig::default());
-    let output = cancel.execute(json!({"ids": [child]}), off).await.unwrap();
-    assert_eq!(output.output, Some(json!(format!("No running background work with id {child}."))));
+    cancel_cases(&h).await;
+    closed_child_case(&h).await;
 
     // ---- subagent-join-restart.test.ts
     restart_cases(&h).await;
@@ -656,6 +645,145 @@ fn insert_row(app: &App, nid: &str, recovery: &JobRecovery, status: &str) {
             )
         })
         .unwrap();
+}
+
+/// tool-cancel.test.ts (2.7.0): what `cancel` says of work that no longer runs.
+async fn cancel_cases(h: &Harness) {
+    let tool = oc_core::cancel_tool::CancelTool::new(&h.app);
+    let cancel = async |session: &str, ids: &[&str]| -> Vec<String> {
+        let output = tool.execute(json!({ "ids": ids }), tool_context(h, session)).await.unwrap();
+        output.output.unwrap().as_str().unwrap().lines().map(str::to_string).collect()
+    };
+    let finished = |id: &str| format!("{id} had already finished.");
+    let missing = |id: &str| format!("No running background work with id {id}.");
+    let script = |id: &str, session: &str, run: futures::future::BoxFuture<'static, Result<String, String>>, image: bool| {
+        let recovery = if image {
+            JobRecovery::Image { session_id: session.into(), path: "/tmp/out.png".into(), model: "test/model".into() }
+        } else {
+            JobRecovery::Codemode { session_id: session.into(), job_id: id.into() }
+        };
+        h.app
+            .jobs
+            .start_input(StartInput {
+                id: id.into(),
+                kind: if image { "generate_image" } else { "codemode" }.into(),
+                title: None,
+                metadata_session: None,
+                recovery: Some(recovery),
+                notification_id: None,
+                background: true,
+                run,
+            })
+            .notification_id
+            .expect("a notification ID")
+    };
+
+    // "reports non-subagent jobs as finished while settled or pending in the caller inbox"
+    let p = h.session("Cancel parent", None).await;
+    let other = h.session("Cancel other", None).await;
+    let rows = [
+        script("cm_cancel_done", &p, Box::pin(async { Ok("ok".into()) }), false),
+        script("img_cancel_failed", &p, Box::pin(async { Err("boom".into()) }), true),
+        script("cm_cancel_other_done", &other, Box::pin(async { Ok("ok".into()) }), false),
+    ];
+    for id in ["cm_cancel_done", "img_cancel_failed", "cm_cancel_other_done"] {
+        settled(h, id).await;
+    }
+    let notices = [
+        (&p, json!({"source": "codemode", "jobID": "cm_inbox", "state": "completed"})),
+        (&p, json!({"source": "shell", "jobID": "sh_inbox", "shellID": "sh_inbox", "state": "completed"})),
+        (&p, json!({"source": "generate_image", "jobID": "img_inbox", "state": "error"})),
+        (&p, json!({"source": "generate_video", "jobID": "vid_inbox", "state": "cancelled"})),
+        (&p, json!({"source": "shell", "shellID": "sh_user_only", "state": "completed"})),
+        (&other, json!({"source": "codemode", "jobID": "cm_other_inbox", "state": "completed"})),
+    ];
+    let mut admitted = Vec::new();
+    for (session, metadata) in notices {
+        let id = oc_schema::id::message();
+        let payload = json!({"text": "<background-result />", "metadata": metadata});
+        oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, session, &id, "synthetic", payload, Delivery::Steer, false).await.unwrap();
+        admitted.push((session.clone(), id));
+    }
+    assert_eq!(
+        cancel(&p, &["cm_cancel_done", "img_cancel_failed", "cm_inbox", "sh_inbox", "img_inbox", "vid_inbox", "sh_user_only", "cm_cancel_other_done", "cm_other_inbox"]).await,
+        [
+            finished("cm_cancel_done"),
+            finished("img_cancel_failed"),
+            finished("cm_inbox"),
+            finished("sh_inbox"),
+            finished("img_inbox"),
+            finished("vid_inbox"),
+            missing("sh_user_only"),
+            missing("cm_cancel_other_done"),
+            missing("cm_other_inbox"),
+        ]
+    );
+    // Once acknowledged and delivered out of the inbox, the job reads as missing again.
+    for row in &rows {
+        h.app.jobs.complete_background(row);
+    }
+    for (session, id) in &admitted {
+        h.app.cancel_inbox(session, id).await.unwrap();
+    }
+    assert_eq!(cancel(&p, &["cm_cancel_done", "cm_inbox"]).await, [missing("cm_cancel_done"), missing("cm_inbox")]);
+
+    // "does not report a quietly cancelled or non-quietly cancelled outbox job as finished"
+    script("cm_cancel_quiet", &p, Box::pin(futures::future::pending()), false);
+    assert_eq!(cancel(&p, &["cm_cancel_quiet"]).await, ["Cancelled cm_cancel_quiet."]);
+    assert_eq!(cancel(&p, &["cm_cancel_quiet"]).await, [missing("cm_cancel_quiet")]);
+    let row = script("cm_cancel_row", &p, Box::pin(futures::future::pending()), false);
+    h.app.jobs.cancel("cm_cancel_row");
+    assert_eq!(cancel(&p, &["cm_cancel_row"]).await, [missing("cm_cancel_row")]);
+    h.app.jobs.complete_background(&row);
+
+    // "distinguishes an idle direct child subagent from pending reports and missing ids"
+    let child = h.session("Idle direct child", Some(&p)).await;
+    let grandchild = h.session("Idle grandchild", Some(&child)).await;
+    let other_child = h.session("Other child", Some(&other)).await;
+    let automation = h
+        .app
+        .sessions
+        .create(CreateInput { id: Some(oc_core::automation::run_session_id("aut_cancel", 1)), parent_id: Some(p.clone()), ..Default::default() })
+        .await
+        .unwrap()
+        .id;
+    let worker = h.session("Worker child", Some(&p)).await;
+    let marker = json!({oc_core::codemode_agents::METADATA_KEY: {"childID": worker, "structured": false, "kind": "worker"}});
+    h.app.sessions.set_metadata(&worker, serde_json::from_value(marker).unwrap()).unwrap();
+    let ids = [child.as_str(), "not_a_session", "ses_cancel_missing", &other_child, &grandchild, &automation, &worker];
+    let mut expected = vec![format!("{child} is already idle.")];
+    expected.extend(ids[1..].iter().map(|id| missing(id)));
+    assert_eq!(cancel(&p, &ids).await, expected);
+    let payload = json!({"text": "<background-result />", "metadata": {"source": "subagent", "childID": child, "state": "completed"}});
+    oc_core::inbox::admit(&h.app.bus, &h.app.sessions.locks, &p, &oc_schema::id::message(), "synthetic", payload, Delivery::Steer, false).await.unwrap();
+    assert_eq!(cancel(&p, &[&child]).await, [finished(&child)]);
+}
+
+/// tool-subagent.test.ts (2.7.0): a closed Code Mode `agent()` child is refused before it is switched or prompted.
+async fn closed_child_case(h: &Harness) {
+    let p = h.session("Parent", None).await;
+    let child = h.session("Closed review", Some(&p)).await;
+    h.app.sessions.switch_agent(&child, "explore").unwrap();
+    let marker = json!({oc_core::codemode_agents::METADATA_KEY: {"childID": child, "structured": false, "closed": true}});
+    h.app.sessions.set_metadata(&child, serde_json::from_value(marker).unwrap()).unwrap();
+    let before = h.messages(&child).len();
+    let args = json!({"agent": "general", "description": "review", "prompt": "continue", "sessionID": child});
+    h.respond(move |req| if req.last.contains("\"tool\"") { Reply::Text("parent ack".into()) } else { Reply::Tool("subagent", args.clone()) });
+    h.prompt(&p, "start").await;
+    h.idle(&p).await;
+    let errors: Vec<String> = h
+        .messages(&p)
+        .iter()
+        .filter_map(|m| if let Message::Assistant(a) = m { Some(&a.content) } else { None })
+        .flatten()
+        .filter_map(|c| match c {
+            oc_schema::message::AssistantContent::Tool { state: oc_schema::message::ToolState::Error { error, .. }, .. } => Some(error.message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [format!("Session {child} is a closed Code Mode agent() child and can't be continued. Start a new subagent instead (omit sessionID).")]);
+    assert_eq!(h.app.sessions.get(&child).unwrap().agent.as_deref(), Some("explore"));
+    assert_eq!(h.messages(&child).len(), before);
 }
 
 async fn restart_cases(h: &Harness) {
@@ -691,6 +819,24 @@ async fn restart_cases(h: &Harness) {
     }
     assert!(h.job_rows(&p).is_empty());
     assert!(!h.suspended(&child));
+
+    // "reports only the latest assistant message when an unclaimed held row has no afterSeq" (2.7.0): a row an older
+    // version left without a cursor.
+    let p = h.session("Parent", None).await;
+    let child = h.session("Missing cursor", Some(&p)).await;
+    turns(h, &["First delegation answer", "Second delegation answer", "Latest delegation answer"]);
+    for turn in 1..=3 {
+        h.prompt(&child, &format!("{PREFIX}delegation {turn}")).await;
+        h.wait_reports(&p, turn).await;
+        h.idle(&child).await;
+    }
+    insert_row(&h.app, "msg_cursorless_row", &subagent(&p, &child, "Missing cursor"), "running");
+    h.engine.resume_suspended().await.unwrap();
+    let reports = h.wait_reports(&p, 4).await;
+    assert_eq!(reports.len(), 4);
+    assert_eq!(reports[3].0, "msg_cursorless_row");
+    assert_eq!(reports[3].1, body(&child, "completed", "Missing cursor", "Latest delegation answer"));
+    settled(h, &child).await;
 
     // "wakes a held subagent when its inbox already has pending work instead of reporting"
     let p = h.session("Parent", None).await;

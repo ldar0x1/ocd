@@ -46,6 +46,17 @@ fn session_cause(error: crate::session::SessionError) -> String {
     }
 }
 
+fn summary(session: oc_schema::types::SessionInfo) -> SessionSummary {
+    SessionSummary {
+        closed: crate::codemode_agents::closed(&session),
+        id: session.id,
+        parent_id: session.parent_id,
+        agent: session.agent,
+        model: session.model,
+        directory: session.location.directory,
+    }
+}
+
 impl CoreHost {
     /// Injects instruction files not already in the session's history as one synthetic message: each a local path
     /// read here, or a file already read elsewhere (a paired machine's, `gpu:/work/AGENTS.md`) with its content.
@@ -316,7 +327,7 @@ impl ToolHost for CoreHost {
 
     async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
         let s = self.app.sessions.get(session_id).map_err(session_cause)?;
-        Ok(SessionSummary { id: s.id, parent_id: s.parent_id, agent: s.agent, model: s.model, directory: s.location.directory })
+        Ok(summary(s))
     }
 
     async fn session_create(
@@ -338,7 +349,7 @@ impl ToolHost for CoreHost {
             })
             .await
             .map_err(|e| e.to_string())?;
-        Ok(SessionSummary { id: s.id, parent_id: s.parent_id, agent: s.agent, model: s.model, directory: s.location.directory })
+        Ok(summary(s))
     }
 
     async fn session_switch_agent(&self, session_id: &str, agent: &str) -> Result<(), String> {

@@ -1,9 +1,8 @@
 """Subagents in 2.3.0 (`core/session/execution/subagent-report.ts`, `job.ts`, `tool/plugin/subagent.ts`): a subagent
 always runs in the background (the tool returns at once, with no `background` input), and the parent gets a
-`<subagent>` report every time the child goes idle: after its first run, after each later run started over HTTP or by
-the child's own background work, for a child created directly over HTTP, and when the child is stopped. A report sent
-while the child still has background work lists it ("Background work still running:") and is tagged
-`state="running"`. Job rows are written when the job starts and updated in place as the report's outbox.
+`<subagent>` report every time the child goes idle: after its first run, after each later run started over HTTP, for a
+child created directly over HTTP, and when the child is stopped. Since 2.7.0 a child that still has background work
+reports once that work is done. Job rows are written when the job starts and updated in place as the report's outbox.
 
 The parent's requests and the child's race each other, so the requests are recorded per session, each list in order;
 durable events are compared per aggregate in `seq` order. A restart with a child in flight runs `serve --service`
@@ -117,26 +116,31 @@ def subagent_report_per_idle(ctx):
 
 @scenario("subagent")
 def subagent_report_running_work(ctx):
-    """the child starts a background shell and ends its turn: the report goes out at once, lists the running shell
-    and is tagged `state="running"`; the shell's notice wakes the child, which reports again when done."""
+    """the child starts a background shell and ends its turn: the report waits for the shell's notice to wake the
+    child, and then goes out once with the final text of both turns (since 2.7.0, #75744; until then a first report
+    went out at once, listing the running shell and tagged `state="running"`)."""
     ctx.set_script([
         launch("start the tests", "CHILD-T: run the tests", description="Run tests"),
         {"match": "working in the background", "text": "Launched the tests."},
         {"match": "CHILD-T: run the tests", "tools": [{"name": "shell", "id": "call_shell", "args": {
-            "command": "sleep 15; echo shell-done", "background": True, "description": "Run tests"}}]},
+            "command": "while [ ! -e release ]; do sleep 0.1; done; echo shell-$((1+1))", "background": True, "description": "Run tests"}}]},
         {"match": "CHILD-T", "text": "Tests started."},
-        {"match": "Tests started.", "text": "Waiting for the tests."},
-        {"match": "shell-done", "text": "Tests passed."},
+        {"match": "shell-2", "text": "Tests passed."},
         {"match": "Tests passed.", "text": "All done."},
     ])
     ctx.make_project()
     ctx.start()
     sid = ctx.create_session(title="Running work")
     ctx.prompt(sid, "start the tests")
-    wait_reports(ctx, sid, 1)
+    deadline = time.time() + 30
+    while len(ctx.mock.main_requests()) < 4 and time.time() < deadline:
+        time.sleep(0.05)
+    quiet(ctx, gap=1.0, timeout=3)
     child = child_of(ctx, sid)
     ctx.call("jobs.while_running", "GET", "/api/experimental/job")
-    wait_reports(ctx, sid, 2, timeout=30)
+    with open(os.path.join(ctx.project, "release"), "w") as f:
+        f.write("go")
+    wait_reports(ctx, sid, 1, timeout=30)
     record(ctx, sid, child)
 
 

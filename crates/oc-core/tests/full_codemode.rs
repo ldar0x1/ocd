@@ -186,12 +186,10 @@ async fn full_codemode_end_to_end() {
                 }
             }}
         });
-        // `all_flags` turns the Code Mode REPL on too since 2.5.1, and 2.6.4's `codemode_shell_timeout`; these
-        // programs are about tools and background scripts as upstream's flag-off tests have them, so both stay off
-        // (oc-tools' tests cover the shell timeout).
+        // `all_flags` turns the Code Mode REPL on too since 2.5.1; these programs are about tools and background scripts
+        // as upstream's flag-off tests have them, so it stays off.
         if let Some(flag) = flag {
-            config["experimental"] =
-                json!({ "full_codemode": flag, "all_flags": true, "codemode_repl": false, "codemode_shell_timeout": false });
+            config["experimental"] = json!({ "full_codemode": flag, "all_flags": true, "codemode_repl": false });
         }
         std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
         dir
@@ -304,11 +302,13 @@ async fn full_codemode_end_to_end() {
     // 2.6.4 pins `generate_image` and `generate_video` too (tool-image-generate.test.ts,
     // tool-video-generate.test.ts).
     assert_eq!(builtins, ["edit", "generate_image", "generate_video", "read", "shell", "websearch", "write"]);
-    // tool-shell.test.ts "gives Code Mode shells no timeout or background parameter".
+    // tool-shell.test.ts: a Code Mode shell takes a timeout (for everyone since 2.7.0) and `persistent`, never
+    // `background`.
     let shell = pinned.iter().find(|l| l.path == "shell").unwrap();
-    assert!(shell.line.contains("Commands run until they exit."), "{}", shell.line);
+    assert!(shell.line.contains("A command still running after its timeout is stopped and the call throws."), "{}", shell.line);
     assert!(shell.line.contains("Execute a shell command and return its output."), "{}", shell.line);
-    assert!(!shell.line.contains("timeout?:"), "{}", shell.line);
+    assert!(shell.line.contains("timeout?:") && shell.line.contains("(default 600000, 0 for no timeout)"), "{}", shell.line);
+    assert!(shell.line.contains("persistent?:"), "{}", shell.line);
     assert!(!shell.line.contains("background?:"), "{}", shell.line);
     assert!(!shell.line.contains("after their timeout move to the background"), "{}", shell.line);
     assert!(!shell.line.contains("Background commands return immediately"), "{}", shell.line);

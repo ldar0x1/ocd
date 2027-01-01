@@ -1,4 +1,4 @@
-//! Subagent reports per busy period (`core/session/execution/subagent-report.ts`, 2.3.0; 2.6.4's `subagent_join`).
+//! Subagent reports per busy period (`core/session/execution/subagent-report.ts`, 2.3.0).
 //!
 //! When a child session's busy period settles, its report to the parent is written to the `job` table (the
 //! "outbox") inside the terminal event's commit, together with the claim release. After the commit the report is
@@ -7,10 +7,10 @@
 //! driven directly (a session created with a `parentID` and prompted over HTTP) reports with a fresh one, but only
 //! when the period produced an assistant message, failed or was stopped.
 //!
-//! With `subagent_join` on (2.6.4, #71464, #71864; opt-in in a release) a succeeded turn whose child still owns work
-//! (background jobs other than persistent shells, pending prompts in its subtree, or active descendants) is *held*:
-//! its job keeps running across idle turns and no report is sent until that work joins. The report then carries the
-//! final assistant text of every turn since the task's prompt, and never a still-running list.
+//! A succeeded turn whose child still owns work (background jobs other than persistent shells, pending prompts in its
+//! subtree, or active descendants) is *held*: its job keeps running across idle turns and no report is sent until that
+//! work joins. The report then carries the final assistant text of every turn since the task's prompt, and never a list
+//! of running work (2.6.4's `subagent_join`, #71464, #71864; for everyone since 2.7.0, #75744).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,9 +25,6 @@ use oc_tools::host::{JobRecovery, JobStatus};
 
 use crate::app::App;
 use crate::job::{Jobs, SubagentOutboxReport, SubagentReportState, NO_TEXT};
-
-/// The opt-in flag (`subagent_join`, off in a release unless named or `all`).
-pub const FLAG: &str = "subagent_join";
 
 /// How a busy period ended (`SessionExecution.terminal`), without the shutdown interruption that reports nothing.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,13 +41,11 @@ pub fn should_hold(outcome: &Outcome) -> bool {
     *outcome == Outcome::Succeeded
 }
 
-/// A busy period's boundary: the `session.execution.started` sequence and the job generation bound to it, and
-/// `subagent_join` as the drain saw it at the session's location.
+/// A busy period's boundary: the `session.execution.started` sequence and the job generation bound to it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Period {
     pub started_seq: i64,
     pub bound_generation: Option<u64>,
-    pub subagent_join: Option<bool>,
 }
 
 /// A held report: the cursor its turns are read after, the generation it was bound to and the turn's outcome.
@@ -92,7 +87,6 @@ pub struct SubagentReport {
     /// Bumped by every `recheckAll`, so a hold decided across a concurrent quiet cancel is decided again.
     settled_version: AtomicU64,
     app: OnceLock<Weak<App>>,
-    engine: OnceLock<Weak<crate::runner::Engine>>,
 }
 
 /// The session columns a settlement reads inside its commit.
@@ -194,28 +188,24 @@ pub fn turn_final_assistants_after(c: &Connection, session: &str, after_seq: Opt
 }
 
 /// `resolveBody`: what a settled period reports, or nothing for an empty wake or control-only period without a job
-/// that promised a result. With `join` the report is the final text of every turn after the cursor.
-fn resolve_body(c: &Connection, session: &str, outcome: &Outcome, cursor: Option<i64>, background: bool, join: bool) -> Option<(JobStatus, String)> {
+/// that promised a result. A report is the final text of every turn after the cursor, or, without a cursor (a row an
+/// older version left, restored on a restart), of the last turn alone: the whole session is not replayed (2.7.0, #75827).
+fn resolve_body(c: &Connection, session: &str, outcome: &Outcome, cursor: Option<i64>, background: bool) -> Option<(JobStatus, String)> {
     match outcome {
         Outcome::Failed(message) => return Some((JobStatus::Error, message.clone())),
         Outcome::Interrupted => return Some((JobStatus::Cancelled, "Subagent cancelled".to_string())),
         Outcome::Succeeded => {}
     }
     // A corrupt message row must not abort the release or skip the outbox row.
-    if join {
-        return match turn_final_assistants_after(c, session, cursor) {
-            Err(e) => Some((JobStatus::Error, e.to_string())),
-            Ok(finals) if !finals.is_empty() => Some((JobStatus::Completed, crate::job::subagent_texts(&finals))),
-            Ok(_) if background => Some((JobStatus::Completed, NO_TEXT.to_string())),
-            Ok(_) => None,
-        };
-    }
-    match last_assistant_after(c, session, cursor) {
+    match turn_final_assistants_after(c, session, cursor) {
         Err(e) => Some((JobStatus::Error, e.to_string())),
-        Ok(Some(message)) => Some((JobStatus::Completed, crate::job::subagent_text(Some(&message)))),
+        Ok(finals) if !finals.is_empty() => {
+            let selected = if cursor.is_none() { &finals[finals.len() - 1..] } else { &finals[..] };
+            Some((JobStatus::Completed, crate::job::subagent_texts(selected)))
+        }
         // An empty wake or control-only period has no result to report unless a job promised one.
-        Ok(None) if background => Some((JobStatus::Completed, NO_TEXT.to_string())),
-        Ok(None) => None,
+        Ok(_) if background => Some((JobStatus::Completed, NO_TEXT.to_string())),
+        Ok(_) => None,
     }
 }
 
@@ -338,20 +328,13 @@ pub struct Settlement {
     background: bool,
     /// Whether anything beyond the claim release can happen.
     reports: bool,
-    /// Reports under `subagent_join`: the turns' final texts, no still-running list.
-    join: bool,
-    running: Vec<serde_json::Value>,
     post: Mutex<PostCommit>,
 }
 
 impl SubagentReport {
-    /// Wires the report to its app and engine: held reports read the flag, recheck and deliver on their own.
+    /// Wires the report to its app and engine: held reports recheck and deliver on their own.
     pub fn bind(&self, app: &Arc<App>) {
         let _ = self.app.set(Arc::downgrade(app));
-    }
-
-    pub fn bind_engine(&self, engine: &Arc<crate::runner::Engine>) {
-        let _ = self.engine.set(Arc::downgrade(engine));
     }
 
     fn app(&self) -> Option<Arc<App>> {
@@ -360,13 +343,6 @@ impl SubagentReport {
 
     pub fn started(&self, session: &str, period: Period) {
         self.periods.lock().insert(session.to_string(), period);
-    }
-
-    /// `setJoin`: the drain's reading of `subagent_join` at the session's location.
-    pub fn set_join(&self, session: &str, join: bool) {
-        if let Some(period) = self.periods.lock().get_mut(session) {
-            period.subagent_join = Some(join);
-        }
     }
 
     pub fn clear(&self, session: &str) {
@@ -379,43 +355,18 @@ impl SubagentReport {
         self.held.lock().contains_key(session)
     }
 
-    /// `subagentJoinEnabledFor`: `subagent_join` at the session's location; `require_live` only reads a location
-    /// already loaded, so a stuck one can't hold settlement up.
-    pub async fn join_enabled(&self, session: &oc_schema::types::SessionInfo, require_live: bool) -> bool {
-        let Some(engine) = self.engine.get().and_then(Weak::upgrade) else { return false };
-        engine.subagent_join_for(session, require_live).await
-    }
-
-    /// `prepare`: claim the job generation of this busy period and snapshot the child's outstanding work, or, with
-    /// `subagent_join`, hold a succeeded turn's report while the child still owns work.
+    /// `prepare`: claim the job generation of this busy period, or hold a succeeded turn's report while the child still
+    /// owns work.
     pub async fn prepare(&self, app: &Arc<App>, session: &str, outcome: Outcome) -> Settlement {
         let period = self.periods.lock().remove(session);
         let prior = self.held.lock().get(session).cloned();
-        let observed = if prior.is_none() { period.and_then(|p| p.subagent_join) } else { None };
-        // With the flag seen off during the drain, the job is marked settling before the session is read, exactly
-        // as without the flag.
-        let flag_off = observed == Some(false);
-        let early = flag_off.then(|| app.jobs.prepare_subagent_report(session, period.and_then(|p| p.bound_generation)));
         let initial = app.db.session_get(session).ok().flatten();
         let parent = initial.as_ref().and_then(|s| s.parent_id.clone());
         let marked = initial.as_ref().is_some_and(|s| crate::codemode_agents::session_marker(&s.id, s.metadata.as_ref()).is_some());
-        let live_job = !flag_off && app.jobs.get(session).is_some_and(|j| j.status == JobStatus::Running);
+        let live_job = app.jobs.get(session).is_some_and(|j| j.status == JobStatus::Running);
         let eligible = parent.is_some() && !crate::automation::is_run_session(session) && (!marked || live_job);
-        // The flag is read through the session's location; a root, a child that doesn't report, and a failed turn
-        // whose location isn't loaded skip it.
-        let join = match (&prior, observed, &initial) {
-            (Some(_), _, Some(info)) => self.join_enabled(info, false).await,
-            (Some(_), _, None) => false,
-            (None, Some(observed), _) => observed,
-            (None, None, Some(info)) if eligible => match &outcome {
-                Outcome::Succeeded => self.join_enabled(info, false).await,
-                Outcome::Failed(_) => self.join_enabled(info, true).await,
-                Outcome::Interrupted => false,
-            },
-            _ => false,
-        };
-        let saved = if join && prior.is_none() { app.jobs.subagent_after_seq(session) } else { None };
-        if join && should_hold(&outcome) && eligible {
+        let saved = if prior.is_none() && eligible { app.jobs.subagent_after_seq(session) } else { None };
+        if should_hold(&outcome) && eligible {
             let started_seq = match &prior {
                 Some(h) => h.started_seq,
                 None => saved.or(period.map(|p| p.started_seq)),
@@ -463,8 +414,6 @@ impl SubagentReport {
                     job: SubagentReportState::None,
                     background: live_job,
                     reports: false,
-                    join,
-                    running: vec![],
                     post: Mutex::new(PostCommit::None),
                 };
             }
@@ -477,17 +426,10 @@ impl SubagentReport {
         if prior.is_some() {
             self.held.lock().remove(session);
         }
-        let job = early.unwrap_or_else(|| app.jobs.prepare_subagent_report(session, bound_generation));
+        let job = app.jobs.prepare_subagent_report(session, bound_generation);
         // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent
         // through a Job reports back.
         let reports = (parent.is_some() && !crate::automation::is_run_session(session) && !marked) || job != SubagentReportState::None;
-        // Under `subagent_join` a report lists nothing: no outstanding list is built or stored.
-        let running = match (&parent, app.coordinator.get()) {
-            (Some(_), _) if join => vec![],
-            (Some(_), Some(c)) => crate::job::outstanding(app, session, &c.draining()),
-            (Some(_), None) => crate::job::outstanding(app, session, &[]),
-            _ => vec![],
-        };
         Settlement {
             session_id: session.to_string(),
             outcome,
@@ -495,8 +437,6 @@ impl SubagentReport {
             background: matches!(job, SubagentReportState::Background { .. }),
             job,
             reports,
-            join,
-            running,
             post: Mutex::new(PostCommit::None),
         }
     }
@@ -626,7 +566,7 @@ impl SubagentReport {
             HeldEnd::Cancelled => Some((JobStatus::Cancelled, "Subagent cancelled".to_string())),
             HeldEnd::Held => app
                 .db
-                .with(|c| Ok(resolve_body(c, session, &record.outcome, record.started_seq, background, true)))
+                .with(|c| Ok(resolve_body(c, session, &record.outcome, record.started_seq, background)))
                 .unwrap_or_else(|e| Some((JobStatus::Error, e.to_string()))),
         };
         let Some((status, body)) = resolved else {
@@ -669,7 +609,7 @@ impl SubagentReport {
             tracing::error!(sessionID = session, error = %e, "failed to record a held subagent report");
         }
         self.held.lock().remove(session);
-        let delivered = crate::bus::without_location_async(deliver_report(app, report, true, poke)).await;
+        let delivered = crate::bus::without_location_async(deliver_report(app, report, poke)).await;
         if let Err(e) = delivered {
             tracing::error!(sessionID = session, error = %e, "Held subagent report delivery failed");
         }
@@ -708,10 +648,9 @@ impl Settlement {
             return Ok(());
         };
         let background = matches!(self.job, SubagentReportState::Background { .. });
-        let Some((status, body)) = resolve_body(c, &self.session_id, &self.outcome, self.cursor, background, self.join) else {
+        let Some((status, body)) = resolve_body(c, &self.session_id, &self.outcome, self.cursor, background) else {
             return Ok(());
         };
-        // The outbox keeps the raw body and a snapshot of the work still running; delivery formats it (#64026).
         let (notification_id, mut recovery, started_at) = match &self.job {
             SubagentReportState::Background { notification_id, recovery, started_at } => {
                 (notification_id.clone(), recovery.clone(), Some(*started_at))
@@ -730,7 +669,7 @@ impl Settlement {
             ),
         };
         if let JobRecovery::Subagent { outstanding, .. } = &mut recovery {
-            *outstanding = Some(self.running.clone());
+            *outstanding = Some(vec![]);
         }
         let completed = status == JobStatus::Completed;
         let report = SubagentOutboxReport {
@@ -758,7 +697,7 @@ impl Settlement {
                 Ok(())
             }
             // Admitted by the global execution layer, outside any location (no envelope location).
-            PostCommit::Deliver(report) => crate::bus::without_location_async(deliver_report(app, report, self.join, true)).await,
+            PostCommit::Deliver(report) => crate::bus::without_location_async(deliver_report(app, report, true)).await,
         }
     }
 }
@@ -791,7 +730,7 @@ pub async fn publish_terminal(app: &App, session: &str, event: SessionEvent, set
 /// and pokes the parent unless `poke` is false (a restart sweep's deferred recheck). Stateless: a stop that raced the admission silenced the doorbell,
 /// so the poke cannot revive the parent, busy or idle; a reverted parent's doorbell stays muted until the revert
 /// clears. A running held job is released once delivery is over, whatever became of it.
-async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, join: bool, poke: bool) -> anyhow::Result<()> {
+async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, poke: bool) -> anyhow::Result<()> {
     let JobRecovery::Subagent { parent_session_id, child_session_id, .. } = &report.recovery else { return Ok(()) };
     if app.sessions.get(parent_session_id).is_err()
         || crate::codemode_agents::is_stopping(child_session_id)
@@ -809,14 +748,13 @@ async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport, join: bool
         }
     }
     let _unhold = Unhold(app, child_session_id);
-    let delivered = crate::job::deliver_subagent_with(
+    let delivered = crate::job::deliver_subagent(
         app,
         report.status,
         report.output.clone(),
         report.error.clone(),
         Some(report.notification_id.clone()),
         &report.recovery,
-        join,
     )
     .await;
     match delivered {

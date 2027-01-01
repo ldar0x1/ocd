@@ -1,5 +1,5 @@
-"""opencode 2.6.4's `subagent_join` in Code Mode (batch S19 of the 2.6.4 catch-up; opt-in in a release, so every
-scenario names it, with `codemode_agents`, in the project's config): an `agent()` wait and a worker's `ask()` join
+"""opencode 2.6.4's `subagent_join` in Code Mode (batch S19 of the 2.6.4 catch-up; opt-in until 2.7.0, and every
+scenario still names it, with `codemode_agents`, in the project's config): an `agent()` wait and a worker's `ask()` join
 the work their child owns before reading anything and answer with the final text of every turn since the task or the
 ask; the task no longer tells the child to wait for its background work; a persistent shell is not waited for and is
 stopped when the child closes (#71470).

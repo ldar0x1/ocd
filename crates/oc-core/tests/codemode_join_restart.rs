@@ -1,5 +1,5 @@
-//! Join scripts after a restart (2.6.4, #71470; `subagent-join-restart.test.ts` "registers its job before the
-//! resumed script waits", in ocd's terms): under `subagent_join` a script resumed by replay starts only once the
+//! Scripts after a restart (2.6.4, #71470; `subagent-join-restart.test.ts` "registers its job before the
+//! resumed script waits", in ocd's terms): a script resumed by replay starts only once the
 //! surviving subagent jobs are rehydrated, so its first live call already sees a held child's job as work its session
 //! owns. ocd resumes no script while an `agent()` call runs (`codemode_journal`), so the held row here is a plain
 //! subagent's; a durable `agent()` child of the resumed run is still kept (2.6.7), and one of a run no boot resumes is
@@ -154,7 +154,7 @@ async fn a_resumed_join_script_starts_after_held_subagents_are_rehydrated() {
             "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
         }},
         "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
-        "experimental": { "full_codemode": true, "subagent_join": true }
+        "experimental": { "full_codemode": true }
     });
     std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
 

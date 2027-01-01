@@ -237,10 +237,9 @@ async fn agent_waits_for_its_childs_own_background_script() {
     release.add_permits(1);
     wait_until("the parent's reply", || parent_turns.load(Ordering::SeqCst) >= 2).await;
     tokio::time::timeout(Duration::from_secs(120), app.coordinator().await_idle(&session.id)).await.unwrap();
-    // The parent reads the child's final turn, not the interim text it ended while its script still ran.
+    // The parent reads the final text of every turn since the task, once the child's script joined (2.7.0, #75744).
     let out = completed_text(&app, &session.id, "call-execute");
-    assert!(out.contains("child-final"), "{out}");
-    assert!(!out.contains("Still running"), "{out}");
+    assert!(out.contains("Still running\n\nchild-final"), "{out}");
     assert_eq!(cancels.load(Ordering::SeqCst), 0);
     assert_eq!(child_turns.load(Ordering::SeqCst), 3);
     // The child took its script's notice on its last turn, and is closed.
