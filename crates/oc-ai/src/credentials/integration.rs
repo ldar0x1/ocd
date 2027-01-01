@@ -676,12 +676,34 @@ async fn refresh_stored(
 /// `stale(value)` of `Credential.refresh`: whether the stored credential still needs the refresh (epoch ms `now`).
 pub type Stale = Arc<dyn Fn(&OAuthValue, u64) -> bool + Send + Sync>;
 
+/// The registry as the last finished rebuild left it, kept while `rebuilds` are running.
+#[derive(Default)]
+struct Settled {
+    rebuilds: usize,
+    entries: IndexMap<String, (IntegrationRef, Vec<Method>)>,
+}
+
+/// A registry rebuild in progress; it ends when this is dropped.
+pub struct Rebuild<'a>(&'a Integrations);
+
+impl Drop for Rebuild<'_> {
+    fn drop(&mut self) {
+        let mut settled = self.0.settled.write();
+        settled.rebuilds -= 1;
+        if settled.rebuilds == 0 {
+            settled.entries.clear();
+        }
+    }
+}
+
 /// The integration service (`Integration.Interface`): registry, connections, OAuth and command attempts.
 pub struct Integrations {
     store: Arc<dyn CredentialStore>,
     env: EnvSource,
     clock: Clock,
     registry: RwLock<IndexMap<String, Entry>>,
+    /// What readers see while the registry is registered again; see [`Integrations::rebuild`].
+    settled: RwLock<Settled>,
     revision: Mutex<u64>,
     attempts: Mutex<HashMap<String, OAuthAttempt>>,
     command_attempts: Mutex<HashMap<String, CommandAttemptState>>,
@@ -728,6 +750,7 @@ impl Integrations {
             env,
             clock,
             registry: RwLock::new(IndexMap::new()),
+            settled: RwLock::new(Settled::default()),
             revision: Mutex::new(0),
             attempts: Mutex::new(HashMap::new()),
             command_attempts: Mutex::new(HashMap::new()),
@@ -770,6 +793,39 @@ impl Integrations {
     /// Revision of integration definitions.
     pub fn revision(&self) -> u64 {
         *self.revision.lock()
+    }
+
+    /// Starts registering every integration again. Upstream's State applies a rebuild in one step; here it edits the
+    /// registry in place, so until the returned guard is dropped [`Integrations::list`] and [`Integrations::get`] show
+    /// the integrations as they were. MCP servers' integrations aren't part of a rebuild and always show as they are,
+    /// and so does one the rebuild adds.
+    pub fn rebuild(&self) -> Rebuild<'_> {
+        let mut settled = self.settled.write();
+        if settled.rebuilds == 0 {
+            settled.entries = self
+                .registry
+                .read()
+                .iter()
+                .filter(|(_, e)| e.reference.metadata.as_ref().and_then(|m| m.get("source")).and_then(Value::as_str) != Some("mcp"))
+                .map(|(id, e)| (id.clone(), (e.reference.clone(), e.methods.clone())))
+                .collect();
+        }
+        settled.rebuilds += 1;
+        Rebuild(self)
+    }
+
+    /// The ref and methods of integration `id`, for readers.
+    fn shown(&self, id: &str) -> Option<(IntegrationRef, Vec<Method>)> {
+        let settled = self.settled.read();
+        settled.entries.get(id).cloned().or_else(|| self.registry.read().get(id).map(|e| (e.reference.clone(), e.methods.clone())))
+    }
+
+    /// The ref and methods of every integration, for readers.
+    fn all_shown(&self) -> Vec<(IntegrationRef, Vec<Method>)> {
+        let settled = self.settled.read();
+        let registry = self.registry.read();
+        let live = registry.iter().filter(|(id, _)| !settled.entries.contains_key(*id));
+        settled.entries.values().cloned().chain(live.map(|(_, e)| (e.reference.clone(), e.methods.clone()))).collect()
     }
 
     // ---- registry editing (`Editor`) --------------------------------------------------------
@@ -996,11 +1052,7 @@ impl Integrations {
 
     /// One integration with its methods and current connections.
     pub async fn get(&self, id: &str) -> Result<Option<IntegrationInfo>, IntegrationError> {
-        let Some((reference, methods)) =
-            self.registry.read().get(id).map(|e| (e.reference.clone(), e.methods.clone()))
-        else {
-            return Ok(None);
-        };
+        let Some((reference, methods)) = self.shown(id) else { return Ok(None) };
         let (saved, shared) = self.saved_for(id).await?;
         let connections = self.resolve_connections(&methods, &saved, &shared);
         Ok(Some(self.project(&reference, methods, connections)))
@@ -1009,8 +1061,7 @@ impl Integrations {
     /// All integrations sorted by name.
     pub async fn list(&self) -> Result<Vec<IntegrationInfo>, IntegrationError> {
         let all = self.store.all().await.map_err(defect)?;
-        let entries: Vec<(IntegrationRef, Vec<Method>)> =
-            self.registry.read().values().map(|e| (e.reference.clone(), e.methods.clone())).collect();
+        let entries = self.all_shown();
         let mut out: Vec<IntegrationInfo> = entries
             .into_iter()
             .map(|(reference, methods)| {

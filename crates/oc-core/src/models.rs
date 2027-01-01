@@ -693,7 +693,12 @@ impl Models {
     /// OAuth implementations) applied, so its connections resolve before the location's catalog is built.
     pub async fn prepared_integrations(&self, key: &str) -> Arc<Integrations> {
         let state = self.location_integrations(key);
+        // A built catalog registered these already, and the plugins' and config's changes on top of them.
+        if state.builds.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return state.integrations.clone();
+        }
         if let Ok(snapshots) = self.models_dev.get().await {
+            let _rebuild = state.integrations.rebuild();
             for spec in catalog::models_dev::integrations(&snapshots) {
                 if let Some(name) = &spec.name {
                     state.integrations.update(&spec.id, |r| r.name = name.clone());
@@ -891,6 +896,7 @@ impl Models {
                 }
             }
         };
+        let rebuild = integrations.rebuild();
         register_specs(&dev_specs);
         self.register_builtin_integrations(&state, &snapshots, &sections);
         // opencode.provider.litellm (2.5.1; 2.6.4 drops the `litellm` flag): its integration while the plugin is on.
@@ -991,6 +997,7 @@ impl Models {
             }
         }
         register_specs(&config_specs);
+        drop(rebuild);
         let mut access = Access::new();
         for info in integrations.list().await.map_err(|e| anyhow::anyhow!("{e}"))? {
             let keys: Vec<String> = info.connections.iter().map(|c| c.key()).collect();
