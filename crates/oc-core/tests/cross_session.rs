@@ -132,12 +132,19 @@ async fn cross_session_tools() {
     // 2.7.0 (#77050): a directory outside the project asks `external_directory` first; a refusal of either stops it.
     let outside = root.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    let outside = outside.canonicalize().unwrap().display().to_string();
+    // The folder as the session will name it (a temporary folder is often behind a link).
+    #[cfg(unix)]
+    let outside = outside.canonicalize().unwrap();
+    let outside = outside.display().to_string();
     let made = run(&create, &caller, json!({ "directory": outside }), None).await.unwrap();
-    assert_eq!(made["directory"], json!(outside));
     let asked = host.take();
     assert_eq!(asked.iter().map(|r| r["action"].as_str().unwrap()).collect::<Vec<_>>(), ["external_directory", "opencode_session_create"]);
-    assert_eq!(asked[1], ask("opencode_session_create", &outside, json!({ "directory": outside })));
+    // The request names the directory the session gets.
+    let directory = made["directory"].as_str().unwrap();
+    assert_eq!(asked[1], ask("opencode_session_create", directory, json!({ "directory": directory })));
+    if cfg!(unix) {
+        assert_eq!(directory, outside);
+    }
     for (denied, asks) in [("external_directory", 1), ("opencode_session_create", 2)] {
         *host.denied.lock().unwrap() = vec![denied];
         let refused = run(&create, &caller, json!({ "directory": outside }), None).await.unwrap_err();

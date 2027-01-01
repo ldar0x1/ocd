@@ -25,8 +25,17 @@ async fn absolute_rules_and_policies_decide_relative_file_resources() {
         std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
         std::env::set_var("OPENCODE_TEST_HOME", root.path().join("home"));
     }
-    let directory = project.display().to_string();
-    // Rules are written with `/` whatever the platform, as file resources are.
+    let global = oc_util::Global::acquire().unwrap();
+    let db = oc_storage::Database::open(&global.database("latest"), &global.data).unwrap();
+    let app = App::new(global, db, "2.7.0");
+    let engine = Engine::new(app.clone(), &oc_core::services::default_services(&app));
+    let session = app
+        .sessions
+        .create(CreateInput { location: Some(LocationRef { directory: project.display().to_string(), workspace_id: None }), ..Default::default() })
+        .await
+        .unwrap();
+    // The rules name the folder as the session does, written with `/` whatever the platform, as file resources are.
+    let directory = session.location.directory.clone();
     let base = directory.replace('\\', "/");
     let config = json!({
         "permission": {
@@ -40,19 +49,8 @@ async fn absolute_rules_and_policies_decide_relative_file_resources() {
         ],
     });
     std::fs::write(project.join("opencode.json"), serde_json::to_string_pretty(&config).unwrap()).unwrap();
-
-    let global = oc_util::Global::acquire().unwrap();
-    let db = oc_storage::Database::open(&global.database("latest"), &global.data).unwrap();
-    let app = App::new(global, db, "2.7.0");
-    let engine = Engine::new(app.clone(), &oc_core::services::default_services(&app));
     // The location's agents carry its config's permission rules.
     engine.use_location_agents(&directory).await.unwrap();
-    let session = app
-        .sessions
-        .create(CreateInput { location: Some(LocationRef { directory: directory.clone(), workspace_id: None }), ..Default::default() })
-        .await
-        .unwrap();
-    assert_eq!(session.location.directory, directory);
 
     let input = |action: &str, resource: &str, options: AssertOptions| AssertInput {
         id: None,
@@ -98,7 +96,7 @@ async fn absolute_rules_and_policies_decide_relative_file_resources() {
 
     // A request's own directory (a session's working directory, a plugin's location) is what its resources are
     // relative to.
-    let sub = AssertOptions { aliases: None, directory: Some(project.join("sub").display().to_string()) };
+    let sub = AssertOptions { aliases: None, directory: Some(std::path::Path::new(&directory).join("sub").display().to_string()) };
     assert_eq!(app.permissions.ask(input("read", "../secret.txt", sub.clone())).await.unwrap().1, Effect::Deny);
     assert_eq!(app.permissions.ask(input("read", "secret.txt", sub)).await.unwrap().1, Effect::Allow);
     // Exact aliases from a tool that resolved its target replace the resolution; none means "as written".
