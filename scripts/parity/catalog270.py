@@ -138,8 +138,9 @@ def catalog270_signed_out(ctx):
             ctx.env_extra["OPENCODE_DISABLE_FREE_MODELS"] = flag
         ctx.start()
         ctx.booted()
-        _wait_models(ctx, lambda models: flag is not None or any(m.get("providerID") == "opencode" for m in models),
-                     timeout=30)
+        # With the free models off, LM Studio's are what is left; either binary may list nothing for a moment before.
+        expected = "lmstudio" if flag else "opencode"
+        _wait_models(ctx, lambda models: any(m.get("providerID") == expected for m in models), timeout=30)
         models = _models(ctx, f"{label}.model", record=False)
         ctx.rec(f"{label}.chat", [{"model": f"{m['providerID']}/{m['id']}", "free": _is_free(m), "cost": m.get("cost")}
                                   for m in models])
