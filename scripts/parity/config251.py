@@ -27,6 +27,8 @@ def _global_config(ctx):
 def _write_global(ctx, text):
     """The global config the patch edits, keeping the harness's dead local-provider endpoints."""
     providers = json.dumps({"providers": LOCAL_PROVIDERS})[1:-1]
+    # A scenario may write it before its first server, which makes the directory.
+    os.makedirs(os.path.dirname(_global_config(ctx)), exist_ok=True)
     with open(_global_config(ctx), "w") as f:
         f.write(text.replace("$PROVIDERS", providers))
 

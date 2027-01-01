@@ -107,7 +107,9 @@ def main():
     summary = []
     for sc in selected:
         diff, dumps = run_one(sc, [("upstream", args.upstream), ("rust", args.rust)], args.out, port)
-        status = "IDENTICAL" if not diff else f"DIFF ({sum(1 for l in diff if l[:1] in '+-') - 2} lines)"
+        # A scenario that raised compared nothing after that point, however alike the two dumps are.
+        raised = any("== EXCEPTION" in dumps[side] for side in ("upstream", "rust"))
+        status = "ERROR (the scenario raised)" if raised else "IDENTICAL" if not diff else f"DIFF ({sum(1 for l in diff if l[:1] in '+-') - 2} lines)"
         summary.append((sc.name, status))
         print(f"### {sc.name}: {status}  [upstream {dumps['upstream_time']:.1f}s, rust {dumps['rust_time']:.1f}s]",
               flush=True)
