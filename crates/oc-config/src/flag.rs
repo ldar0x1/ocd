@@ -25,7 +25,8 @@
 //! 2.7.0 adds `tool_updates` and `side_threads`, removes `no_project` with scratch sessions, and reads each flag from
 //! the highest-priority document that sets that key (#75956) instead of from the one document every other
 //! `experimental` setting comes from. It also graduates `subagent_join`, `codemode_shell_timeout`, `opencode_api`,
-//! `compaction_jobs` and `litellm_gateways`; those five keys stay here, with 2.6.7's texts and positions, until the
+//! `compaction_jobs` and `litellm_gateways`. `compaction_jobs` is gone from here (checkpoints always list the
+//! session's subagents and background jobs); the other four keys stay, with 2.6.7's texts and positions, until the
 //! batches that make their behaviour unconditional remove them (see docs/UPGRADE-2.7.0.md).
 
 use indexmap::IndexMap;
@@ -96,10 +97,6 @@ pub const REGISTRY: &[(&str, &str)] = &[
     (
         "opencode_api",
         "Let Code Mode scripts call the OpenCode HTTP API with fetch(\"opencode:///api/...\"), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.",
-    ),
-    (
-        "compaction_jobs",
-        "List a session's subagents, with their session IDs, and its running background jobs in its compaction checkpoints, so the agent can still continue or account for them after compacting.",
     ),
     (
         "sqlite_fts",
@@ -312,7 +309,6 @@ mod tests {
                 "home_memory",
                 "project_overlay",
                 "opencode_api",
-                "compaction_jobs",
                 "sqlite_fts",
                 "litellm_gateways",
                 "portkey",
@@ -325,11 +321,11 @@ mod tests {
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        // 2.7.0's registry has 22 keys. This one has 27 while the five flags 2.7.0 graduates (`subagent_join`,
-        // `codemode_shell_timeout`, `opencode_api`, `compaction_jobs`, `litellm_gateways`) wait for the batches that
-        // make their behaviour unconditional; without them the keys and their order are 2.7.0's.
-        assert_eq!(REGISTRY.len(), 27);
-        let graduating = ["subagent_join", "codemode_shell_timeout", "opencode_api", "compaction_jobs", "litellm_gateways"];
+        // 2.7.0's registry has 22 keys. This one has 26 while four of the five flags 2.7.0 graduates (`subagent_join`,
+        // `codemode_shell_timeout`, `opencode_api`, `litellm_gateways`) wait for the batches that make their behaviour
+        // unconditional (`compaction_jobs` is gone); without them the keys and their order are 2.7.0's.
+        assert_eq!(REGISTRY.len(), 26);
+        let graduating = ["subagent_join", "codemode_shell_timeout", "opencode_api", "litellm_gateways"];
         assert_eq!(
             REGISTRY.iter().map(|(k, _)| *k).filter(|k| !graduating.contains(k)).collect::<Vec<_>>(),
             [
@@ -357,7 +353,7 @@ mod tests {
                 "side_threads"
             ]
         );
-        // 2.7.0 removes `no_project` with scratch sessions; 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
+        // 2.7.0 removes `no_project` with scratch sessions and graduates `compaction_jobs`; 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
         // `identity_status` (its behaviour is the default); 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
         // `gateway_discovery`, `go_onboarding` and `session_tools` came and went between 2.5.1 and 2.6.4); 2.5.1 retires
         // `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its
@@ -365,6 +361,7 @@ mod tests {
         // alias; 2.3.1 retired `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
         let gone = [
             "no_project",
+            "compaction_jobs",
             "codemode_wait",
             "idle_compaction",
             "env_secrets",
@@ -387,7 +384,7 @@ mod tests {
         for gone in gone {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["no_project", "codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["no_project", "compaction_jobs", "codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -438,7 +435,6 @@ mod tests {
         );
         for key in [
             "codemode_agents",
-            "compaction_jobs",
             "browser_stream_tunnel",
             "model_promotions",
             "session_asset",
@@ -461,7 +457,7 @@ mod tests {
             schema_description("subagent_join").unwrap(),
             "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports. Defaults to on in local and dev builds and off in releases."
         );
-        for key in ["litellm", "identities", "mcp_skills", "identity_status", "codemode_wait", "idle_compaction", "env_secrets"] {
+        for key in ["litellm", "identities", "mcp_skills", "identity_status", "codemode_wait", "idle_compaction", "env_secrets", "compaction_jobs"] {
             assert_eq!(schema_description(key), None, "{key}");
         }
         assert_eq!(schema_description("mcp_events"), None);
@@ -538,7 +534,6 @@ mod tests {
     fn the_ordinary_flags_since_2_4_3_are_off_in_releases() {
         for key in [
             "codemode_agents",
-            "compaction_jobs",
             "browser_stream_tunnel",
             "model_promotions",
             "mcp_apps",

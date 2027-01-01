@@ -324,7 +324,10 @@ fn maps_openai_persistent_variant_switches_to_disabled_effort_updates() {
     }))
     .unwrap();
     let messages = oc_core::lower::to_llm_message(&switched, &astra("persistent"), "openai");
-    assert_eq!(serde_json::to_value(&messages).unwrap(), serde_json::to_value(vec![LlmMessage::effort(Some("disabled".into()), Some("high".into()))]).unwrap());
+    // The effort update carries the stored message's ID (2.7.0).
+    let effort = |id: &str| LlmMessage { id: Some(id.into()), ..LlmMessage::effort(Some("disabled".into()), Some("high".into())) };
+    assert_eq!(messages[0].id.as_deref(), Some("msg_model_switched_persistent"));
+    assert_eq!(serde_json::to_value(&messages).unwrap(), serde_json::to_value(vec![effort("msg_model_switched_persistent")]).unwrap());
     // Another provider's `persistent` turns effort off too (2.6.7, #74258).
     let other = ModelRef { provider_id: "opencode".into(), ..astra("persistent") };
     let switched: oc_schema::Message = serde_json::from_value(json!({
@@ -333,5 +336,6 @@ fn maps_openai_persistent_variant_switches_to_disabled_effort_updates() {
     }))
     .unwrap();
     let messages = oc_core::lower::to_llm_message(&switched, &other, "openai");
-    assert_eq!(serde_json::to_value(&messages).unwrap(), serde_json::to_value(vec![LlmMessage::effort(Some("disabled".into()), Some("high".into()))]).unwrap());
+    assert_eq!(messages[0].id.as_deref(), Some("msg_other"));
+    assert_eq!(serde_json::to_value(&messages).unwrap(), serde_json::to_value(vec![effort("msg_other")]).unwrap());
 }

@@ -1,6 +1,6 @@
-//! `compaction_jobs` (2.4.3 #65136, #66254): a checkpoint lists the session's subagents and its own running
-//! background jobs, read when the compaction lands. Ports the cases of `session-compaction.test.ts` against an
-//! OpenAI-compatible mock provider on 127.0.0.1.
+//! Checkpoint lists (2.4.3 #65136, #66254; the `compaction_jobs` flag until 2.7.0 made them unconditional, #75467):
+//! a checkpoint lists the session's subagents and its own running background jobs, read when the compaction lands.
+//! Ports the cases of `session-compaction.test.ts` against an OpenAI-compatible mock provider on 127.0.0.1.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,7 +162,8 @@ fn pair(id: &str, status: &str) -> (String, String) {
     (id.into(), status.into())
 }
 
-fn write_config(dir: &std::path::Path, port: u16, flagged: bool) {
+/// `experimental`: what a config written for an older release may still say about the graduated flag.
+fn write_config(dir: &std::path::Path, port: u16, experimental: Option<Value>) {
     std::fs::create_dir_all(dir).unwrap();
     let mut config = json!({
         "model": "mock/m1",
@@ -173,21 +174,26 @@ fn write_config(dir: &std::path::Path, port: u16, flagged: bool) {
             "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
         }}
     });
-    if flagged {
-        config["experimental"] = json!({"compaction_jobs": true});
+    if let Some(experimental) = experimental {
+        config["experimental"] = experimental;
     }
     std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
 }
 
+/// "compaction update prompt tells the model not to repeat subagents or background-work tags" (2.7.0; before, "…only
+/// under the compaction_jobs flag").
 #[test]
-fn prompt_mentions_subagents_only_under_the_flag() {
-    assert!(build_prompt(true, false, true).contains("<subagents>"));
-    assert!(!build_prompt(true, false, false).contains("<subagents>"));
-    assert!(build_prompt(false, false, true).contains("environment details like this session's ID."));
-    assert!(build_prompt(false, false, false).contains("environment details like the session ID."));
-    assert!(build_prompt(true, false, true).contains(
+fn update_prompt_tells_the_model_not_to_repeat_the_list_tags() {
+    let prompt = build_prompt(true, false);
+    assert!(prompt.contains("<subagents>"));
+    assert!(prompt.contains("<background-work>"));
+    assert!(prompt.contains(
         "Do not reproduce the `<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>` wrapper tags"
     ));
+    for update in [false, true] {
+        assert!(build_prompt(update, false).contains("environment details like this session's ID."));
+        assert!(!build_prompt(update, false).contains("the session ID"));
+    }
 }
 
 #[tokio::test]
@@ -223,10 +229,11 @@ async fn checkpoint_lists_subagents_and_background_jobs() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // The flag graduated in 2.7.0 (#75467): a config without the key, and one that still turns it off, both list.
     let off = root.join("off");
     let on = root.join("on");
-    write_config(&off, port, false);
-    write_config(&on, port, true);
+    write_config(&off, port, Some(json!({"compaction_jobs": false})));
+    write_config(&on, port, None);
 
     let global = oc_util::Global::acquire().unwrap();
     let db = oc_storage::Database::open(&global.database("latest"), &global.data).unwrap();
@@ -242,13 +249,19 @@ async fn checkpoint_lists_subagents_and_background_jobs() {
     engine.install();
     let h = H { app: app.clone(), engine, prompts };
 
-    // "compaction lists no subagents while the compaction_jobs flag is off"
+    // 2.7.0 removed "compaction lists no subagents while the compaction_jobs flag is off": a leftover
+    // `experimental.compaction_jobs: false` is an unknown key and changes nothing.
     let parent = h.session(&off).await;
     h.child(&parent, "ses_subagents_off_child", 100, &[]);
     h.shell(&parent, "sh_off", "run sh_off");
     let metadata = h.compact(&parent).await;
+    assert_eq!(ids(metadata.get("subagents")), vec![pair("ses_subagents_off_child", "idle")]);
+    assert_eq!(metadata["background"], json!([{ "kind": "shell", "sessionID": parent, "shellID": "sh_off", "command": "run sh_off" }]));
+    assert_eq!(h.prompts.lock().last().unwrap(), &build_prompt(false, false));
+    // A session with neither stores neither list.
+    let plain = h.session(&off).await;
+    let metadata = h.compact(&plain).await;
     assert!(metadata.get("subagents").is_none() && metadata.get("background").is_none(), "{metadata:?}");
-    assert_eq!(h.prompts.lock().last().unwrap(), &build_prompt(false, false, false));
 
     // "compaction lists running children first, then the newest idle direct children"
     let parent = h.session(&on).await;
@@ -260,7 +273,7 @@ async fn checkpoint_lists_subagents_and_background_jobs() {
     h.child(&parent, "ses_sub_archived", 100, &[("time_archived", json!(100))]);
     h.child("ses_sub_idle_10", "ses_sub_grandchild", 100, &[]);
     let metadata = h.compact(&parent).await;
-    assert_eq!(h.prompts.lock().last().unwrap(), &build_prompt(false, false, true));
+    assert_eq!(h.prompts.lock().last().unwrap(), &build_prompt(false, false));
     let mut expected = vec![pair("ses_sub_running", "running")];
     expected.extend(idle[1..].iter().rev().map(|id| pair(id, "idle")));
     assert_eq!(ids(metadata.get("subagents")), expected);
@@ -269,7 +282,7 @@ async fn checkpoint_lists_subagents_and_background_jobs() {
     // The update prompt names the list tags.
     h.turn(&parent).await;
     let _ = h.compact(&parent).await;
-    assert_eq!(h.prompts.lock().last().unwrap(), &build_prompt(true, false, true));
+    assert_eq!(h.prompts.lock().last().unwrap(), &build_prompt(true, false));
 
     // "compaction lists at most MAX subagents, even when more are running"
     let parent = h.session(&on).await;
@@ -342,4 +355,31 @@ async fn checkpoint_lists_subagents_and_background_jobs() {
     let rendered = oc_core::lower::to_llm_messages(&history, &model, None);
     let text = serde_json::to_string(&rendered).unwrap();
     assert!(text.contains("<background-work>\\n- shell (sh_long): python"), "{text}");
+
+    // "a fork drops the subagents and background jobs its parent's checkpoint listed"
+    let parent = h.session(&on).await;
+    h.child(&parent, "ses_fork_child", 100, &[]);
+    h.shell(&parent, "sh_fork", "run sh_fork");
+    let metadata = h.compact(&parent).await;
+    assert_eq!(ids(metadata.get("subagents")), vec![pair("ses_fork_child", "idle")]);
+    assert!(metadata.get("background").is_some());
+    let fork = app.sessions.fork(&parent, None).unwrap();
+    let checkpoints: Vec<_> = app
+        .db
+        .session_messages(&fork.id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, m)| match m {
+            Message::Compaction(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checkpoints.len(), 1);
+    assert!(matches!(&checkpoints[0].status, oc_schema::message::CompactionStatus::Completed { summary, .. } if summary == SUMMARY));
+    let kept = checkpoints[0].metadata.clone().unwrap_or_default();
+    assert!(kept.get("subagents").is_none() && kept.get("background").is_none(), "{kept:?}");
+    // The parent's own checkpoint keeps both.
+    let last = app.db.session_messages(&parent).unwrap().into_iter().map(|(_, m)| m).next_back().unwrap();
+    let Message::Compaction(original) = last else { panic!("{last:#?}") };
+    assert_eq!(original.metadata.unwrap_or_default(), metadata);
 }

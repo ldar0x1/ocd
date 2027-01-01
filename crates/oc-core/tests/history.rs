@@ -424,3 +424,166 @@ fn hides_instruction_updates_before_the_baseline_epoch() {
     // Clients still see every message.
     assert_eq!(db.session_messages(&sid).unwrap().iter().filter(|(_, m)| matches!(m, Message::System { .. })).count(), 2);
 }
+
+// ------------------------------------------------------------------------------------------
+// Paged task inputs (2.7.0): `session-native-compaction.test.ts`
+// ------------------------------------------------------------------------------------------
+
+/// Inserts a row at `seq` with `data` exactly as given (a row that must not be read holds `{}`).
+fn insert_at(db: &Database, session: &str, kind: &str, seq: i64, data: &str) {
+    db.with(|c| {
+        c.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, 0, 0, ?)",
+            rusqlite::params![id::message(), session, kind, seq, data],
+        )
+    })
+    .unwrap();
+}
+
+fn synthetic(db: &Database, session: &str, seq: i64, text: &str, source: &str) {
+    insert_at(db, session, "synthetic", seq, &json!({ "text": text, "metadata": { "source": source }, "time": { "created": 0 } }).to_string());
+}
+
+fn user_at(db: &Database, session: &str, seq: i64, text: &str) {
+    insert_at(db, session, "user", seq, &json!({ "text": text, "time": { "created": 0 } }).to_string());
+}
+
+/// Every page of `task_inputs` at `limit`, oldest first.
+fn drain_task_inputs(db: &Database, session: &str, limit: usize) -> Vec<String> {
+    let mut all: Vec<Message> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = history::task_inputs(db, session, limit, cursor).unwrap();
+        assert!(page.messages.len() < 2 * limit, "a page holds at most 2 * limit - 1 rows");
+        let mut next = page.messages;
+        next.append(&mut all);
+        all = next;
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    all.iter()
+        .map(|m| match m {
+            Message::User { text, .. } | Message::Synthetic { text, .. } => text.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+// "taskInputs pages users and automation in order and stops at a local summary"
+#[test]
+fn task_inputs_pages_users_and_automation_in_order_and_stops_at_a_local_summary() {
+    let (db, sid) = setup();
+    let native = |seq: i64| {
+        let data = json!({ "status": "completed", "reason": "auto", "summary": "", "native": { "messages": [] }, "time": { "created": 0 } });
+        insert_at(&db, &sid, "compaction", seq, &data.to_string());
+    };
+    // With limit 2 these rows hit every mix of full and partial user and automation pages.
+    user_at(&db, &sid, 0, "u0");
+    synthetic(&db, &sid, 1, "a1", "automation");
+    synthetic(&db, &sid, 2, "a2", "automation");
+    synthetic(&db, &sid, 3, "a3", "automation");
+    insert_at(&db, &sid, "assistant", 4, "{}");
+    native(5);
+    synthetic(&db, &sid, 7, "skip-shell", "shell");
+    synthetic(&db, &sid, 8, "a8", "automation");
+    user_at(&db, &sid, 9, "u9");
+    synthetic(&db, &sid, 10, "a10", "automation");
+    user_at(&db, &sid, 11, "u11");
+    user_at(&db, &sid, 12, "u12");
+    synthetic(&db, &sid, 13, "skip-subagent", "subagent");
+    native(14);
+    let expected = ["u0", "a1", "a2", "a3", "a8", "u9", "a10", "u11", "u12"];
+    assert_eq!(drain_task_inputs(&db, &sid, 2), expected);
+    // Any page size gives the same rows, and they are the task inputs of the local history.
+    for limit in [1, 3, 8, 128] {
+        assert_eq!(drain_task_inputs(&db, &sid, limit), expected, "limit {limit}");
+    }
+
+    // A local summary compaction bounds the read, unlike native compactions.
+    let summary = json!({ "status": "completed", "reason": "manual", "summary": "sum", "time": { "created": 0 } });
+    insert_at(&db, &sid, "compaction", 15, &summary.to_string());
+    user_at(&db, &sid, 16, "u16");
+    synthetic(&db, &sid, 17, "a17", "automation");
+    user_at(&db, &sid, 18, "u18");
+    user_at(&db, &sid, 19, "u19");
+    for limit in [1, 2, 8] {
+        assert_eq!(drain_task_inputs(&db, &sid, limit), ["u16", "a17", "u18", "u19"], "limit {limit}");
+    }
+}
+
+fn retained(db: &Database, session: &str, keep: u64) -> Vec<String> {
+    oc_core::compaction::retained_user_messages(db, session, &model(), &[], "openai", None, keep)
+        .unwrap()
+        .into_iter()
+        .map(|m| {
+            assert_eq!(m.role, Role::User);
+            m.content.iter().map(|p| match p { ContentPart::Text(t) => t.text.clone(), _ => String::new() }).collect()
+        })
+        .collect()
+}
+
+// "trigger compaction retains earlier users across pages of history in order": what the native trigger mechanism
+// reads (ocd has no native compaction request, so the read is tested on its own).
+#[test]
+fn retained_user_messages_cross_pages_of_history_in_order() {
+    let (db, sid) = setup();
+    let texts: Vec<String> = (0..120).map(|i| format!("Request {i}")).collect();
+    let mut seq = 0;
+    for (index, text) in texts.iter().enumerate() {
+        if index == 60 {
+            synthetic(&db, &sid, seq, "Synthetic context", "shell");
+            seq += 1;
+        }
+        user_at(&db, &sid, seq, text);
+        insert_at(&db, &sid, "assistant", seq + 1, &json!({
+            "agent": "build", "model": { "id": "gpt", "providerID": "openai" }, "content": [{ "type": "text", "text": "ok" }],
+            "time": { "created": 0 },
+        }).to_string());
+        seq += 2;
+    }
+    assert_eq!(retained(&db, &sid, 15_000), texts);
+    // The paged read and the whole-history read agree at every `keep`.
+    let all = history::load(&db, &sid, Boundary::Local).unwrap();
+    for keep in [0, 1, 3, 30, 100, 299, 300, 15_000] {
+        let whole: Vec<String> = oc_core::compaction::recent_user_messages(&all, &model(), &[], "openai", None, keep)
+            .into_iter()
+            .map(|m| m.content.iter().map(|p| match p { ContentPart::Text(t) => t.text.clone(), _ => String::new() }).collect())
+            .collect();
+        assert_eq!(retained(&db, &sid, keep), whole, "keep {keep}");
+    }
+}
+
+// "trigger compaction stops paging at keep without decoding older, assistant, or non-automation rows"
+#[test]
+fn retained_user_messages_stop_paging_at_keep_without_decoding_other_rows() {
+    let (db, sid) = setup();
+    // 26 prompts of 40 characters (10 tokens each): page 1 (8 = 80) fits `keep: 100`, page 2 (16, total 24 = 240) stops.
+    let texts: Vec<String> = (0..26).map(|i| format!("{:x<40}", format!("req-{i:02}-"))).collect();
+    assert!(texts.iter().all(|t| t.len() == 40));
+    // Rows a whole read of the "local" history would have to decode: each fails to.
+    insert_at(&db, &sid, "user", -3, "{}");
+    insert_at(&db, &sid, "assistant", -2, "{}");
+    insert_at(&db, &sid, "synthetic", -1, r#"{"metadata":{"source":"shell"}}"#);
+    assert!(history::task_inputs(&db, &sid, 128, None).is_err(), "the corrupt user row fails to decode when it is read");
+    let mut seq = 0;
+    for text in &texts[..20] {
+        user_at(&db, &sid, seq, text);
+        seq += 1;
+    }
+    // A non-automation synthetic inside the scanned range (between the 20th and 21st prompts) that does not decode.
+    insert_at(&db, &sid, "synthetic", seq, r#"{"metadata":{"source":"subagent"}}"#);
+    insert_at(&db, &sid, "assistant", seq + 1, "{}");
+    seq += 2;
+    for text in &texts[20..] {
+        user_at(&db, &sid, seq, text);
+        seq += 1;
+    }
+    assert_eq!(retained(&db, &sid, 100), texts[16..].to_vec());
+
+    // `keep: 0` retains nothing, even when a 1-character prompt estimates to 0 tokens.
+    user_at(&db, &sid, seq, "a");
+    assert_eq!(retained(&db, &sid, 1), ["a"]);
+    assert!(retained(&db, &sid, 0).is_empty());
+}

@@ -11,7 +11,8 @@ use std::time::Duration;
 use axum::{body::Body, response::Response, routing::post, Router};
 use oc_core::compaction::{build_prompt, CompactOutcome, Trigger};
 use oc_core::runner::{Engine, Loaded};
-use oc_core::{app::App, session::CreateInput};
+use oc_core::coordinator::Reason;
+use oc_core::{app::App, session::{CreateInput, PromptInput}};
 use oc_schema::event::SessionEvent;
 use oc_schema::message::CompactionReason;
 use oc_schema::types::LocationRef;
@@ -31,13 +32,34 @@ struct Mock {
     gate: Option<Arc<tokio::sync::Notify>>,
     /// Requests signal this, then fail with a non-retryable error.
     fail: Option<Arc<tokio::sync::Notify>>,
+    /// When set, only requests whose body contains one of these texts wait for `gate`.
+    gate_only: Option<Vec<String>>,
+    /// Requests the client gave up while they waited for `gate`.
+    aborted: usize,
+    /// The prompt token counts the next replies report, in order; 15 once it runs out.
+    usage: std::collections::VecDeque<u64>,
+}
+
+/// Counts a request whose handler is dropped while it waits: the client closed the connection.
+struct Waiting(Arc<Mutex<Mock>>, bool);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.lock().aborted += 1;
+        }
+    }
 }
 
 fn summary_reply() -> Response {
+    reply(15)
+}
+
+fn reply(prompt_tokens: u64) -> Response {
     let chunks = [
         json!({"id": "s", "choices": [{"index": 0, "delta": {"role": "assistant", "content": SUMMARY}}]}),
         json!({"id": "s", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-               "usage": {"prompt_tokens": 15, "completion_tokens": 6, "total_tokens": 21,
+               "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 6, "total_tokens": prompt_tokens + 6,
                          "prompt_tokens_details": {"cached_tokens": 3}, "completion_tokens_details": {"reasoning_tokens": 2}}}),
     ];
     let mut body = String::new();
@@ -171,6 +193,29 @@ impl Harness {
 
 }
 
+/// Waits, for at most a minute, until `done` holds.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    let waited = tokio::time::timeout(Duration::from_secs(60), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting for {what}");
+}
+
+/// The durable `session.compaction.*` and `session.usage.recorded` events of `session` published so far.
+fn compaction_events(events: &mut tokio::sync::broadcast::Receiver<oc_core::bus::Event>, session: &str) -> Vec<String> {
+    let mut kinds = vec![];
+    while let Ok(event) = events.try_recv() {
+        let compaction = event.kind.starts_with("session.compaction.") || event.kind == "session.usage.recorded";
+        if compaction && event.data["sessionID"] == json!(session) {
+            kinds.push(event.kind.clone());
+        }
+    }
+    kinds
+}
+
 /// Waits until the background summary held for the session has finished, however it ended.
 async fn settle(engine: &Engine, session_id: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -236,10 +281,11 @@ async fn scenarios() {
             let state = state.clone();
             async move {
                 let raw = body.0.to_string();
-                let (reject, gate, fail) = {
+                let (reject, gate, fail, usage) = {
                     let mut m = state.lock();
                     m.requests.push(body.0.clone());
-                    (m.reject.clone(), m.gate.clone(), m.fail.clone())
+                    let gated = m.gate_only.as_ref().is_none_or(|only| only.iter().any(|text| raw.contains(text)));
+                    (m.reject.clone(), m.gate.clone().filter(|_| gated), m.fail.clone(), m.usage.pop_front())
                 };
                 if reject.is_some_and(|r| raw.contains(&r)) {
                     return error(400, "context_length_exceeded", "prompt too long");
@@ -249,9 +295,11 @@ async fn scenarios() {
                     return error(400, "invalid_request", "provider down");
                 }
                 if let Some(gate) = gate {
+                    let mut waiting = Waiting(state.clone(), true);
                     gate.notified().await;
+                    waiting.1 = false;
                 }
-                summary_reply()
+                reply(usage.unwrap_or(15))
             }
         }),
     );
@@ -265,7 +313,9 @@ async fn scenarios() {
     let summary = root.join("summary");
     let on = root.join("on");
     let off = root.join("off");
+    let small = root.join("small");
     write_config(&summary, port, json!({"compaction": {"buffer": BUFFER}}));
+    write_config(&small, port, json!({"compaction": {"buffer": 2_000}}));
     write_config(&on, port, json!({"experimental": {"background_compaction": false}}));
     write_config(&off, port, json!({"compaction": {"background": false}, "experimental": {"background_compaction": true}}));
 
@@ -283,7 +333,7 @@ async fn scenarios() {
     engine.install();
     let h = Harness { app, engine, mock };
     // The cases borrow these; each case's closure copies the references.
-    let (h, summary, on, off) = (&h, &summary, &on, &off);
+    let (h, summary, on, off, small) = (&h, &summary, &on, &off, &small);
 
     // ---- summary cache prefix uses measured input with old reasoning (background = false, true)
     case(move || async move {
@@ -304,7 +354,7 @@ async fn scenarios() {
             assert!(!request["tools"].as_array().unwrap().is_empty(), "the unchanged request keeps its tools");
             // The normal request's system message, its conversation, then the summary prompt.
             assert_eq!(request["messages"].as_array().unwrap().len(), 1 + normal.messages.len() + 1, "background={background}");
-            assert_eq!(last_text(request), build_prompt(false, false, false));
+            assert_eq!(last_text(request), build_prompt(false, false));
             assert_eq!(request["max_completion_tokens"], json!(BUFFER), "background={background}");
         }
     })
@@ -358,7 +408,7 @@ async fn scenarios() {
         assert_eq!(requests.len(), 2);
         assert!(!requests[1]["tools"].as_array().unwrap().is_empty());
         assert_eq!(requests[1]["max_completion_tokens"], json!(BUFFER));
-        assert_eq!(last_text(&requests[1]), build_prompt(false, false, false));
+        assert_eq!(last_text(&requests[1]), build_prompt(false, false));
     })
     .await;
 
@@ -655,6 +705,172 @@ async fn scenarios() {
                 .map(oc_core::compaction::cache_lifetime),
             [300_000, 3_600_000, 90_000, 250, 172_800_000, 300_000, 300_000, 300_000]
         );
+    })
+    .await;
+
+    // ---- cancelling stops a background summary still being written (2.7.0, #76460)
+    case(move || async move {
+        h.reset();
+        // Only the background summary hangs, as on a slow provider; the compaction after it answers at once.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        h.mock.lock().gate = Some(gate.clone());
+        let history = precompute_history();
+        let near = h.context(&on, history.near.clone()).await;
+        let session = near.sel.session.id.clone();
+        let mut events = h.app.bus.subscribe();
+        h.engine.precompute(&near, false).await.unwrap();
+        eventually("the summary request", || h.requests().len() == 1).await;
+        assert!(h.engine.precompute_running(&session));
+        assert!(h.app.cancel_compaction(&session));
+        // The request is given up, nothing is held any more, and the stopped summary publishes nothing.
+        eventually("the summary request to be given up", || h.mock.lock().aborted == 1).await;
+        assert!(!h.engine.precompute_running(&session));
+        assert!(!h.app.cancel_compaction(&session));
+        assert_eq!(compaction_events(&mut events, &session), Vec::<String>::new());
+        h.mock.lock().gate = None;
+        // Compaction no longer waits for the stopped summary and writes its own.
+        assert_eq!(h.auto(&h.with(&near, history.due.clone())).await, CompactOutcome::Completed);
+        let requests = h.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]["messages"].to_string().contains("Third answer"));
+    })
+    .await;
+
+    // ---- a finished background summary is kept when the session is stopped: the next compaction can still use it
+    case(move || async move {
+        h.reset();
+        let history = precompute_history();
+        let near = h.context(&on, history.near.clone()).await;
+        let session = near.sel.session.id.clone();
+        h.engine.precompute(&near, false).await.unwrap();
+        settle(&h.engine, &session).await;
+        assert!(!h.app.cancel_compaction(&session));
+        assert!(!h.app.interrupt_execution(&session, Some(Reason::User), false));
+        assert_eq!(h.auto(&h.with(&near, history.due.clone())).await, CompactOutcome::Completed);
+        let requests = h.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0]["messages"].to_string().contains("Second answer"));
+    })
+    .await;
+
+    // ---- stops the background summary of an idle Session when it is interrupted (2.7.0, session-execution.test.ts)
+    case(move || async move {
+        h.reset();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        h.mock.lock().gate = Some(gate.clone());
+        let history = precompute_history();
+        let near = h.context(&on, history.near.clone()).await;
+        let session = near.sel.session.id.clone();
+        h.engine.precompute(&near, false).await.unwrap();
+        eventually("the summary request", || h.requests().len() == 1).await;
+        // A shutdown or an inactivity stop is not the user's: the summary keeps going.
+        assert!(!h.app.interrupt_execution(&session, Some(Reason::Shutdown), false));
+        assert!(!h.app.interrupt_execution(&session, Some(Reason::Inactivity), false));
+        assert!(h.engine.precompute_running(&session));
+        // The summary outlives the turn that started it, so the session is idle while it still runs.
+        assert!(!h.app.coordinator().is_active(&session));
+        assert!(!h.app.interrupt_execution(&session, Some(Reason::User), false));
+        eventually("the summary request to be given up", || h.mock.lock().aborted == 1).await;
+        assert!(!h.engine.precompute_running(&session));
+        // Another session's summary is untouched by this one's stop.
+        let other = h.context(&on, history.near.clone()).await;
+        h.engine.precompute(&other, false).await.unwrap();
+        eventually("the second summary request", || h.requests().len() == 2).await;
+        assert!(!h.app.stop_execution(&session, Reason::User).await);
+        assert!(h.engine.precompute_running(&other.sel.session.id));
+        h.mock.lock().gate = None;
+        gate.notify_one();
+        settle(&h.engine, &other.sel.session.id).await;
+        assert_eq!(h.mock.lock().aborted, 1);
+    })
+    .await;
+
+    // ---- a user's stop of a running turn stops the step and the background summary the turn before it started
+    case(move || async move {
+        h.reset();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut mock = h.mock.lock();
+            mock.gate = Some(gate.clone());
+            mock.gate_only = Some(vec!["You MUST summarize the conversation above".into(), "Third question".into()]);
+            // The first response measures 80k and the second 156k, past the point where a background summary starts.
+            mock.usage = [80_000, 156_000].into();
+        }
+        let location = LocationRef { directory: on.display().to_string(), workspace_id: None };
+        let created = CreateInput { location: Some(location), title: Some("Compaction".into()), agent: Some("build".into()), ..Default::default() };
+        let session = h.app.sessions.create(created).await.unwrap().id;
+        let mut events = h.app.bus.subscribe();
+        let prompt = |text: &'static str| {
+            let (h, session) = (&h, &session);
+            async move {
+                h.app.sessions.prompt(session, PromptInput { text: text.into(), ..Default::default() }).await.unwrap();
+                h.app.coordinator().wake(session);
+            }
+        };
+        let idle = || async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::timeout(Duration::from_secs(60), h.app.coordinator().await_idle(&session)).await.unwrap();
+        };
+        prompt("First question").await;
+        idle().await;
+        assert_eq!(h.requests().len(), 1);
+        assert!(!h.engine.precompute_running(&session));
+        prompt("Second question").await;
+        idle().await;
+        // The turn ended near the ceiling, so it left a background summary being written.
+        eventually("the summary request", || h.requests().len() == 3).await;
+        assert!(h.engine.precompute_running(&session));
+        prompt("Third question").await;
+        eventually("the third step's request", || h.requests().len() == 4).await;
+        assert!(h.app.interrupt_execution(&session, Some(Reason::User), false));
+        tokio::time::timeout(Duration::from_secs(60), h.app.coordinator().await_idle(&session)).await.unwrap();
+        // Both requests are given up, and the summary leaves no compaction behind.
+        eventually("both requests to be given up", || h.mock.lock().aborted == 2).await;
+        assert!(!h.engine.precompute_running(&session));
+        assert!(!h.app.cancel_compaction(&session));
+        let kinds = compaction_events(&mut events, &session);
+        assert!(kinds.iter().all(|kind| kind == "session.usage.recorded"), "{kinds:?}");
+        assert_eq!(h.requests().len(), 4);
+        h.mock.lock().gate = None;
+    })
+    .await;
+
+    // ---- a swapped-in background summary lists subagents started after it was written
+    case(move || async move {
+        h.reset();
+        let history = precompute_history();
+        let near = h.context(&on, history.near.clone()).await;
+        let session = near.sel.session.id.clone();
+        h.engine.precompute(&near, false).await.unwrap();
+        h.app
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, version, agent, title, time_created, time_updated) \
+                     SELECT 'ses_sub_late', project_id, id, 'ses_sub_late', directory, 'test', 'explore', 'ses_sub_late', 100, 100 FROM session_v2 WHERE id = ?1",
+                    [&session],
+                )
+            })
+            .unwrap();
+        assert_eq!(h.auto(&h.with(&near, history.due.clone())).await, CompactOutcome::Completed);
+        assert_eq!(h.requests().len(), 1);
+        let last = h.app.db.session_messages(&session).unwrap().into_iter().map(|(_, m)| m).next_back().unwrap();
+        let Message::Compaction(checkpoint) = last else { panic!("{last:#?}") };
+        let metadata = checkpoint.metadata.unwrap_or_default();
+        assert_eq!(metadata["subagents"], json!([{"id": "ses_sub_late", "agent": "explore", "title": "ses_sub_late", "status": "idle"}]));
+        assert_eq!(metadata["keepID"], json!(history.anchor.id()));
+    })
+    .await;
+
+    // ---- a buffer under the minimum reserve does not become the summary output limit (2.7.0)
+    case(move || async move {
+        h.reset();
+        // Legacy `reserved: 2000` is read as this buffer.
+        let context = h.context(&small, vec![text_user("Short conversation")]).await;
+        assert_eq!(h.manual(&context).await, CompactOutcome::Completed);
+        let requests = h.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["max_completion_tokens"], json!(16_000));
     })
     .await;
 

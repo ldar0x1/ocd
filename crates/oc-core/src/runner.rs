@@ -67,8 +67,6 @@ pub struct Engine {
     console_skill_downloads: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// The built-in `opencode.goal` plugin (`/goal`).
     pub goals: crate::goal::Goals,
-    /// Background summaries held per session (`compaction.background`).
-    pub(crate) precomputed: Mutex<HashMap<String, crate::compaction::Precomputed>>,
     /// The session clock (`Clock`), which background summaries, the `core/date` source and Persistent mode's
     /// reminders read. (2.6.4's idle compaction kept its timers here too; 2.6.7 removed it.)
     pub idle: crate::compaction::Idle,
@@ -192,7 +190,6 @@ impl Engine {
             go_refresh: Mutex::new(GoRefresh::default()),
             console_skill_downloads: Mutex::new(HashMap::new()),
             goals: Default::default(),
-            precomputed: Mutex::new(HashMap::new()),
             idle: Default::default(),
             automations: {
                 automations.set_engine(me.clone());
@@ -3279,6 +3276,11 @@ impl Driver for ExecutionDriver {
         let reach = if continued { inbox::Reach::Control } else { inbox::Reach::Input };
         let before = db.with(|c| inbox::boundary(c, key, reach)).ok();
         let r = self.engine.drain(key, force, Scope::Input, continued, cancel).await;
+        // Stopping the session stops its background summary too, which would otherwise keep retrying the provider
+        // (2.7.0, #76460). Here as well as where the stop is taken: the drain's last step may have started one since.
+        if self.engine.app.coordinator.get().and_then(|co| co.interruption(key)) == Some(Reason::User) {
+            self.engine.app.cancel_compaction(key);
+        }
         if let Err(DrainError::Failed(e)) = &r {
             tracing::error!(sessionID = key, error = %e, "Failed to drain Session");
             // A failed drain that consumed work can leave a control item or a queued prompt behind with no ring of its

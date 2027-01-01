@@ -52,6 +52,9 @@ pub struct App {
     pub home_memory: crate::home_memory::HomeMemory,
     /// Subagent reports per busy period, held across idle turns with `subagent_join` (2.6.4, #71464).
     pub subagent_report: Arc<crate::subagent_report::SubagentReport>,
+    /// Background summaries held per session (`compaction.background`). Here rather than with the runner so a stop
+    /// reaches them for an idle session too (2.7.0, #76460).
+    pub(crate) precomputed: parking_lot::Mutex<std::collections::HashMap<String, crate::compaction::Precomputed>>,
     /// The machines this server works on (2.4.5 `Machines.Service`, behind the `machines` flag), made on first use.
     machines: OnceLock<Arc<oc_machine::Machines>>,
 }
@@ -267,6 +270,7 @@ impl App {
             mcp_pool: oc_mcp::McpPool::new(),
             server_handoff: Arc::default(),
             subagent_report: Arc::default(),
+            precomputed: Default::default(),
             machines: OnceLock::new(),
         });
         app.subagent_report.bind(&app);
@@ -331,9 +335,20 @@ impl App {
     /// idle. With `resume`, when the control boundary has work (steered input, or a compaction or move) the doorbell
     /// rings again in the same transaction and the session is poked once the stop is accepted: queued prompts then
     /// drain in normal order after that work, with `input` scope. Returns whether an active execution was interrupted.
+    ///
+    /// A user's stop also stops the session's background summary (2.7.0, #76460): it outlives the turn that started
+    /// it, so it is stopped even when the session is idle.
     pub fn interrupt_execution(&self, session_id: &str, reason: Option<crate::coordinator::Reason>, resume: bool) -> bool {
-        let Some(c) = self.coordinator.get() else { return false };
         let reason = reason.or(Some(crate::coordinator::Reason::User));
+        let interrupted = self.interrupt_coordinator(session_id, reason, resume);
+        if reason == Some(crate::coordinator::Reason::User) {
+            self.cancel_compaction(session_id);
+        }
+        interrupted
+    }
+
+    fn interrupt_coordinator(&self, session_id: &str, reason: Option<crate::coordinator::Reason>, resume: bool) -> bool {
+        let Some(c) = self.coordinator.get() else { return false };
         let stopped = self.db.immediate(|conn| {
             let resumable = resume && crate::inbox::boundary(conn, session_id, crate::inbox::Reach::Control)?.drainable();
             crate::doorbell::silence(conn, session_id)?;

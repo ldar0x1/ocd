@@ -135,15 +135,11 @@ pub const NUDGE: &str = "The previous response did not fill in the required summ
 /// Summaries written with the previous template carry this catch-all heading.
 pub const LEGACY_HEADING: &str = "## Additional Context";
 
-/// `buildPrompt(update, legacy, jobs)`. `jobs`: the `compaction_jobs` flag, under which the checkpoint lists the
-/// session's subagents and background jobs itself.
-pub fn build_prompt(update: bool, legacy: bool, jobs: bool) -> String {
-    let intro = format!(
-        "Summarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like {}. The next agent receives current versions of all of these separately.",
-        if jobs { "this session's ID" } else { "the session ID" }
-    );
+/// `buildPrompt(update, legacy)`. The checkpoint lists the session's subagents and background jobs itself (always
+/// since 2.7.0, #75467; before, under the `compaction_jobs` flag), so the update prompt names those tags too.
+pub fn build_prompt(update: bool, legacy: bool) -> String {
     let shared = [
-        intro.as_str(),
+        "Summarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like this session's ID. The next agent receives current versions of all of these separately.",
         SUMMARY_TEMPLATE,
         SUMMARY_RULES,
         "Do not continue the task or call tools.",
@@ -161,11 +157,7 @@ pub fn build_prompt(update: bool, legacy: bool, jobs: bool) -> String {
     }
     parts.push("Newer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.");
     parts.push("Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.");
-    parts.push(if jobs {
-        "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>` wrapper tags from the previous checkpoint."
-    } else {
-        "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint."
-    });
+    parts.push("Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>` wrapper tags from the previous checkpoint.");
     parts.extend(shared);
     parts.join("\n\n")
 }
@@ -998,7 +990,9 @@ impl Run<'_> {
 
     /// The conversation as the runner would send it, after request hooks. The output limit leaves room for
     /// `budget`, the most `deliver` sends; the request prepared here can be larger when the conversation overshot
-    /// the threshold, and is only shrunk to fit after hooks have seen it.
+    /// the threshold, and is only shrunk to fit after hooks have seen it. A buffer under `RESERVE_MIN` still leaves
+    /// `RESERVE_MIN` for the summary, as `calculate_ceiling` does by default, so a small buffer does not become the
+    /// summary's output limit (2.7.0).
     async fn prepare(&self, messages: &[Message], budget: i64) -> Result<Prepared, Fail> {
         let (mut req, names) = self.engine.request(self.loaded, false);
         let model = self.model;
@@ -1026,10 +1020,12 @@ impl Run<'_> {
         crate::prompt::bound_media(&mut lowered, crate::media_limit::bounds(&self.session_id, model).as_ref());
         req.messages = lowered;
         req.tool_choice = None;
+        let limit = model.limit();
+        let input = budget.min(summary_room(limit.context, limit.input, None));
         let max = crate::prompt::output_limit(
             model.output_limit().max(0) as u64,
             model.context_limit().max(0) as u64,
-            Some((budget.max(0) as u64, 0)),
+            Some((input.max(0) as u64, 0)),
             0.0,
         );
         req.generation = Some(GenerationOptions { max_tokens: Some(max as f64), ..Default::default() });
@@ -1283,11 +1279,7 @@ impl Run<'_> {
         // A background summary covers all of its messages; what follows them is kept when it is swapped in.
         let keep_id = if self.background.is_some() { None } else { split.keep_id };
         let previous = previous_compaction(messages).and_then(previous_summary);
-        let prompt = build_prompt(
-            previous.is_some(),
-            previous.is_some_and(|s| s.contains(LEGACY_HEADING)),
-            oc_config::flag::enabled(&self.loaded.sel.location.entries, "compaction_jobs"),
-        );
+        let prompt = build_prompt(previous.is_some(), previous.is_some_and(|s| s.contains(LEGACY_HEADING)));
         let prepared = self.prepare(messages, budget).await?;
         // Size the unchanged request with the number that decided to compact: the last response's count plus an
         // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
@@ -1347,9 +1339,7 @@ impl Run<'_> {
             Ok(mut res) => {
                 // Read when the compaction lands, not when its summary was written: a background summary may
                 // predate them.
-                if oc_config::flag::enabled(&self.loaded.sel.location.entries, "compaction_jobs")
-                    && let Some(lists) = crate::compaction_lists::collect(&self.engine.app, &self.session_id)
-                {
+                if let Some(lists) = crate::compaction_lists::collect(&self.engine.app, &self.session_id) {
                     let mut metadata = lists;
                     metadata.extend(res.metadata.take().unwrap_or_default());
                     res.metadata = Some(metadata);
@@ -1445,7 +1435,7 @@ impl Engine {
                 return Ok(CompactOutcome::Skipped);
             }
         }
-        let held = self.precomputed.lock().remove(&loaded.sel.session.id);
+        let held = self.app.precomputed.lock().remove(&loaded.sel.session.id);
         let native = session_model.compaction.as_deref() == Some("native");
         let agent_model = if native { None } else { self.compaction_model(loaded).await };
         let model = agent_model.as_ref().unwrap_or(session_model);
@@ -1599,7 +1589,7 @@ impl Engine {
             return Ok(());
         }
         let session_id = loaded.sel.session.id.clone();
-        let existing = self.precomputed.lock().remove(&session_id);
+        let existing = self.app.precomputed.lock().remove(&session_id);
         let failed = existing.as_ref().is_some_and(|e| e.state.load(Ordering::SeqCst) == 2);
         let failures = existing.as_ref().map(|e| e.failures).unwrap_or(0) + failed as u32;
         if let Some(existing) = existing {
@@ -1611,7 +1601,7 @@ impl Engine {
                 None => false,
             };
             if keep {
-                self.precomputed.lock().insert(session_id, existing);
+                self.app.precomputed.lock().insert(session_id, existing);
                 return Ok(());
             }
             existing.cancel();
@@ -1657,7 +1647,7 @@ impl Engine {
             done.store(if result.is_ok() { 1 } else { 2 }, Ordering::SeqCst);
             result
         })));
-        self.precomputed.lock().insert(
+        self.app.precomputed.lock().insert(
             session_id,
             Precomputed {
                 first_id: messages.first().map(|m| m.id().to_string()),
@@ -1675,12 +1665,12 @@ impl Engine {
     /// Whether a background summary held for `session_id` is still being written (for tests that need it settled).
     #[doc(hidden)]
     pub fn precompute_running(&self, session_id: &str) -> bool {
-        self.precomputed.lock().get(session_id).is_some_and(|held| held.state.load(Ordering::SeqCst) == 0)
+        self.app.precomputed.lock().get(session_id).is_some_and(|held| held.state.load(Ordering::SeqCst) == 0)
     }
 
     /// Stops the background summaries of the sessions `matches` selects (their location closed).
     pub fn cancel_precomputed(&self, matches: impl Fn(&str) -> bool) {
-        self.precomputed.lock().retain(|session, held| {
+        self.app.precomputed.lock().retain(|session, held| {
             if matches(session) {
                 held.cancel();
                 false
@@ -1691,9 +1681,82 @@ impl Engine {
     }
 }
 
+impl crate::app::App {
+    /// `SessionCompaction.cancel` (2.7.0, #76460): stops and drops a background summary still being written, so an
+    /// interrupted session sends no more requests. A finished summary costs nothing to keep, and the next compaction
+    /// can still use it. Returns whether one was stopped.
+    pub fn cancel_compaction(&self, session_id: &str) -> bool {
+        let held = {
+            let mut precomputed = self.precomputed.lock();
+            match precomputed.get(session_id) {
+                Some(held) if held.state.load(Ordering::SeqCst) == 0 && !held.task.is_finished() => precomputed.remove(session_id),
+                _ => None,
+            }
+        };
+        let Some(held) = held else { return false };
+        tracing::info!(sessionID = session_id, keepID = %held.keep_id, reason = "interrupted", "background compaction discarded");
+        held.cancel();
+        true
+    }
+}
+
 /// `recentUserMessages`: the newest whole user messages and automation tasks within `keep` tokens (no skills, no
-/// other synthetic context), lowered for the model. Used by native trigger-mechanism compaction.
+/// other synthetic context), lowered for the model. Used by native trigger-mechanism compaction. Nothing is kept
+/// when `keep` is 0, even a message short enough to estimate to no tokens (2.7.0).
 pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modalities: &[String], provider: &str, api: Option<&str>, keep: u64) -> Vec<LlmMessage> {
+    if keep == 0 {
+        return vec![];
+    }
+    let mut sendable = task_input_messages(messages, model, input_modalities, provider, api);
+    crate::prompt::bound_media(&mut sendable, None);
+    let start = oldest_to_drop(&sendable, estimate_message, keep as i64);
+    sendable.split_off(start)
+}
+
+/// The first page of [`retained_user_messages`], and the most rows one page asks for of each kind.
+const RETAINED_PAGE: usize = 8;
+const RETAINED_PAGE_MAX: usize = 128;
+
+/// `retainedUserMessages` (2.7.0): [`recent_user_messages`] over the session's original transcript, read newest first
+/// only until older messages would fall outside `keep`, so a long session is not loaded whole.
+pub fn retained_user_messages(
+    db: &oc_storage::Database,
+    session_id: &str,
+    model: &ModelRef,
+    input_modalities: &[String],
+    provider: &str,
+    api: Option<&str>,
+    keep: u64,
+) -> anyhow::Result<Vec<LlmMessage>> {
+    if keep == 0 {
+        return Ok(vec![]);
+    }
+    let mut converted: Vec<LlmMessage> = Vec::new();
+    let mut cursor = None;
+    // Pages double, so a few large messages read little and many small ones take few queries; capping at 128 limits
+    // how many extra attachments one page hydrates before `keep` is checked.
+    let mut limit = RETAINED_PAGE;
+    loop {
+        let page = crate::history::task_inputs(db, session_id, limit, cursor)?;
+        // Lowering and the unsupported-media pass are per message, so only the new page is converted before media is
+        // bounded.
+        let mut next = task_input_messages(&page.messages, model, input_modalities, provider, api);
+        next.append(&mut converted);
+        converted = next;
+        let mut sendable = converted.clone();
+        crate::prompt::bound_media(&mut sendable, None);
+        let start = oldest_to_drop(&sendable, estimate_message, keep as i64);
+        if start > 0 || page.next.is_none() {
+            return Ok(sendable.split_off(start));
+        }
+        cursor = page.next;
+        limit = (limit * 2).min(RETAINED_PAGE_MAX);
+    }
+}
+
+/// `taskInputMessages`: the user messages and automation tasks among `messages`, without their skills, lowered for
+/// the model.
+fn task_input_messages(messages: &[Message], model: &ModelRef, input_modalities: &[String], provider: &str, api: Option<&str>) -> Vec<LlmMessage> {
     let users: Vec<Message> = messages
         .iter()
         .filter(|m| is_task_input(m))
@@ -1707,7 +1770,5 @@ pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modali
         .collect();
     let mut sendable = crate::lower::to_llm_messages(&users, model, None);
     crate::prompt::unsupported_parts(&mut sendable, input_modalities, provider, api);
-    crate::prompt::bound_media(&mut sendable, None);
-    let start = oldest_to_drop(&sendable, estimate_message, keep as i64);
-    sendable.split_off(start)
+    sendable
 }

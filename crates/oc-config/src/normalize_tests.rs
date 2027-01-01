@@ -1237,8 +1237,8 @@ fn v2_3_0_provider_tls_and_freeform() {
 }
 
 /// 2.4.3's new flags are `experimental` booleans in registry order: `codemode_agents` after `full_codemode`,
-/// `compaction_jobs` after `opencode_api`, `browser_stream_tunnel` after `sqlite_fts` (2.4.3's `mcp_skills` is gone
-/// in 2.6.4 and dropped like any unknown key).
+/// `browser_stream_tunnel` after `sqlite_fts` (2.4.3's `mcp_skills` is gone in 2.6.4 and its `compaction_jobs` in
+/// 2.7.0, each dropped like any unknown key).
 #[test]
 fn v2_4_3_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1246,14 +1246,14 @@ fn v2_4_3_experimental_flag_keys() {
         "opencode_api": true, "codemode_agents": true, "full_codemode": false,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"full_codemode":false,"codemode_agents":true,"opencode_api":true,"compaction_jobs":true,"sqlite_fts":false,"browser_stream_tunnel":true}"#;
+    let expected = r#"{"full_codemode":false,"codemode_agents":true,"opencode_api":true,"sqlite_fts":false,"browser_stream_tunnel":true}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
     let experimental = info.experimental.unwrap();
     assert_eq!(
         ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel"].map(|k| experimental.flag(k)),
-        [Some(true), None, Some(true), Some(true)]
+        [Some(true), None, None, Some(true)]
     );
 }
 
@@ -1310,8 +1310,9 @@ fn v2_6_4_experimental_flag_keys() {
 
 /// 2.7.0's `tool_updates` and `side_threads` are `experimental` booleans in registry order (`tool_updates` after
 /// `model_speeds`, `side_threads` after `sidebar_multi_select`); the removed `no_project` is dropped without a word,
-/// like any unknown key, whatever its value; a non-boolean new flag is dropped with a diagnostic. (The five flags
-/// 2.7.0 graduates are still keys here until their batches remove them.)
+/// like any unknown key, whatever its value, and so is the graduated `compaction_jobs`; a non-boolean new flag is
+/// dropped with a diagnostic. (The other four flags 2.7.0 graduates are still keys here until their batches remove
+/// them.)
 #[test]
 fn v2_7_0_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1332,6 +1333,14 @@ fn v2_7_0_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": { "no_project": "yes", "portkey": true } }));
     assert!(d.is_empty(), "{d:?}");
     assert_eq!(encoded["experimental"], json!({ "portkey": true }));
+
+    // `compaction_jobs` graduated: `true`, `false` and a value of the wrong type all go without a diagnostic.
+    for value in [json!(true), json!(false), json!("yes"), json!(1)] {
+        let (encoded, d) = normalized(json!({ "experimental": { "compaction_jobs": value, "portkey": true } }));
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(encoded["experimental"], json!({ "portkey": true }));
+        assert_eq!(Info::decode(&encoded).unwrap().experimental.unwrap().flag("compaction_jobs"), None);
+    }
 
     let (encoded, d) = normalized(json!({ "experimental": { "tool_updates": "yes", "side_threads": 1, "portkey": true } }));
     assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "tool_updates"], &["experimental", "side_threads"]]));

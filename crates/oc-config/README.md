@@ -143,7 +143,8 @@ agent/provider registries. It uses the functions below to do that work.
   and is off by default on every channel; `LOCAL_ONLY` (`opencode_api`, `google_ai_plan`) is off outside `local` and
   `dev` whatever is set. `UI` (`full_codemode`) is what `GET /api/experimental/flag` reports. `schema_description(key)` is the config
   schema's annotation. The registry has changed with every release since; `flag.rs`'s module documentation lists what
-  each one added and removed, up to 2.7.0's `tool_updates` and `side_threads` (and the end of `no_project`).
+  each one added and removed, up to 2.7.0's `tool_updates` and `side_threads` (and the end of `no_project` and of
+  `compaction_jobs`, whose behaviour is now unconditional).
 - `enabled(entries, key)` with this build's channel and the process's `OPENCODE_FLAGS`; every gate in oc-core reads
   it.
 

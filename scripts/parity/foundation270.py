@@ -26,12 +26,12 @@ from parity.registry import scenario
 METHODS = ("get", "put", "post", "delete", "patch")
 MIGRATION = "20261228052453_tool_state"
 
-# MASK: the five flags 2.7.0 graduates. ocd keeps each as a flag (in the registry, the config schema and the
-# OpenAPI document) until the batch that makes its behaviour unconditional removes it, and its entry here:
+# MASK: the flags 2.7.0 graduates. ocd keeps each as a flag (in the registry, the config schema and the
+# OpenAPI document) until the batch that makes its behaviour unconditional removes it, and its entry here
+# (`compaction_jobs` went with S3 and is compared again):
 PENDING_FLAGS = {
     "subagent_join": "S2",
     "codemode_shell_timeout": "S2",
-    "compaction_jobs": "S3",
     "opencode_api": "S10",
     "litellm_gateways": "S15",
 }
@@ -94,8 +94,8 @@ def foundation270_openapi(ctx):
     """/openapi.json: every operation with its method and path (2.7.0 has 216: no `experimental.location.scratch`,
     and the three `experimental.session.side.*`), the `types` of `GET /api/event` (unchanged), the
     `experimental` config keys in order with their descriptions, from every object schema with `all_flags`
-    (`tool_updates` after `model_speeds`, `side_threads` last, no `no_project`; the five graduating flags masked), and
-    the schemas 2.7.0 changes: `Model.ToolUpdate` wherever `supportsToolUpdates` names it, the voice token's
+    (`tool_updates` after `model_speeds`, `side_threads` last, no `no_project`; the graduating ones that are still
+    flags masked), and the schemas 2.7.0 changes: `Model.ToolUpdate` wherever `supportsToolUpdates` names it, the voice token's
     `expiresAt`, and the automation trigger's description."""
     ctx.set_script([])
     ctx.make_project()
@@ -182,7 +182,8 @@ def foundation270_config(ctx):
     """The config keeps `tool_updates` and `side_threads` in schema order (`tool_updates` after `model_speeds`,
     `side_threads` after `sidebar_multi_select`) and drops the removed `no_project` like any unknown key; one of the
     new keys that isn't a boolean is dropped (in its own directory, so the rest of the document stays). The five
-    graduating flags are named too and left out of the comparison until their batches (see PENDING_FLAGS)."""
+    graduating flags are named too; those that are still flags are left out of the comparison until their batches
+    (see PENDING_FLAGS)."""
     ctx.set_script([])
     ctx.make_project(config_extra={"experimental": {
         "side_threads": True, "sidebar_multi_select": False, "no_project": True, "tool_updates": False,

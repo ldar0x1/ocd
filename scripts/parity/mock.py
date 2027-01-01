@@ -18,7 +18,9 @@ Turn fields (all optional):
   delay: float               seconds to wait before answering
   stall: float               seconds to pause after the first content chunk (the step is visibly mid-stream)
   pace: float                seconds to wait between content chunks (chat completions; e.g. 0.005 = 200/s)
-  hang: true                 never answer (until the client disconnects or the mock stops)
+  hang: true                 never answer (until the client disconnects or the mock stops). Over HTTP, `Mock.hung`
+                             gets one entry per hung request once it ends: the turn's `match` and whether the client
+                             closed the connection
   match: str                 only consume this turn for requests whose JSON body contains the substring
   coalesce: true             chat completions: send the whole answer (content chunks, finish chunk, [DONE]) in one write,
                              so the client reads its frames together
@@ -251,6 +253,8 @@ class Mock:
             # its client to close.
             self.post_ports = []
             self.lingered = []
+            # One entry per `hang` request that ended (see `_hang`).
+            self.hung = []
 
     def _record(self, kind, path, body, headers, **extra):
         with self.lock:
@@ -322,8 +326,7 @@ class Mock:
         if turn.get("delay"):
             time.sleep(turn["delay"])
         if turn.get("hang"):
-            while not self.stopping.is_set():
-                time.sleep(0.05)
+            self._hang(h, turn)
             return
         if turn.get("status"):
             payload = json.dumps(turn.get("body", {"error": {"message": "mock error", "type": "server_error"}})).encode()
@@ -420,6 +423,26 @@ class Mock:
             self.title_done_at = time.time()
             self.title_done.set()
 
+    def _hang(self, h, turn):
+        """Never answers: waits until the client closes the connection (a request it gave up) or the mock stops, and
+        notes which in `hung`."""
+        closed = False
+        h.connection.settimeout(0.05)
+        while not self.stopping.is_set():
+            try:
+                if h.connection.recv(1) == b"":
+                    closed = True
+                    break
+            except socket.timeout:
+                continue
+            except OSError:
+                # A reset: the client dropped the connection.
+                closed = True
+                break
+        with self.lock:
+            self.hung.append({"match": turn.get("match"), "closed": closed})
+        h.close_connection = True
+
     def _answer_linger(self, h, turn):
         """A chat-completions answer whose HTTP body outlives its `[DONE]` (see `linger` above)."""
         cid = "chatcmpl-mock"
@@ -477,8 +500,7 @@ class Mock:
         if turn.get("delay"):
             time.sleep(turn["delay"])
         if turn.get("hang"):
-            while not self.stopping.is_set():
-                time.sleep(0.05)
+            self._hang(h, turn)
             return True
         if turn.get("status"):
             payload = json.dumps(turn.get("body", {"error": {"message": "mock error", "type": "server_error"}})).encode()

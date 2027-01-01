@@ -1966,9 +1966,6 @@ pub struct Experimental {
     /// Local-only flag: `opencode:///api/...` from Code Mode (never on in an ocd build).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode_api: Option<bool>,
-    /// Flag: subagents and background jobs in compaction checkpoints (2.4.3; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compaction_jobs: Option<bool>,
     /// Flag: the SQLite full-text index of sessions (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
@@ -2045,7 +2042,6 @@ impl Experimental {
             "home_memory" => self.home_memory,
             "project_overlay" => self.project_overlay,
             "opencode_api" => self.opencode_api,
-            "compaction_jobs" => self.compaction_jobs,
             "sqlite_fts" => self.sqlite_fts,
             "litellm_gateways" => self.litellm_gateways,
             "portkey" => self.portkey,
@@ -2085,7 +2081,6 @@ impl Decode for Experimental {
             home_memory: opt(o, "home_memory")?,
             project_overlay: opt(o, "project_overlay")?,
             opencode_api: opt(o, "opencode_api")?,
-            compaction_jobs: opt(o, "compaction_jobs")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
             litellm_gateways: opt(o, "litellm_gateways")?,
             portkey: opt(o, "portkey")?,

@@ -1,5 +1,6 @@
-//! The lists a checkpoint stores when it lands under the `compaction_jobs` flag (2.4.3 #65136, #66254):
-//! `SessionCompactionSubagents.collect` and `SessionCompactionBackground.collect`. `lower.rs` renders them.
+//! The lists a checkpoint stores when it lands (2.4.3 #65136, #66254; in every build since 2.7.0, #75467, and
+//! under the `compaction_jobs` flag before): `SessionCompactionSubagents.collect` and
+//! `SessionCompactionBackground.collect`. `lower.rs` renders them.
 
 use serde_json::{json, Value};
 

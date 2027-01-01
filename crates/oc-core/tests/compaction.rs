@@ -307,7 +307,7 @@ const EXPECTED_RULES: &str = "Rules:
 
 fn shared() -> String {
     [
-        "Summarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.",
+        "Summarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like this session's ID. The next agent receives current versions of all of these separately.",
         EXPECTED_TEMPLATE,
         EXPECTED_RULES,
         "Do not continue the task or call tools.",
@@ -319,7 +319,7 @@ fn shared() -> String {
 const UPDATE_TAIL: [&str; 3] = [
     "Newer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.",
     "Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.",
-    "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.",
+    "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>` wrapper tags from the previous checkpoint.",
 ];
 
 #[test]
@@ -331,16 +331,16 @@ fn prompt_verbatim() {
         "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template."
     );
     assert_eq!(
-        build_prompt(false, false, false),
+        build_prompt(false, false),
         format!(
             "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\n\n{}",
             shared()
         )
     );
     // `legacy` only matters for updates
-    assert_eq!(build_prompt(false, true, false), build_prompt(false, false, false));
+    assert_eq!(build_prompt(false, true), build_prompt(false, false));
     assert_eq!(
-        build_prompt(true, false, false),
+        build_prompt(true, false),
         format!(
             "Update the existing checkpoint in the conversation above into one consolidated summary.\n\n{}\n\n{}",
             UPDATE_TAIL.join("\n\n"),
@@ -348,7 +348,7 @@ fn prompt_verbatim() {
         )
     );
     assert_eq!(
-        build_prompt(true, true, false),
+        build_prompt(true, true),
         format!(
             "Update the existing checkpoint in the conversation above into one consolidated summary.\n\nThe existing checkpoint was written with an earlier format that recorded far more detail than this one asks for. Rewrite it at the level of detail described below rather than carrying its detail forward. Keep its requirements, decisions, and open questions; they came from earlier conversation with the user.\n\n{}\n\n{}",
             UPDATE_TAIL.join("\n\n"),
@@ -780,6 +780,10 @@ fn recent_user_messages_within_keep() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].id.as_deref(), Some("u2"));
     assert_eq!(recent_user_messages(&msgs, &model_ref(), &[], "mock", None, 1_000).len(), 2);
+    // 2.7.0: `keep: 0` retains nothing, even when a 1-character prompt estimates to 0 tokens.
+    let tiny = vec![user("u1", "a")];
+    assert_eq!(recent_user_messages(&tiny, &model_ref(), &[], "mock", None, 1).len(), 1);
+    assert!(recent_user_messages(&tiny, &model_ref(), &[], "mock", None, 0).is_empty());
 }
 
 /// `isTaskInput` (2.6.4, #71388): a task an automation handed the session is kept like a user message; other
@@ -985,7 +989,7 @@ async fn compacts_against_mock_provider() {
         let messages = bodies[0]["messages"].as_array().unwrap();
         let last = messages.last().unwrap();
         assert_eq!(last["role"], "user");
-        assert_eq!(last["content"].as_str().map(str::to_string).unwrap_or_else(|| last["content"][0]["text"].as_str().unwrap().to_string()), build_prompt(false, false, false));
+        assert_eq!(last["content"].as_str().map(str::to_string).unwrap_or_else(|| last["content"][0]["text"].as_str().unwrap().to_string()), build_prompt(false, false));
         let raw = serde_json::to_string(messages).unwrap();
         assert!(raw.contains("first question") && raw.contains("answer 1"));
         assert!(!raw.contains("second question"), "{raw}");

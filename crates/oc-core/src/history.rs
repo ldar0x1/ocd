@@ -197,6 +197,83 @@ fn with_recent_text(db: &Database, session: &str, mut entries: Vec<(i64, Message
     Ok(entries)
 }
 
+/// Where the next, older page of [`task_inputs`] starts (`TaskInputsCursor`): rows before `before`, down to the local
+/// compaction boundary `after`, resolved once so compaction rows are scanned once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskInputsCursor {
+    pub before: i64,
+    pub after: Option<i64>,
+}
+
+/// One page of [`task_inputs`], in sequence order; `next` is `None` once the boundary is reached.
+#[derive(Debug)]
+pub struct TaskInputs {
+    pub messages: Vec<Message>,
+    pub next: Option<TaskInputsCursor>,
+}
+
+/// `SessionHistory.taskInputs` (2.7.0): the user messages and automation tasks (`metadata.source === "automation"`)
+/// that `load(db, session, Boundary::Local)` would return, newest first in chronological pages of up to
+/// `2 * limit - 1` rows. Pass `next` back as `cursor` for the next page. `user` and `synthetic` rows are queried
+/// separately, so both use `session_message_session_type_seq_idx` instead of walking assistant rows, and no other row
+/// is read or decoded.
+pub fn task_inputs(db: &Database, session: &str, limit: usize, cursor: Option<TaskInputsCursor>) -> anyhow::Result<TaskInputs> {
+    let after = match cursor {
+        Some(cursor) => cursor.after,
+        None => latest_compaction(db, session, Boundary::Local, None)?,
+    };
+    let before = cursor.map(|c| c.before);
+    type Row = (i64, String, String, String);
+    // `seqRange`: without `sqlite_stat1`, SQLite picks the unique `(session_id, seq)` index for `seq >= ? AND seq < ?`
+    // and walks the assistant rows between; `BETWEEN` keeps both-bounded queries on the type index.
+    let page = |kind: &str, extra: &str, after: Option<i64>| -> anyhow::Result<Vec<Row>> {
+        let mut sql = format!("SELECT seq, id, type, data FROM session_message WHERE session_id = ? AND type = ?{extra}");
+        let mut args: Vec<Sql> = vec![Sql::Text(session.into()), Sql::Text(kind.into())];
+        match (after, before) {
+            (Some(after), Some(before)) => {
+                sql.push_str(" AND seq BETWEEN ? AND ?");
+                args.extend([Sql::Integer(after), Sql::Integer(before - 1)]);
+            }
+            (Some(after), None) => {
+                sql.push_str(" AND seq >= ?");
+                args.push(Sql::Integer(after));
+            }
+            (None, Some(before)) => {
+                sql.push_str(" AND seq < ?");
+                args.push(Sql::Integer(before));
+            }
+            (None, None) => {}
+        }
+        sql.push_str(" ORDER BY seq DESC LIMIT ?");
+        args.push(Sql::Integer(limit as i64));
+        Ok(db.with(|c| {
+            let mut s = c.prepare(&sql)?;
+            let rows = s
+                .query_map(params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<Row>>>()?;
+            Ok(rows)
+        })?)
+    };
+    let users = page("user", "", after)?;
+    // On a full user page, bound synthetics to the oldest user row so non-automation synthetics are not re-scanned
+    // later.
+    let oldest_user = if users.len() == limit { users.last().map(|r| r.0) } else { None };
+    let synthetics = page("synthetic", " AND json_extract(data, '$.metadata.source') = 'automation'", oldest_user.or(after))?;
+    // A full synthetic page may leave older automation rows above `oldest_user`; stop at `oldest_synth` to leave no
+    // gap.
+    let oldest_synth = if synthetics.len() == limit { synthetics.last().map(|r| r.0) } else { None };
+    let mut rows: Vec<Row> = users.into_iter().filter(|r| oldest_synth.is_none_or(|floor| r.0 >= floor)).chain(synthetics).collect();
+    rows.sort_by_key(|r| r.0);
+    // `decodeMessageRows`: parts a newer release moved to `session_part`, then media from `blob`.
+    db.with(|c| oc_storage::stored::restore(c, &mut rows))?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for (_, id, kind, data) in rows {
+        messages.push(Message::from_row(&id, &kind, &data)?);
+    }
+    let floor = oldest_synth.or(oldest_user);
+    Ok(TaskInputs { messages, next: floor.map(|before| TaskInputsCursor { before, after }) })
+}
+
 /// `SessionHistory.load`
 pub fn load(db: &Database, session: &str, boundary: Boundary) -> anyhow::Result<Vec<Message>> {
     Ok(entries(db, session, boundary)?.into_iter().map(|(_, m)| m).collect())
