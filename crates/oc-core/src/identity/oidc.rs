@@ -125,8 +125,7 @@ pub async fn authorize(id: &str, identity: &IdentityOidc, scope_token: Cancellat
                     once.complete(Err(FlowError::new(reason.clone())));
                     Some(Response::html(400, if cancelled { page::cancelled(&options) } else { page::error(&reason, &options) }))
                 };
-                let error = request.param("error_description").or_else(|| request.param("error"));
-                if let Some(error) = error.filter(|e| !e.is_empty()) {
+                if let Some(error) = oc_ai::credentials::redirect::error(&request) {
                     return fail(error, request.param("error").as_deref() == Some("access_denied"));
                 }
                 let Some(code) = request.param("code").filter(|c| !c.is_empty()) else {

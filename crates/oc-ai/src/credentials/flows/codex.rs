@@ -1,4 +1,4 @@
-//! Codex (legacy) ChatGPT login: browser + device code (`packages/core/src/plugin/provider/openai.ts`,
+//! Codex ChatGPT login: browser + device code (`packages/core/src/plugin/provider/openai.ts`,
 //! spec §6.4.2).
 
 use super::{PollTiming, await_deferred, sleep_ms};
@@ -102,7 +102,7 @@ async fn listen(http: &reqwest::Client, port: u16, fallback: u16) -> FlowResult<
     match bind_with_retry(fallback, CALLBACK_BIND_ATTEMPTS).await {
         Ok(bound) => Ok(bound),
         Err(error) if in_use(&error) => Err(FlowError::new(format!(
-            "OpenAI browser login needs local port {port} or {fallback}, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again."
+            "OpenAI browser login needs local port {port} or {fallback}, but both are already in use. Stop the processes using those ports or choose Codex device code, then try again."
         ))),
         Err(error) => Err(FlowError::new(error.to_string())),
     }
@@ -115,7 +115,7 @@ impl OAuthMethod for CodexBrowser {
     }
 
     fn info(&self) -> OAuthMethodInfo {
-        OAuthMethodInfo::new(BROWSER_METHOD_ID, "Codex browser (legacy)")
+        OAuthMethodInfo::new(BROWSER_METHOD_ID, "Codex browser")
     }
 
     async fn authorize(&self, _answer: FormAnswer, scope: CancellationToken) -> FlowResult<AuthorizeResult> {
@@ -128,7 +128,7 @@ impl OAuthMethod for CodexBrowser {
             if request.path != "/auth/callback" {
                 return Response::not_found("Not found");
             }
-            let error = request.param("error_description").or_else(|| request.param("error"));
+            let error = redirect::error(&request);
             let value = request.param("code").filter(|c| !c.is_empty());
             if let Some(error) = error {
                 once.complete(Err(FlowError::new(error.clone())));
@@ -194,7 +194,7 @@ impl OAuthMethod for CodexDevice {
     }
 
     fn info(&self) -> OAuthMethodInfo {
-        OAuthMethodInfo::new(HEADLESS_METHOD_ID, "Codex device code (legacy)")
+        OAuthMethodInfo::new(HEADLESS_METHOD_ID, "Codex device code")
     }
 
     async fn authorize(&self, _answer: FormAnswer, scope: CancellationToken) -> FlowResult<AuthorizeResult> {

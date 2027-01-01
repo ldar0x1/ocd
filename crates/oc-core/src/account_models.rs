@@ -48,10 +48,18 @@ impl Kind {
     }
 }
 
+/// A loaded list and the connection it was loaded for, so a switch never shows the previous account's ChatGPT list
+/// (2.7.0, #76093). OpenRouter's list names none.
+#[derive(Debug, Clone, PartialEq)]
+struct Current {
+    connection: Option<String>,
+    models: Listed,
+}
+
 /// What one load found: the connection it was made for, the list, and whether to keep polling.
 struct Loaded {
     connection: Option<String>,
-    value: Option<Listed>,
+    value: Option<Current>,
     poll: bool,
 }
 
@@ -63,7 +71,7 @@ struct Location {
     settings: RwLock<Map<String, Value>>,
     /// OpenRouter: `configKey(settings)`, to refresh when the configured key or base URL changes.
     config_key: Mutex<Option<String>>,
-    current: RwLock<Option<Listed>>,
+    current: RwLock<Option<Current>>,
     applying: tokio::sync::Mutex<()>,
     loading: Mutex<Option<tokio::task::JoinHandle<()>>>,
     polling: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -114,10 +122,12 @@ impl AccountModels {
         *self.interval.write() = interval;
     }
 
-    /// The ChatGPT account's list at location `key`, starting its refresh the first time (`None` until a good load).
-    pub fn chatgpt(&self, key: &str, integrations: &Arc<Integrations>) -> Option<Listed> {
+    /// The list of the ChatGPT account behind `connection` at location `key`, starting its refresh the first time.
+    /// `None` until a good load for that connection, so the plan's list stands in while a switched-to account's loads.
+    pub fn chatgpt(&self, key: &str, integrations: &Arc<Integrations>, connection: Option<&str>) -> Option<Listed> {
         let location = self.location(Kind::ChatGpt, key, integrations, Map::new());
-        location.current.read().clone()
+        let current = location.current.read();
+        current.as_ref().filter(|c| connection.is_some() && c.connection.as_deref() == connection).map(|c| c.models.clone())
     }
 
     /// The OpenRouter account's model IDs at location `key`, starting its refresh the first time. `settings` are the
@@ -136,7 +146,7 @@ impl AccountModels {
         if changed && let Some(me) = self.me.upgrade() {
             me.run(&location, false);
         }
-        location.current.read().clone()
+        location.current.read().as_ref().map(|c| c.models.clone())
     }
 
     /// Drops a closed location's lists (the plugin scope ends with it).
@@ -320,7 +330,8 @@ impl AccountModels {
             .cache
             .get(&key, interval, force, move || fetch_chatgpt(http.clone(), url.clone(), access.clone(), user_agent.clone()))
             .await
-            .ok();
+            .ok()
+            .map(|models| Current { connection: connection_key.clone(), models });
         Loaded { poll: connection_key.is_some(), connection: connection_key, value }
     }
 
@@ -349,7 +360,8 @@ impl AccountModels {
             .cache
             .get(&key, interval, force, move || fetch_openrouter(http.clone(), base_url.clone(), api_key.clone(), user_agent.clone()))
             .await
-            .ok();
+            .ok()
+            .map(|models| Current { connection: None, models });
         Loaded { connection: connection_key, value, poll: true }
     }
 }

@@ -16,6 +16,11 @@ pub trait Params {
     fn has_param(&self, name: &str) -> bool;
 }
 
+/// `error_description || error` of a redirect: an empty description doesn't hide the error (2.7.0, #73836).
+pub fn error(params: &impl Params) -> Option<String> {
+    ["error_description", "error"].iter().find_map(|name| params.param(name).filter(|v| !v.is_empty()))
+}
+
 impl Params for super::callback::Request {
     fn param(&self, name: &str) -> Option<String> {
         super::callback::Request::param(self, name)
@@ -44,7 +49,7 @@ impl Params for Pasted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Code(String),
-    /// `error_description ?? error`: ends the sign-in.
+    /// `error_description || error`: ends the sign-in.
     Error(String),
 }
 
@@ -57,7 +62,7 @@ pub fn pasted(text: &str, state: &str) -> Result<(Pasted, Outcome), String> {
     if params.param("state").as_deref() != Some(state) {
         return Err("This URL belongs to a different sign-in".into());
     }
-    if let Some(error) = params.param("error_description").or_else(|| params.param("error")).filter(|e| !e.is_empty()) {
+    if let Some(error) = error(&params) {
         return Ok((params, Outcome::Error(error)));
     }
     let Some(code) = params.param("code").filter(|c| !c.is_empty()) else {
@@ -104,8 +109,9 @@ mod tests {
         assert_eq!(outcome, Outcome::Error("No".into()));
         let (_, outcome) = pasted("http://h/cb?error=access_denied&state=st", "st").unwrap();
         assert_eq!(outcome, Outcome::Error("access_denied".into()));
-        // An empty description is no error (`??` keeps it, and an empty string is falsy).
-        assert_eq!(pasted("http://h/cb?error_description=&error=x&state=st&code=c", "st").unwrap().1, Outcome::Code("c".into()));
+        // An empty description doesn't hide the error (2.7.0, #73836), and an empty error is none.
+        assert_eq!(pasted("http://h/cb?error_description=&error=x&state=st&code=c", "st").unwrap().1, Outcome::Error("x".into()));
+        assert_eq!(pasted("http://h/cb?error_description=&error=&state=st&code=c", "st").unwrap().1, Outcome::Code("c".into()));
     }
 
     #[tokio::test]

@@ -59,7 +59,6 @@ pub const BUILTIN_PLUGINS: [&str; 115] = [
     // 2.6.4: Bifrost, nothing without the `bifrost` flag.
     "opencode.provider.bifrost",
     "opencode.provider.cerebras",
-    "opencode.provider.chatgpt",
     "opencode.provider.cloudflare.ai.gateway",
     "opencode.provider.cloudflare.workers.ai",
     "opencode.provider.databricks",
@@ -82,6 +81,8 @@ pub const BUILTIN_PLUGINS: [&str; 115] = [
     "opencode.provider.opencode",
     "opencode.provider.snowflake.cortex",
     "opencode.provider.openai",
+    // 2.7.0: after the OpenAI plugin, so Sign in with ChatGPT is listed below the Codex sign-ins.
+    "opencode.provider.chatgpt",
     // 2.6.4: Persistent mode's deadline and time reminders.
     "opencode.provider.openai.persistent-reminders",
     "opencode.provider.openai-context-caps",

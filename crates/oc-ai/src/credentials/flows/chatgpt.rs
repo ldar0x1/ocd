@@ -229,7 +229,7 @@ impl OAuthMethod for ChatGptTokenSharing {
                 if request.path != "/auth/callback" {
                     return Some(Response::not_found("Not found"));
                 }
-                let error = request.param("error_description").or_else(|| request.param("error"));
+                let error = redirect::error(&request);
                 let code = request.param("code");
                 if let Some(error) = error {
                     once.complete(Err(FlowError::new(error.clone())));

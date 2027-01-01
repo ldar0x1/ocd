@@ -1055,7 +1055,15 @@ impl Models {
         let google_ai_plan_on = builtin(oc_ai::credentials::flows::google_ai_plan::PLUGIN_ID);
         let (account, openrouter_models) = match (&host, key) {
             (Some(plugins), Some(key)) => (
-                chatgpt_on.then(|| plugins.account_models.chatgpt(key, integrations)).flatten(),
+                chatgpt_on
+                    .then(|| {
+                        let connection = match &sign_in {
+                            catalog::openai::SignIn::TokenSharing { connection } => Some(connection.as_str()),
+                            _ => None,
+                        };
+                        plugins.account_models.chatgpt(key, integrations, connection)
+                    })
+                    .flatten(),
                 openrouter_on
                     .then(|| {
                         let settings = catalog::config::fold_settings(&sections, "openrouter", None).unwrap_or_default();
@@ -1200,21 +1208,12 @@ impl Models {
                     logins: logins.clone(),
                 }),
             ];
-            // opencode.provider.bifrost (2.6.4, after Azure, before Cerebras and ChatGPT).
+            // opencode.provider.bifrost (2.6.4, after Azure, before Cerebras).
             if bifrost_on {
                 plugins.push(Box::new(catalog::bifrost::BifrostProviders {
                     discovery: bifrost.clone(),
                     configured: !bifrost_inputs.models.is_empty(),
                     preset: bifrost_preset.clone(),
-                }));
-            }
-            // opencode.provider.chatgpt (token sharing), ahead of the other provider plugins.
-            if chatgpt_on {
-                plugins.push(Box::new(catalog::openai::ChatGpt {
-                    sign_in: sign_in.clone(),
-                    sections: sections.clone(),
-                    plan: catalog::models_dev::Snapshot::subscription(&snapshots, catalog::openai::CHATGPT_LIST),
-                    account: account.clone(),
                 }));
             }
             // opencode.provider.github.copilot (github-copilot.ts:216-244) with the location's loaded state.
@@ -1255,6 +1254,15 @@ impl Models {
                     sign_in: sign_in.clone(),
                     sections: sections.clone(),
                     plan: catalog::models_dev::Snapshot::subscription(&snapshots, catalog::openai::CODEX_LIST),
+                }));
+            }
+            // opencode.provider.chatgpt (token sharing), after the OpenAI plugin since 2.7.0.
+            if chatgpt_on {
+                plugins.push(Box::new(catalog::openai::ChatGpt {
+                    sign_in: sign_in.clone(),
+                    sections: sections.clone(),
+                    plan: catalog::models_dev::Snapshot::subscription(&snapshots, catalog::openai::CHATGPT_LIST),
+                    account: account.clone(),
                 }));
             }
             // opencode.provider.openai.persistent-reminders (2.6.7): the original Persistent picker for older catalogs.

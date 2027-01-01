@@ -94,8 +94,7 @@ impl Submitter {
         if param("state").as_deref() != Some(state.state.as_str()) {
             return Err("This URL belongs to a different sign-in".into());
         }
-        // `error_description ?? error`: an empty description is no error.
-        if let Some(error) = param("error_description").or_else(|| param("error")).filter(|e| !e.is_empty()) {
+        if let Some(error) = redirect_error(param) {
             if let Some(sender) = state.code.lock().take() {
                 let _ = sender.send(Err(error));
             }
@@ -115,6 +114,11 @@ impl Submitter {
         }
         Ok(())
     }
+}
+
+/// `error_description || error`: an empty description doesn't hide the error (2.7.0, #73836).
+fn redirect_error(param: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["error_description", "error"].iter().find_map(|name| param(name).filter(|v| !v.is_empty()))
 }
 
 struct CodeMessage {
@@ -156,7 +160,7 @@ async fn handle_callback(State(state): State<Arc<CallbackState>>, uri: Uri, head
         }
         html_response(400, page::error(&reason, &options))
     };
-    if let Some(error) = param("error_description").or_else(|| param("error")).filter(|e| !e.is_empty()) {
+    if let Some(error) = redirect_error(param) {
         return fail(error, "authorization_error");
     }
     let returned = param("state");

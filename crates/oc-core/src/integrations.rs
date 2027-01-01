@@ -334,8 +334,6 @@ pub struct OAuthDeps {
 /// after the first [`register`], so OAuth slots follow `key`/`env`.
 pub fn register_oauth(integrations: &Integrations, deps: OAuthDeps) {
     let ctx = deps.ctx;
-    // opencode.provider.chatgpt (chatgpt.ts:233-237)
-    integrations.register_oauth(Arc::new(ChatGptTokenSharing::new(ctx.clone(), deps.chatgpt_storage, deps.chatgpt_client_id)));
     // opencode.provider.digitalocean (digitalocean.ts:155-157)
     integrations.register_oauth(Arc::new(DigitalOceanImplicit::default()));
     // opencode.provider.github.copilot (github-copilot.ts:214)
@@ -351,6 +349,9 @@ pub fn register_oauth(integrations: &Integrations, deps: OAuthDeps) {
     // opencode.provider.openai (openai.ts:251-254)
     integrations.register_oauth(Arc::new(CodexBrowser::new(ctx.clone())));
     integrations.register_oauth(Arc::new(CodexDevice::new(ctx.clone())));
+    // opencode.provider.chatgpt, after the OpenAI plugin since 2.7.0, so Sign in with ChatGPT is listed below the
+    // Codex sign-ins.
+    integrations.register_oauth(Arc::new(ChatGptTokenSharing::new(ctx.clone(), deps.chatgpt_storage, deps.chatgpt_client_id)));
     // opencode.provider.poe (poe.ts:28-32)
     integrations.register_oauth(Arc::new(PoeBrowser::new(ctx.clone())));
     // opencode.provider.xai (xai.ts:95)
@@ -525,9 +526,9 @@ mod tests {
             json!([
                 {"type": "key"},
                 {"type": "env", "names": ["OPENAI_API_KEY"]},
-                {"id": "chatgpt-token-sharing", "type": "oauth", "label": "Sign in with ChatGPT"},
-                {"id": "chatgpt-browser", "type": "oauth", "label": "Codex browser (legacy)"},
-                {"id": "chatgpt-headless", "type": "oauth", "label": "Codex device code (legacy)"}
+                {"id": "chatgpt-browser", "type": "oauth", "label": "Codex browser"},
+                {"id": "chatgpt-headless", "type": "oauth", "label": "Codex device code"},
+                {"id": "chatgpt-token-sharing", "type": "oauth", "label": "Sign in with ChatGPT"}
             ])
         );
         assert_eq!(

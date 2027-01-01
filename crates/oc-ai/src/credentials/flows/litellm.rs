@@ -404,7 +404,7 @@ impl OAuthMethod for LiteLlmBrowser {
                 if request.param("state").as_deref() != Some(state.as_str()) {
                     return Some(Response::html(400, page::error("Invalid OAuth state", &CallbackPageOptions::default())));
                 }
-                let error = request.param("error_description").or_else(|| request.param("error")).filter(|e| !e.is_empty());
+                let error = redirect::error(&request);
                 if let Some(error) = error {
                     once.complete(Err(FlowError::new(error.clone())));
                     return Some(Response::html(400, page::error(&error, &options())));
