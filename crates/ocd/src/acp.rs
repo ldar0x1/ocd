@@ -65,8 +65,12 @@ impl AcpError {
         Self::internal("OpenCode server is unavailable", json!({"errorName": "ServerUnavailable"}))
     }
     fn defect() -> Self {
+        Self::unknown("Error")
+    }
+    /// `fromUnknown`: only the error's name reaches the client.
+    fn unknown(name: &str) -> Self {
         tracing::warn!("ACP request failed");
-        Self::internal("Internal service failure", json!({"errorName": "Error"}))
+        Self::internal("Internal service failure", json!({"errorName": name}))
     }
     fn service_failure(safe: &str, service: Option<&str>, name: Option<&str>) -> Self {
         let mut data = Map::new();
@@ -134,7 +138,8 @@ fn classify(e: ClientError) -> AcpError {
         Some("CommandExecutionError") => {
             AcpError::service_failure(body.get("message").and_then(Value::as_str).unwrap_or(""), Some("command"), Some("CommandExecutionError"))
         }
-        _ => AcpError::defect(),
+        // Tagged errors are named by their tag, and anything undeclared is a `ClientError`.
+        tag => AcpError::unknown(tag.unwrap_or("ClientError")),
     }
 }
 
@@ -359,6 +364,23 @@ fn config_options(catalog: &Catalog, sel: &Selection) -> Value {
         }).collect::<Vec<_>>(),
     }));
     Value::Array(options)
+}
+
+/// `currentMode`
+fn current_mode<'a>(catalog: &'a Catalog, sel: &'a Selection) -> &'a str {
+    sel.mode.as_deref().unwrap_or(&catalog.default_mode)
+}
+
+/// `modeState`: the legacy ACP modes view of the `mode` config option, kept in sync with it (2.7.0).
+fn mode_state(catalog: &Catalog, sel: &Selection) -> Value {
+    json!({
+        "currentModeId": current_mode(catalog, sel),
+        "availableModes": catalog.modes.iter().map(|m| {
+            let mut o = json!({"id": m.get("id"), "name": m.get("name")});
+            if let Some(d) = m.get("description").and_then(Value::as_str).filter(|d| !d.is_empty()) { o["description"] = json!(d); }
+            o
+        }).collect::<Vec<_>>(),
+    })
 }
 
 fn available_commands(catalog: &Catalog) -> Value {
@@ -830,9 +852,11 @@ fn resource_link_to_part(uri: &str, name: Option<&str>, mime: Option<&str>) -> P
 fn prompt_parts(blocks: &[Value]) -> Vec<Part> {
     let mut parts = vec![];
     for b in blocks {
+        let audience: Vec<&str> = b.pointer("/annotations/audience").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         match s(b, "type") {
+            // Blocks meant only for the user never reach the model, as with user-only text (2.7.0, #76601).
+            "image" | "resource_link" | "resource" if audience == ["user"] => {}
             "text" => {
-                let audience: Vec<&str> = b.pointer("/annotations/audience").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 parts.push(Part::Text {
                     text: s(b, "text").into(),
                     synthetic: audience == ["assistant"],
@@ -932,16 +956,26 @@ fn prepare(catalog: &Catalog, blocks: &[Value]) -> R<Prepared> {
     let text = visible.iter().filter_map(|p| if let Part::Text { text, .. } = p { Some(text.clone()) } else { None }).collect::<Vec<_>>().join("\n");
     let files = visible.iter().filter_map(|p| if let Part::File { url, filename, .. } = p { Some(json!({"uri": url, "name": filename})) } else { None }).collect();
     let synthetic = parts.iter().filter_map(|p| if let Part::Text { text, synthetic: true, .. } = p { Some(text.clone()) } else { None }).collect();
-    let trimmed = text.trim();
-    let slash = trimmed.strip_prefix('/').and_then(|rest| {
-        let mut tokens = rest.split_whitespace();
-        let name = tokens.next()?.to_string();
-        Some((name, tokens.collect::<Vec<_>>().join(" ").trim().to_string()))
-    });
+    let slash = detect_slash_command(&text);
     let start_compaction = slash.as_ref().is_some_and(|(n, _)| n == "compact");
     let command = slash.as_ref().and_then(|(n, _)| catalog.commands.iter().find(|c| s(c, "name") == n).cloned());
     let skills = catalog.skills.iter().filter(|k| slash.as_ref().is_some_and(|(n, _)| s(k, "id") == n)).map(|k| json!({"id": k.get("id")})).collect();
     Ok(Prepared { text, files, synthetic, slash, start_compaction, start_id: oc_schema::id::message(), command, skills })
+}
+
+/// `detectSlashCommand`: a command's name and arguments. The arguments keep their own newlines and spacing; only the
+/// separator after the name is dropped (2.7.0, #69012).
+fn detect_slash_command(text: &str) -> Option<(String, String)> {
+    // JavaScript's `\s`, which `trim()` shares.
+    let space = |c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}');
+    let rest = text.trim_matches(space).strip_prefix('/')?;
+    let end = rest.find(space).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let (name, rest) = rest.split_at(end);
+    let args = rest.trim_start_matches(|c| c != '\n' && space(c));
+    Some((name.into(), args.strip_prefix('\n').unwrap_or(args).into()))
 }
 
 /// `partsToContentChunks` for replayed user files.
@@ -1042,7 +1076,11 @@ struct Agent {
     sessions: Mutex<HashMap<String, Attached>>,
     /// Per session: the MCP servers it was given and those added to its Location (`McpState`); a Location shutdown
     /// drops the added ones, so the next prompt adds them again (2.4.3).
-    mcp: Mutex<HashMap<String, McpState>>,
+    /// Shared with a registration in flight, which still updates it once the session is gone.
+    mcp: Mutex<HashMap<String, Arc<Mutex<McpState>>>>,
+    /// Serializes MCP add and remove per normalized directory, so a closing session can't remove a newer session's
+    /// server (2.7.0).
+    mcp_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     next_switch: AtomicI64,
     turns: Mutex<HashMap<String, Arc<TurnCtl>>>,
     prompt_requests: Mutex<HashMap<String, String>>,
@@ -1070,6 +1108,22 @@ struct McpState {
     registered: HashMap<String, Value>,
 }
 
+impl McpState {
+    /// The servers not registered with their current config.
+    fn missing(&self) -> Vec<(String, Value)> {
+        self.servers.iter().filter(|(name, config)| self.registered.get(name) != Some(config)).cloned().collect()
+    }
+}
+
+/// A session attached to this connection (`sessions.attach`).
+struct Attachment {
+    id: String,
+    scope: Arc<watch::Sender<bool>>,
+    options: Value,
+    modes: Value,
+    catalog: Catalog,
+}
+
 struct Background {
     scope: Arc<watch::Sender<bool>>,
     /// The state the next prompt inherits when it opens a new subscription.
@@ -1088,6 +1142,7 @@ impl Agent {
             catalogs: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             mcp: Mutex::new(HashMap::new()),
+            mcp_locks: Mutex::new(HashMap::new()),
             next_switch: AtomicI64::new(0),
             turns: Mutex::new(HashMap::new()),
             prompt_requests: Mutex::new(HashMap::new()),
@@ -1115,28 +1170,38 @@ impl Agent {
         let load = |r: Result<Value, ClientError>| -> R<Vec<Value>> {
             match r {
                 Ok(v) => Ok(v.get("data").and_then(Value::as_array).cloned().unwrap_or_default()),
-                Err(e) if e.is_transport() => Err(AcpError::server_unavailable()),
-                Err(_) => Err(AcpError::defect()),
+                Err(e) => Err(classify(e)),
             }
         };
         let models: Vec<Value> = load(models)?.into_iter().filter(|m| m.get("enabled").and_then(Value::as_bool) != Some(false)).collect();
         let default = match default {
             Ok(v) => v.get("data").cloned().filter(|d| !d.is_null()),
-            Err(e) if e.is_transport() => return Err(AcpError::server_unavailable()),
-            Err(_) => return Err(AcpError::defect()),
+            Err(e) => return Err(classify(e)),
         };
         let not_ready = |what: &str| AcpError::service_failure(if what == "models" { "No models are available" } else { "No primary agents are available" }, None, Some("CatalogNotReady"));
-        let chosen = match default {
-            Some(d) => find_model(&Catalog { models: models.clone(), ..Default::default() }, s(&d, "providerID"), s(&d, "id")).cloned().ok_or_else(|| not_ready("models"))?,
-            None => models.first().cloned().ok_or_else(|| not_ready("models"))?,
-        };
-        let mut default_model = json!({"providerID": chosen.get("providerID"), "id": chosen.get("id")});
-        if variant_ids(&chosen).iter().any(|v| v == "default") {
-            default_model["variant"] = json!("default");
-        }
         let agents: Vec<Value> = load(agents)?.into_iter().filter(|a| s(a, "mode") != "subagent" && a.get("hidden").and_then(Value::as_bool) != Some(true)).collect();
         let first = agents.first().ok_or_else(|| not_ready("agents"))?;
         let default_mode = s(first, "id").to_string();
+        // A new session without a model runs on its agent's model and variant before the server default (2.7.0,
+        // #71015).
+        let find = |r: &Value| models.iter().find(|m| s(m, "providerID") == s(r, "providerID") && s(m, "id") == s(r, "id"));
+        let pinned = first.get("model").filter(|m| !m.is_null());
+        let agent_model = pinned.and_then(find);
+        let chosen = agent_model
+            .or_else(|| match &default {
+                Some(d) => find(d),
+                None => models.first(),
+            })
+            .ok_or_else(|| not_ready("models"))?;
+        let variant = agent_model
+            .and(pinned)
+            .and_then(|m| m.get("variant").and_then(Value::as_str))
+            .map(String::from)
+            .or_else(|| variant_ids(chosen).into_iter().find(|v| v == "default"));
+        let mut default_model = json!({"providerID": chosen.get("providerID"), "id": chosen.get("id")});
+        if let Some(v) = variant {
+            default_model["variant"] = json!(v);
+        }
         let modes = agents.iter().map(|a| json!({"id": a.get("id"), "name": a.get("name"), "description": a.get("description")})).collect();
         let commands: Vec<Value> = load(commands)?.into_iter().filter(|c| s(c, "name") != "compact").collect();
         let skills = load(skills)?.into_iter().filter(|k| s(k, "id") != "compact" && !commands.iter().any(|c| s(c, "name") == s(k, "id"))).collect();
@@ -1231,11 +1296,28 @@ impl Agent {
         Ok(list)
     }
 
-    /// `registerMcp`: remembers the servers and adds every one not added to the session's Location yet.
-    async fn register_mcp(&self, id: &str, cwd: &str, servers: &[Value]) -> R<()> {
-        let all = {
-            let mut mcp = self.mcp.lock();
-            let state = mcp.entry(id.to_string()).or_default();
+    fn mcp_lock(&self, directory: String) -> Arc<tokio::sync::Mutex<()>> {
+        self.mcp_locks.lock().entry(directory).or_default().clone()
+    }
+
+    /// Whether the attachment with this scope is still the session's current one.
+    fn is_attached(&self, id: &str, scope: &Arc<watch::Sender<bool>>) -> bool {
+        self.sessions.lock().get(id).is_some_and(|a| Arc::ptr_eq(&a.scope, scope))
+    }
+
+    /// `registerMcp`: remembers the servers and adds every one not added to the session's Location yet, all at once.
+    async fn register_mcp(&self, id: &str, cwd: &str, scope: &Arc<watch::Sender<bool>>, servers: &[Value]) -> R<()> {
+        if servers.is_empty() && !self.mcp.lock().contains_key(id) {
+            return Ok(());
+        }
+        let lock = self.mcp_lock(fs_resolve(cwd));
+        let _permit = lock.lock().await;
+        if !self.is_attached(id, scope) {
+            return Ok(());
+        }
+        let state = self.mcp.lock().entry(id.to_string()).or_default().clone();
+        let missing: Vec<(String, Value)> = {
+            let mut state = state.lock();
             for server in servers {
                 let (name, config) = (s(server, "name").to_string(), mcp_config(server));
                 match state.servers.iter_mut().find(|(n, _)| *n == name) {
@@ -1243,69 +1325,125 @@ impl Agent {
                     None => state.servers.push((name, config)),
                 }
             }
-            state.servers.clone()
+            let missing = state.missing();
+            state.registered.extend(missing.iter().cloned());
+            missing
         };
-        for (name, config) in all {
-            {
-                let mut mcp = self.mcp.lock();
-                let state = mcp.entry(id.to_string()).or_default();
-                if state.registered.get(&name) == Some(&config) {
-                    continue;
+        use futures::StreamExt;
+        let mut adding: futures::stream::FuturesUnordered<_> = missing
+            .iter()
+            .map(|(name, config)| {
+                let state = &state;
+                async move {
+                    let added = self.client.call("experimental.mcp.add", Req::new().path("server", name).location(cwd).body(json!({"config": config}))).await;
+                    added.map(|_| ()).map_err(|e| {
+                        state.lock().registered.remove(name);
+                        classify(e)
+                    })
                 }
-                state.registered.insert(name.clone(), config.clone());
-            }
-            if let Err(e) = self.client.call("experimental.mcp.add", Req::new().path("server", &name).location(cwd).body(json!({"config": config}))).await {
-                if let Some(m) = self.mcp.lock().get_mut(id) {
-                    m.registered.remove(&name);
-                }
-                return Err(classify(e));
-            }
+            })
+            .collect();
+        // Every add is carried through; the first to fail is the one reported.
+        let mut result = Ok(());
+        while let Some(added) = adding.next().await {
+            result = result.and(added);
         }
-        Ok(())
+        result
+    }
+
+    /// `unregisterMcp`: removes the servers a closed session added. They are registered per directory, so one stays
+    /// while another attached session there still registers it.
+    async fn unregister_mcp(&self, cwd: &str, state: &Mutex<McpState>) {
+        if state.lock().servers.is_empty() {
+            return;
+        }
+        let target = fs_resolve(cwd);
+        let lock = self.mcp_lock(target.clone());
+        let _permit = lock.lock().await;
+        let others: Vec<String> = self.sessions.lock().iter().filter(|(_, a)| fs_resolve(&a.cwd) == target).map(|(id, _)| id.clone()).collect();
+        let shared: Vec<Arc<Mutex<McpState>>> = {
+            let mcp = self.mcp.lock();
+            others.iter().filter_map(|id| mcp.get(id).cloned()).collect()
+        };
+        let names: Vec<String> = state.lock().registered.keys().filter(|name| !shared.iter().any(|o| o.lock().registered.contains_key(*name))).cloned().collect();
+        futures::future::join_all(names.iter().map(|name| self.client.call("experimental.mcp.remove", Req::new().path("server", name).location(cwd)))).await;
     }
 
     /// `restoreMcp`: adds the session's MCP servers again after its Location was shut down, which drops them.
-    async fn restore_mcp(&self, id: &str, cwd: &str) -> R<()> {
-        if !self.mcp.lock().contains_key(id) {
+    async fn restore_mcp(&self, id: &str, cwd: &str, scope: &Arc<watch::Sender<bool>>) -> R<()> {
+        let state = self.mcp.lock().get(id).cloned();
+        if state.is_none_or(|state| state.lock().missing().is_empty()) {
             return Ok(());
         }
-        self.register_mcp(id, cwd, &[]).await
+        self.register_mcp(id, cwd, scope, &[]).await
     }
 
-    async fn attach(&self, session: &Value, cwd: &str, servers: &[Value]) -> R<(String, Value, Catalog)> {
+    async fn attach(&self, session: &Value, cwd: &str, servers: &[Value]) -> R<Attachment> {
         let catalog = self.catalog(cwd).await?;
         let id = s(session, "id").to_string();
         let selection = Selection {
             model: session.get("model").filter(|m| !m.is_null()).cloned(),
             mode: session.get("agent").and_then(Value::as_str).map(String::from),
         };
-        let options = config_options(&catalog, &selection);
+        let (options, modes) = (config_options(&catalog, &selection), mode_state(&catalog, &selection));
+        let scope = Arc::new(watch::channel(false).0);
         // Swap synchronously so concurrent attaches of one ID cannot both keep a scope.
-        let attached = Attached { cwd: cwd.to_string(), confirmed: selection.clone(), selection, pending: vec![], scope: Arc::new(watch::channel(false).0) };
+        let attached = Attached { cwd: cwd.to_string(), confirmed: selection.clone(), selection, pending: vec![], scope: scope.clone() };
         let replaced = self.sessions.lock().insert(id.clone(), attached);
         if let Some(old) = replaced {
             old.scope.send_replace(true);
             self.drop_background(&id);
         }
-        if let Err(e) = self.register_mcp(&id, cwd, servers).await {
-            if let Some(a) = self.sessions.lock().remove(&id) {
-                a.scope.send_replace(true);
-            }
+        if let Err(e) = self.register_mcp(&id, cwd, &scope, servers).await {
+            self.release(&id, &scope).await;
             return Err(e);
         }
-        Ok((id, options, catalog))
+        Ok(Attachment { id, scope, options, modes, catalog })
+    }
+
+    /// `changed`: tells the client what a new catalog or selection changes in its options, mode and commands.
+    fn changed(&self, id: &str, previous: (&Catalog, &Selection), next: (&Catalog, &Selection)) {
+        let options = config_options(next.0, next.1);
+        if options != config_options(previous.0, previous.1) {
+            self.conn.update(id, json!({"sessionUpdate": "config_option_update", "configOptions": options}));
+        }
+        let mode = current_mode(next.0, next.1);
+        if mode != current_mode(previous.0, previous.1) {
+            self.conn.update(id, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode}));
+        }
+        if previous.0.commands != next.0.commands {
+            self.after_attach(id, next.0);
+        }
     }
 
     fn after_attach(&self, id: &str, catalog: &Catalog) {
         self.conn.update(id, json!({"sessionUpdate": "available_commands_update", "availableCommands": available_commands(catalog)}));
     }
 
-    fn detach(&self, id: &str) {
-        if let Some(a) = self.sessions.lock().remove(id) {
-            a.scope.send_replace(true);
+    /// `detach`: forgets the session and removes the MCP servers only it registered (2.7.0, #71965).
+    async fn detach(&self, id: &str) {
+        let scope = self.sessions.lock().get(id).map(|a| a.scope.clone());
+        if let Some(scope) = scope {
+            self.release(id, &scope).await;
         }
+    }
+
+    /// `release`: detaches the session unless it was attached again since.
+    async fn release(&self, id: &str, scope: &Arc<watch::Sender<bool>>) {
+        let cwd = {
+            let mut sessions = self.sessions.lock();
+            match sessions.get(id) {
+                Some(a) if Arc::ptr_eq(&a.scope, scope) => sessions.remove(id).map(|a| a.cwd),
+                _ => None,
+            }
+        };
+        scope.send_replace(true);
+        let Some(cwd) = cwd else { return };
+        let state = self.mcp.lock().remove(id);
         self.drop_background(id);
-        self.mcp.lock().remove(id);
+        if let Some(state) = state {
+            self.unregister_mcp(&cwd, &state).await;
+        }
     }
 
     /// `location.shutdown` drops the MCP servers added to the Location, so they are added again before the next
@@ -1313,11 +1451,9 @@ impl Agent {
     fn location_shutdown(&self, directory: Option<&str>) {
         let target = directory.map(fs_resolve);
         let ids: Vec<String> = self.sessions.lock().iter().filter(|(_, a)| target.as_ref().is_none_or(|t| fs_resolve(&a.cwd) == *t)).map(|(id, _)| id.clone()).collect();
-        let mut mcp = self.mcp.lock();
-        for id in ids {
-            if let Some(state) = mcp.get_mut(&id) {
-                state.registered.clear();
-            }
+        let mcp = self.mcp.lock();
+        for state in ids.iter().filter_map(|id| mcp.get(id)) {
+            state.lock().registered.clear();
         }
     }
 
@@ -1367,6 +1503,13 @@ impl Agent {
     async fn current_options(&self, id: &str) -> R<Value> {
         let (cwd, sel) = self.selection(id)?;
         Ok(config_options(&self.catalog(&cwd).await?, &sel))
+    }
+
+    /// `currentState`: the config options and modes as they are now.
+    async fn current_state(&self, id: &str) -> R<Value> {
+        let (cwd, sel) = self.selection(id)?;
+        let catalog = self.catalog(&cwd).await?;
+        Ok(json!({"configOptions": config_options(&catalog, &sel), "modes": mode_state(&catalog, &sel)}))
     }
 
     async fn cancel_turn(&self, id: &str, wait: bool) -> bool {
@@ -1431,10 +1574,10 @@ impl Agent {
                     body["metadata"] = json!({DIRECTORIES_KEY: dirs});
                 }
                 let created = self.client.call("session.create", Req::new().body(body)).await.map_err(classify)?.get("data").cloned().unwrap_or(Value::Null);
-                let (id, options, catalog) = self.attach(&created, &cwd, &servers).await?;
+                let Attachment { id, options, modes, catalog, .. } = self.attach(&created, &cwd, &servers).await?;
                 self.unprompted.lock().insert(id.clone());
                 self.pending_after(request_id, id.clone(), catalog);
-                Ok(json!({"sessionId": id, "configOptions": options}))
+                Ok(json!({"sessionId": id, "configOptions": options, "modes": modes}))
             }
             "session/load" | "session/resume" => {
                 let (cwd, dirs) = parse_directories(params.get("cwd").unwrap_or(&Value::Null), params.get("additionalDirectories"))?;
@@ -1442,17 +1585,17 @@ impl Agent {
                 let session = self.get_session(s(&params, "sessionId"), &cwd).await?;
                 self.activate(&session, &dirs).await?;
                 let dir = s(session.get("location").unwrap_or(&Value::Null), "directory").to_string();
-                let (id, options, catalog) = self.attach(&session, &dir, &servers).await?;
+                let Attachment { id, scope, options, modes, catalog } = self.attach(&session, &dir, &servers).await?;
+                let mut response = json!({"configOptions": options, "modes": modes});
                 if method == "session/load" {
                     if let Err(e) = self.replay(&id, &dir).await {
-                        self.detach(&id);
+                        self.release(&id, &scope).await;
                         return Err(e);
                     }
-                    self.pending_after(request_id, id.clone(), catalog);
-                    return Ok(json!({"configOptions": self.current_options(&id).await.unwrap_or(options)}));
+                    response = self.current_state(&id).await.unwrap_or(response);
                 }
                 self.pending_after(request_id, id, catalog);
-                Ok(json!({"configOptions": options}))
+                Ok(response)
             }
             "session/fork" => {
                 let (cwd, dirs) = parse_directories(params.get("cwd").unwrap_or(&Value::Null), params.get("additionalDirectories"))?;
@@ -1461,9 +1604,9 @@ impl Agent {
                 let forked = self.client.call("session.fork", Req::new().path("sessionID", s(&session, "id")).body(json!({}))).await.map_err(classify)?.get("data").cloned().unwrap_or(Value::Null);
                 self.activate(&forked, &dirs).await?;
                 let dir = s(forked.get("location").unwrap_or(&Value::Null), "directory").to_string();
-                let (id, options, catalog) = self.attach(&forked, &dir, &servers).await?;
+                let Attachment { id, options, modes, catalog, .. } = self.attach(&forked, &dir, &servers).await?;
                 self.pending_after(request_id, id.clone(), catalog);
-                Ok(json!({"sessionId": id, "configOptions": options}))
+                Ok(json!({"sessionId": id, "configOptions": options, "modes": modes}))
             }
             "session/list" => {
                 let mut req = Req::new();
@@ -1500,7 +1643,7 @@ impl Agent {
                         Err(e) => return Err(classify(e)),
                     }
                 }
-                self.detach(&id);
+                self.detach(&id).await;
                 Ok(json!({}))
             }
             "session/close" => {
@@ -1512,7 +1655,7 @@ impl Agent {
                         Err(e) => return Err(classify(e)),
                     }
                 }
-                self.detach(&id);
+                self.detach(&id).await;
                 self.discard_unprompted(&id).await;
                 Ok(json!({}))
             }
@@ -1707,12 +1850,16 @@ fn replay_message(m: &Value, cwd: &str, caps: Caps) -> Vec<Value> {
             }
         }
         "assistant" => {
-            let mut reasoning = 0;
+            // Live text and reasoning ordinals count only parts of their own type, not the mixed content array.
+            let (mut text, mut reasoning) = (0, 0);
             for item in m.get("content").and_then(Value::as_array).cloned().unwrap_or_default() {
                 match s(&item, "type") {
-                    "text" => out.push(json!({"sessionUpdate": "agent_message_chunk", "messageId": id, "content": {"type": "text", "text": s(&item, "text")}})),
+                    "text" => {
+                        out.push(part_chunk(true, &id, text, s(&item, "text")));
+                        text += 1;
+                    }
                     "reasoning" => {
-                        out.push(json!({"sessionUpdate": "agent_thought_chunk", "messageId": format!("{id}:reasoning:{reasoning}"), "content": {"type": "text", "text": s(&item, "text")}}));
+                        out.push(part_chunk(false, &id, reasoning, s(&item, "text")));
                         reasoning += 1;
                     }
                     "tool" => {
@@ -1743,6 +1890,17 @@ fn replay_message(m: &Value, cwd: &str, caps: Caps) -> Vec<Value> {
         _ => {}
     }
     out
+}
+
+/// `partChunk`: a piece of a message's text or reasoning part. The first text part keeps the assistant message ID
+/// (`textMessageID`); later ones get their own, so clients don't join them (2.7.0, #76172).
+fn part_chunk(is_text: bool, message: &str, ordinal: i64, text: &str) -> Value {
+    let (update, id) = match (is_text, ordinal) {
+        (true, 0) => ("agent_message_chunk", message.to_string()),
+        (true, n) => ("agent_message_chunk", format!("{message}:text:{n}")),
+        (false, n) => ("agent_thought_chunk", format!("{message}:reasoning:{n}")),
+    };
+    json!({"sessionUpdate": update, "messageId": id, "content": {"type": "text", "text": text}})
 }
 
 /// `{sessionUpdate, ...rest}` key order.
@@ -1800,6 +1958,9 @@ struct TurnState {
     /// (`shells`, 2.3.1).
     shells: HashMap<String, Option<String>>,
     asks: HashSet<String>,
+    /// Text and reasoning sent so far per part (kind, assistant message, ordinal), so the authoritative `.ended`
+    /// snapshot only adds what the deltas missed (2.7.0, #76121).
+    streamed: HashMap<(bool, String, i64), String>,
     finish: Option<String>,
     usage_turn: Option<[i64; 5]>,
     usage_last: Option<[i64; 5]>,
@@ -2047,9 +2208,18 @@ fn fold(st: &mut TurnState, event: &Value, ctx: &Ctx) -> (Vec<Out>, Option<&'sta
     }
 }
 
-/// What a prompt inherits from the turn before it (`open`): its children, open children and background shells.
+/// What a prompt inherits from the turn before it (`open`): its children, open children, background shells, asks, tool
+/// calls and the text sent so far, so what a background child goes on doing reads on across prompts.
 fn inherit(previous: &TurnState) -> TurnState {
-    TurnState { children: previous.children.clone(), open_children: previous.open_children.clone(), shells: previous.shells.clone(), ..Default::default() }
+    TurnState {
+        children: previous.children.clone(),
+        open_children: previous.open_children.clone(),
+        shells: previous.shells.clone(),
+        asks: previous.asks.clone(),
+        streamed: previous.streamed.clone(),
+        tools: previous.tools.clone(),
+        ..Default::default()
+    }
 }
 
 /// `pending`: whether work that outlives the turn, such as a background child or shell, can still wake the session.
@@ -2132,12 +2302,21 @@ fn session_event(st: &mut TurnState, ty: &str, data: &Value, event: &Value, ctx:
             Some((id, _)) if standard => send(json!({"sessionUpdate": "compaction_summary_chunk", "compactionId": id, "content": {"type": "text", "text": s(data, "text")}})),
             _ => vec![],
         },
-        "session.text.delta" => send(json!({"sessionUpdate": "agent_message_chunk", "messageId": s(data, "assistantMessageID"), "content": {"type": "text", "text": s(data, "delta")}})),
-        "session.reasoning.delta" => send(json!({
-            "sessionUpdate": "agent_thought_chunk",
-            "messageId": format!("{}:reasoning:{}", s(data, "assistantMessageID"), data.get("ordinal").cloned().unwrap_or(Value::Null)),
-            "content": {"type": "text", "text": s(data, "delta")},
-        })),
+        "session.text.delta" | "session.reasoning.delta" | "session.text.ended" | "session.reasoning.ended" => {
+            let is_text = ty.starts_with("session.text.");
+            let (message, ordinal) = (s(data, "assistantMessageID"), data.get("ordinal").and_then(Value::as_i64).unwrap_or(0));
+            let key = (is_text, message.to_string(), ordinal);
+            if ty.ends_with(".delta") {
+                st.streamed.entry(key).or_default().push_str(s(data, "delta"));
+                return send(part_chunk(is_text, message, ordinal, s(data, "delta")));
+            }
+            // Text already sent can't be taken back, so a snapshot that rewrites it sends nothing.
+            let streamed = st.streamed.remove(&key).unwrap_or_default();
+            match s(data, "text").strip_prefix(streamed.as_str()) {
+                Some(missing) if !missing.is_empty() => send(part_chunk(is_text, message, ordinal, missing)),
+                _ => vec![],
+            }
+        }
         "session.tool.input.started" => {
             let id = s(data, "id");
             st.tools.insert(tool_key(id), Tracked { session: s(data, "sessionID").into(), id: id.into(), name: s(data, "name").into(), input: json!({}), metadata: json!({}) });
@@ -2343,7 +2522,7 @@ impl Agent {
         responded: watch::Receiver<bool>,
     ) -> R<Value> {
         let mut cancelled = cancel.subscribe();
-        self.restore_mcp(id, cwd).await?;
+        self.restore_mcp(id, cwd, scope).await?;
         let catalog = self.catalog(cwd).await?;
         let prepared = prepare(&catalog, &blocks)?;
         let caps = *self.caps.lock();
@@ -3043,8 +3222,11 @@ fn permission_params(root: &str, cwd: &str, data: &Value, tool: Option<&Tracked>
         }
     }
     o.insert("locations".into(), locs);
-    if !previews.is_empty() {
-        o.insert("content".into(), Value::Array(previews));
+    // A plugin's permission hook can explain why it asks; its reason goes above any previews (2.7.0, #70910).
+    let reason = data.get("message").and_then(Value::as_str).filter(|m| !m.is_empty());
+    let content: Vec<Value> = reason.map(|m| json!({"type": "content", "content": {"type": "text", "text": m}})).into_iter().chain(previews).collect();
+    if !content.is_empty() {
+        o.insert("content".into(), Value::Array(content));
     }
     if let Some(c) = child {
         o.insert("_meta".into(), child_meta(c));
@@ -3286,10 +3468,7 @@ async fn watch_events(agent: Arc<Agent>) {
                 };
                 let ((cwd, old), new) = before;
                 if let Ok(catalog) = agent.catalog(&cwd).await {
-                    let (a, b) = (config_options(&catalog, &old), config_options(&catalog, &new));
-                    if a != b {
-                        agent.conn.update(&sid, json!({"sessionUpdate": "config_option_update", "configOptions": b}));
-                    }
+                    agent.changed(&sid, (&catalog, &old), (&catalog, &new));
                 }
             }
             "session.renamed" => {
@@ -3316,15 +3495,8 @@ async fn watch_events(agent: Arc<Agent>) {
                     let previous = agent.catalogs.lock().await.get(&fs_resolve(&cwd)).cloned();
                     let Ok(next) = agent.reload(&cwd).await else { continue };
                     let Some(previous) = previous else { continue };
-                    for (id, c, sel) in attached.iter().filter(|(_, c, _)| *c == cwd) {
-                        let _ = c;
-                        let (a, b) = (config_options(&previous, sel), config_options(&next, sel));
-                        if a != b {
-                            agent.conn.update(id, json!({"sessionUpdate": "config_option_update", "configOptions": b}));
-                        }
-                        if previous.commands != next.commands {
-                            agent.conn.update(id, json!({"sessionUpdate": "available_commands_update", "availableCommands": available_commands(&next)}));
-                        }
+                    for (id, _, sel) in attached.iter().filter(|(_, c, _)| *c == cwd) {
+                        agent.changed(id, (&previous, sel), (&next, sel));
                     }
                 }
             }
@@ -3870,6 +4042,103 @@ mod tests {
         (updates, terminal)
     }
 
+    /// translate.test.ts (2.7.0, #76121, #76172): an `.ended` snapshot adds what the deltas missed, and each text part
+    /// after the first has its own message ID, live as in a replay.
+    #[test]
+    fn streams_parts_with_their_own_message_ids_and_completes_them_from_their_ended_snapshots() {
+        let root = "ses_root";
+        let ctx = Ctx { session: root.into(), cwd: "/workspace".into(), start: Some("msg_input".into()), caps: Caps::default() };
+        let part = |ty: &str, message: &str, ordinal: i64, key: &str, text: &str| {
+            let mut data = json!({"sessionID": root, "assistantMessageID": message, "ordinal": ordinal});
+            data[key] = json!(text);
+            ev(ty, data)
+        };
+        let text = |message: &str, ordinal: i64, t: &str| part("session.text.delta", message, ordinal, "delta", t);
+        let reasoning = |message: &str, ordinal: i64, t: &str| part("session.reasoning.delta", message, ordinal, "delta", t);
+        let text_ended = |message: &str, ordinal: i64, t: &str| part("session.text.ended", message, ordinal, "text", t);
+        let reasoning_ended = |message: &str, ordinal: i64, t: &str| part("session.reasoning.ended", message, ordinal, "text", t);
+        let rows: Vec<(&str, Vec<Value>, Vec<(&str, &str)>)> = vec![
+            (
+                "streams text and reasoning with one message ID per reasoning ordinal",
+                vec![reasoning("msg_a", 0, "think"), text("msg_a", 0, "answer"), reasoning("msg_a", 1, "more")],
+                vec![("msg_a:reasoning:0", "think"), ("msg_a", "answer"), ("msg_a:reasoning:1", "more")],
+            ),
+            (
+                "sends text and reasoning delivered only in their ended snapshots",
+                vec![reasoning_ended("msg_a", 0, "think"), text_ended("msg_a", 0, "answer")],
+                vec![("msg_a:reasoning:0", "think"), ("msg_a", "answer")],
+            ),
+            (
+                "sends only what an ended snapshot adds beyond the streamed deltas",
+                vec![text("msg_a", 0, "ans"), text_ended("msg_a", 0, "answer"), reasoning("msg_a", 1, "think"), reasoning_ended("msg_a", 1, "think")],
+                vec![("msg_a", "ans"), ("msg_a", "wer"), ("msg_a:reasoning:1", "think")],
+            ),
+            (
+                "ignores empty and rewritten ended snapshots and separates shared ordinals",
+                vec![
+                    text("msg_a", 0, "same"),
+                    reasoning("msg_a", 0, "thi"),
+                    text_ended("msg_a", 0, "same"),
+                    reasoning_ended("msg_a", 0, "think"),
+                    text("msg_b", 0, "draft"),
+                    text_ended("msg_b", 0, "revised"),
+                    text_ended("msg_c", 0, ""),
+                    reasoning_ended("msg_c", 0, ""),
+                ],
+                vec![("msg_a", "same"), ("msg_a:reasoning:0", "thi"), ("msg_a:reasoning:0", "nk"), ("msg_b", "draft")],
+            ),
+            (
+                "streams separate text parts of one message with distinct message IDs",
+                vec![text("msg_a", 0, "Checking the file."), text("msg_a", 0, " Still checking."), text("msg_a", 1, "Found it."), text_ended("msg_a", 1, "Found it. Done.")],
+                vec![("msg_a", "Checking the file."), ("msg_a", " Still checking."), ("msg_a:text:1", "Found it."), ("msg_a:text:1", " Done.")],
+            ),
+        ];
+        let sent = |updates: &[Value]| -> Vec<(String, String)> {
+            updates
+                .iter()
+                .map(|u| {
+                    let kind = if s(u, "messageId").contains(":reasoning:") { "agent_thought_chunk" } else { "agent_message_chunk" };
+                    assert_eq!(s(u, "sessionUpdate"), kind);
+                    (s(u, "messageId").to_string(), u.pointer("/content/text").and_then(Value::as_str).unwrap_or("").to_string())
+                })
+                .collect()
+        };
+        let owned = |v: &[(&str, &str)]| -> Vec<(String, String)> { v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+        for (name, events, expected) in rows {
+            let mut st = TurnState::default();
+            let (updates, _) = fold_all(&mut st, &ctx, &[vec![delivered(root, "msg_input")], events].concat());
+            assert_eq!(sent(&updates), owned(&expected), "{name}");
+        }
+        // "replays separate text parts with the same message IDs as live text ordinals"
+        let message = json!({"id": "msg_a", "type": "assistant", "content": [
+            {"type": "text", "text": "Checking the file."}, {"type": "reasoning", "text": "think"}, {"type": "text", "text": "Found it."},
+        ]});
+        assert_eq!(
+            sent(&replay_message(&message, "/workspace", Caps::default())),
+            owned(&[("msg_a", "Checking the file."), ("msg_a:reasoning:0", "think"), ("msg_a:text:1", "Found it.")])
+        );
+    }
+
+    /// prompt.test.ts (2.7.0, #69012) and `detectSlashCommand`'s expression, run on the same inputs.
+    #[test]
+    fn slash_command_arguments_keep_their_spacing() {
+        let rows = [
+            ("/review", Some(("review", ""))),
+            ("  /review  a   b \n", Some(("review", "a   b"))),
+            ("/review def greet():\n    return \"hello  world\"", Some(("review", "def greet():\n    return \"hello  world\""))),
+            ("/review\n  indented first line", Some(("review", "  indented first line"))),
+            ("/review \t\r\n\n  x", Some(("review", "\n  x"))),
+            ("/review\u{feff}\u{a0}x", Some(("review", "x"))),
+            ("/a/b c", Some(("a/b", "c"))),
+            ("/ review", None),
+            ("/", None),
+            ("say /review", None),
+        ];
+        for (text, expected) in rows {
+            assert_eq!(detect_slash_command(text), expected.map(|(n, a)| (n.to_string(), a.to_string())), "{text:?}");
+        }
+    }
+
     /// translate.test.ts (2.3.1, #64262): background shells keep the turn's work pending until their notice is
     /// delivered or cancelled; a user's shell command (no job ID) is never pending.
     #[test]
@@ -4095,6 +4364,21 @@ mod tests {
         assert_eq!(serde_json::to_string(&e.data).unwrap(), r#"{"service":"session","errorName":"provider.rate-limit","status":429,"retryAfterMs":60000}"#);
         let e = AcpError::service_failure("Overloaded", Some("session"), Some("provider.unavailable")).with_retry_hints(&json!({"type": "provider.unavailable", "status": 503}));
         assert_eq!(e.data, json!({"service": "session", "errorName": "provider.unavailable", "status": 503}));
+    }
+
+    // 2.7.0 (`content.test.ts`, #76595)
+    #[test]
+    fn keeps_non_text_blocks_meant_only_for_the_user_away_from_the_model() {
+        let user = json!({"audience": ["user"]});
+        // Not a `file:` resource, whose label is a path of the platform.
+        let parts = prompt_parts(&[
+            json!({"type": "image", "annotations": user, "mimeType": "image/png", "data": "iVBORw0KGgo="}),
+            json!({"type": "resource_link", "annotations": user, "uri": "file:///tmp/a.txt", "name": "a.txt"}),
+            json!({"type": "resource", "annotations": user, "resource": {"uri": "file:///tmp/private-note.txt", "text": "USER_ONLY"}}),
+            json!({"type": "resource", "annotations": user, "resource": {"uri": "mcp://context/blob", "blob": "AAAA"}}),
+            json!({"type": "resource", "annotations": {"audience": ["user", "assistant"]}, "resource": {"uri": "mcp://context/shared", "text": "SHARED"}}),
+        ]);
+        assert!(matches!(&parts[..], [Part::Text { text, synthetic: false, ignored: false }] if text == "[mcp://context/shared]\nSHARED"), "{parts:?}");
     }
 
     // 2.4.3 (`content.test.ts`, #64687)

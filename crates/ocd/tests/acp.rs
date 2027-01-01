@@ -143,6 +143,10 @@ fn acp_initialize_new_session_prompt_and_eof() {
     let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
     assert!(sid.starts_with("ses_"));
     assert_eq!(created["result"]["configOptions"][0]["currentValue"], "mock/m1");
+    // 2.7.0: the mode option's legacy view.
+    assert_eq!(created["result"]["modes"]["currentModeId"], "build");
+    let modes: Vec<&str> = created["result"]["modes"]["availableModes"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(modes, ["build", "plan"]);
     // 2.4.3: the provider's display name labels its models.
     let models = created["result"]["configOptions"][0]["options"].as_array().unwrap();
     assert!(models.contains(&json!({"value": "mock/m1", "name": "Mock / Mock One"})), "{models:?}");

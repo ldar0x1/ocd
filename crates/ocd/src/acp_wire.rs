@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{Agent, Conn, dispatch};
+use super::{Agent, Conn, dispatch, watch_events};
 use crate::client::{Client, Endpoint};
 
 // ---------------------------------------------------------------------------------------------
@@ -51,6 +51,15 @@ pub fn turn(sid: &str, inbox: &str, events: Vec<Value>) -> Vec<Value> {
 
 pub fn text_delta(sid: &str, message: &str, delta: &str) -> Value {
     ephemeral_event("session.text.delta", json!({"sessionID": sid, "assistantMessageID": message, "ordinal": 0, "delta": delta}))
+}
+
+pub fn reasoning_delta(sid: &str, message: &str, delta: &str) -> Value {
+    ephemeral_event("session.reasoning.delta", json!({"sessionID": sid, "assistantMessageID": message, "ordinal": 0, "delta": delta}))
+}
+
+/// The `.ended` snapshot of a message's first `text` or `reasoning` part.
+pub fn part_ended(kind: &str, sid: &str, message: &str, text: &str) -> Value {
+    durable_event(&format!("session.{kind}.ended"), json!({"sessionID": sid, "assistantMessageID": message, "ordinal": 0, "text": text}))
 }
 
 pub fn step_ended(sid: &str, message: &str, finish: &str) -> Value {
@@ -124,6 +133,8 @@ pub fn make_session(id: &str, parent: Option<&str>) -> Value {
 // fake server
 
 type Hook = Box<dyn Fn(&str, &str, &str) -> Vec<Value> + Send + Sync>;
+/// `fetch`: given a request's method and path, may wait, and may answer it with an error status instead of the server.
+type Fetch = Box<dyn Fn(&str, &str) -> BoxFuture<'static, Option<u16>> + Send + Sync>;
 
 #[derive(Default)]
 pub struct Fake {
@@ -139,6 +150,15 @@ pub struct Fake {
     /// `(sessionID, formID)`
     pub replied_forms: Mutex<Vec<(String, String)>>,
     pub cancelled_forms: Mutex<Vec<(String, String)>>,
+    /// The model the default agent pins.
+    pub pinned: Mutex<Option<Value>>,
+    /// Each session's messages, in order.
+    pub messages: Mutex<HashMap<String, Vec<Value>>>,
+    /// `(name, directory, config)` of each MCP server added.
+    pub mcp: Mutex<Vec<(String, String, Value)>>,
+    /// `(name, directory)` of each MCP server removed.
+    pub mcp_removed: Mutex<Vec<(String, String)>>,
+    fetch: Option<Fetch>,
     on_prompt: Mutex<Option<Hook>>,
     on_interrupt: Mutex<Option<Box<dyn Fn(&str) -> Vec<Value> + Send + Sync>>>,
     changed: Arc<tokio::sync::Notify>,
@@ -202,6 +222,11 @@ async fn handle(fake: Arc<Fake>, req: axum::extract::Request) -> axum::response:
         (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({"_tag": "SessionNotFoundError", "sessionID": sid, "message": "session not found"}))).into_response()
     };
     let enqueued = |sid: &str, id: &str, ty: &str| ok(json!({"data": {"id": id, "sessionID": sid, "time": {"created": 0}, "type": ty, "payload": {}, "delivery": "steer"}}));
+    if let Some(fetch) = &fake.fetch
+        && let Some(status) = fetch(&method, &path).await
+    {
+        return axum::http::StatusCode::from_u16(status).unwrap().into_response();
+    }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let response = match (method.as_str(), parts.as_slice()) {
         ("GET", ["api", "event"]) => {
@@ -213,13 +238,16 @@ async fn handle(fake: Arc<Fake>, req: axum::extract::Request) -> axum::response:
         }
         ("GET", ["api", "model"]) => ok(catalog_route(&query, json!([test_model("test-model", "Test Model", &["default", "high"], 100_000), test_model("second-model", "Second Model", &["low", "medium"], 200_000)]))),
         ("GET", ["api", "model", "default"]) => ok(catalog_route(&query, test_model("test-model", "Test Model", &["default", "high"], 100_000))),
-        ("GET", ["api", "agent"]) => ok(catalog_route(
-            &query,
-            json!([
+        ("GET", ["api", "agent"]) => {
+            let mut agents = json!([
                 {"id": "build", "name": "Build", "request": {"settings": {}, "headers": {}, "body": {}}, "mode": "primary", "hidden": false, "permissions": []},
                 {"id": "plan", "name": "Plan", "description": "Plan first", "request": {"settings": {}, "headers": {}, "body": {}}, "mode": "primary", "hidden": false, "permissions": []},
-            ]),
-        )),
+            ]);
+            if let Some(model) = fake.pinned.lock().as_ref() {
+                agents[0]["model"] = model.clone();
+            }
+            ok(catalog_route(&query, agents))
+        }
         ("GET", ["api", "command"]) => ok(catalog_route(&query, json!([{"name": "review", "description": "Review changes"}]))),
         ("GET", ["api", "plugin"]) => ok(catalog_route(&query, json!([{"id": "opencode.models.dev", "source": {"type": "builtin"}, "features": {"server": true}, "state": {"status": "active"}}]))),
         ("GET", ["api", "skill"]) => ok(catalog_route(&query, json!([]))),
@@ -254,7 +282,19 @@ async fn handle(fake: Arc<Fake>, req: axum::extract::Request) -> axum::response:
             }
         }
         ("POST", ["api", "session", _, "model" | "agent"]) => none(),
-        ("GET", ["api", "session", _, "message"]) => ok(json!({"data": [], "cursor": {}})),
+        ("GET", ["api", "session", sid, "message"]) => ok(json!({"data": fake.messages.lock().get(*sid).cloned().unwrap_or_default(), "cursor": {}})),
+        ("POST", ["api", "session", sid, "fork"]) => {
+            let source = fake.sessions.lock().get(*sid).cloned();
+            match source {
+                None => not_found(sid),
+                Some(mut session) => {
+                    let id = format!("ses_{}", fake.sessions_created.fetch_add(1, Ordering::SeqCst) + 1);
+                    session["id"] = json!(id);
+                    fake.sessions.lock().insert(id, session.clone());
+                    ok(json!({"data": session}))
+                }
+            }
+        }
         ("POST", ["api", "session", sid, "prompt"]) => {
             let id = body.get("id").and_then(Value::as_str).unwrap_or("").to_string();
             let text = body.get("text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -304,7 +344,14 @@ async fn handle(fake: Arc<Fake>, req: axum::extract::Request) -> axum::response:
             fake.replied_forms.lock().push((sid.to_string(), fid.to_string()));
             none()
         }
-        ("PUT", ["api", "experimental", "mcp", _]) => none(),
+        ("PUT", ["api", "experimental", "mcp", name]) => {
+            fake.mcp.lock().push((name.to_string(), query.get("location[directory]").cloned().unwrap_or_default(), body["config"].clone()));
+            none()
+        }
+        ("DELETE", ["api", "experimental", "mcp", name]) => {
+            fake.mcp_removed.lock().push((name.to_string(), query.get("location[directory]").cloned().unwrap_or_default()));
+            none()
+        }
         _ => axum::http::StatusCode::NOT_FOUND.into_response(),
     };
     fake.changed.notify_waiters();
@@ -366,6 +413,9 @@ pub struct Options {
     pub on_interrupt: Option<Box<dyn Fn(&str) -> Vec<Value> + Send + Sync>>,
     pub permission: Option<Answer>,
     pub elicitation: Option<Answer>,
+    pub fetch: Option<Fetch>,
+    /// The model the default agent pins.
+    pub pinned: Option<Value>,
     pub capabilities: Value,
 }
 
@@ -403,10 +453,17 @@ pub struct Wire {
 }
 
 impl Wire {
-    /// `startSession`: a fake server, an agent talking to it, `initialize` and `session/new` in `/workspace`.
+    /// `startSession`: [`Wire::connect`] and `session/new` in `/workspace`.
     pub async fn start(options: Options) -> Wire {
+        let mut wire = Wire::connect(options).await;
+        wire.session_id = wire.new_session("/workspace", json!([])).await["sessionId"].as_str().unwrap().to_string();
+        wire
+    }
+
+    /// `startWire` and `initialize`: a fake server and an agent talking to it.
+    pub async fn connect(options: Options) -> Wire {
         let changed = Arc::new(tokio::sync::Notify::new());
-        let fake = Arc::new(Fake { changed: changed.clone(), ..Default::default() });
+        let fake = Arc::new(Fake { changed: changed.clone(), fetch: options.fetch, pinned: Mutex::new(options.pinned), ..Default::default() });
         *fake.on_prompt.lock() = options.on_prompt;
         *fake.on_interrupt.lock() = options.on_interrupt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -472,13 +529,23 @@ impl Wire {
                 }
             });
         }
-        let mut wire = wire;
+        // Subscribed before any session, so the tests' selection, title and shutdown events all reach it.
+        tokio::spawn(watch_events(agent));
+        wire.until("the event subscription", |w| !w.server.streams.lock().is_empty()).await;
         let caps = if options.capabilities.is_null() { json!({}) } else { options.capabilities };
         let init = wire.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "test", "version": "1"}})).await;
         assert!(init.get("result").is_some(), "{init}");
-        let created = wire.request("session/new", json!({"cwd": "/workspace", "mcpServers": []})).await;
-        wire.session_id = created.pointer("/result/sessionId").and_then(Value::as_str).unwrap_or_else(|| panic!("{created}")).to_string();
         wire
+    }
+
+    /// A request's result, panicking on an error.
+    pub async fn result(&self, method: &str, params: Value) -> Value {
+        let response = self.request(method, params).await;
+        response.get("result").cloned().unwrap_or_else(|| panic!("{method}: {response}"))
+    }
+
+    pub async fn new_session(&self, cwd: &str, servers: Value) -> Value {
+        self.result("session/new", json!({"cwd": cwd, "mcpServers": servers})).await
     }
 
     /// Sends a request; the receiver gets the agent's whole response message.
@@ -901,6 +968,7 @@ mod cases {
             on_interrupt: interrupts(),
             permission: Some(gated(&child)),
             elicitation: Some(Arc::new(|_, _| Box::pin(async { json!({"action": "accept", "content": {"q0": "Bun"}}) }))),
+            ..Default::default()
         })
         .await;
         let sid = acp.session_id.clone();
@@ -1090,5 +1158,296 @@ mod cases {
         assert_eq!(elicited, [child, child]);
         let forms: Vec<String> = acp.server.replied_forms.lock().iter().map(|(_, f)| f.clone()).collect();
         assert_eq!(forms, ["frm_child", "frm_nested"]);
+    }
+
+    fn current_value(response: &Value, option: &str) -> String {
+        let options = response["configOptions"].as_array().unwrap_or_else(|| panic!("{response}"));
+        options.iter().find(|o| o["id"] == option).and_then(|o| o["currentValue"].as_str()).unwrap_or_default().to_string()
+    }
+
+    fn stdio(name: &str, script: &str) -> Value {
+        json!({"name": name, "command": "bun", "args": [script], "env": []})
+    }
+
+    async fn close(acp: &Wire, session: &Value) {
+        assert_eq!(acp.result("session/close", json!({"sessionId": session["sessionId"]})).await, json!({}));
+    }
+
+    /// 2.7.0 `catalog.test.ts` "reports the default agent's pinned model and variant for a new session (#71008)". A
+    /// pin without a variant keeps the model's `default` one, and an unknown model the server's default.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_the_default_agents_pinned_model_and_variant_for_a_new_session() {
+        for (pinned, model, effort) in [
+            (json!({"providerID": "test", "id": "second-model", "variant": "medium"}), "test/second-model", "medium"),
+            (json!({"providerID": "test", "id": "second-model"}), "test/second-model", "default"),
+            (json!({"providerID": "test", "id": "gone", "variant": "high"}), "test/test-model", "default"),
+        ] {
+            let acp = Wire::connect(Options { pinned: Some(pinned), ..Default::default() }).await;
+            let session = acp.new_session("/workspace", json!([])).await;
+            assert_eq!((current_value(&session, "model").as_str(), current_value(&session, "effort").as_str()), (model, effort));
+        }
+    }
+
+    /// 2.7.0 `catalog.test.ts` "mirrors the mode option as ACP modes and reports another client's switch (#68548)".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mirrors_the_mode_option_as_acp_modes_and_reports_another_clients_switch() {
+        let acp = Wire::connect(Options::default()).await;
+        let session = acp.new_session("/workspace", json!([])).await;
+        assert_eq!(current_value(&session, "mode"), "build");
+        assert_eq!(
+            session["modes"],
+            json!({"currentModeId": "build", "availableModes": [{"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan", "description": "Plan first"}]})
+        );
+        acp.server.send([durable_event("session.agent.selected", json!({"sessionID": session["sessionId"], "agent": "plan"}))]);
+        let modes = |a: &Wire| -> Vec<Value> { a.updates().iter().map(|u| u["update"].clone()).filter(|u| u["sessionUpdate"] == "current_mode_update").collect() };
+        acp.until("the mode update", |a| !modes(a).is_empty()).await;
+        assert_eq!(modes(&acp), [json!({"sessionUpdate": "current_mode_update", "currentModeId": "plan"})]);
+    }
+
+    /// 2.7.0 `session.test.ts` "loads with paginated replay while resume and fork do not replay": the modes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_resume_and_fork_answer_with_the_sessions_modes() {
+        let acp = Wire::connect(Options::default()).await;
+        let mut session = make_session("ses_loaded", None);
+        session["agent"] = json!("plan");
+        acp.server.sessions.lock().insert("ses_loaded".into(), session);
+        for method in ["session/load", "session/resume", "session/fork"] {
+            let response = acp.result(method, json!({"cwd": "/workspace", "sessionId": "ses_loaded", "mcpServers": []})).await;
+            assert_eq!(current_value(&response, "mode"), "plan", "{method}");
+            assert_eq!(
+                response["modes"],
+                json!({"currentModeId": "plan", "availableModes": [{"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan", "description": "Plan first"}]}),
+                "{method}"
+            );
+        }
+    }
+
+    /// 2.7.0 `permission.test.ts` "shows the reason a permission hook gives for asking".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shows_the_reason_a_permission_hook_gives_for_asking() {
+        let acp = Wire::start(Options {
+            on_prompt: hook(|sid, id, _| {
+                turn(sid, id, vec![permission_asked(sid, "perm_reason", json!({"message": "Flagged by policy"})), permission_asked(sid, "perm_plain", json!({}))])
+            }),
+            permission: Some(allow_once()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(acp.prompt(&acp.session_id, "hello").stop_reason().await, "end_turn");
+        let contents: Vec<Option<Value>> = acp.permissions().iter().map(|p| p.pointer("/toolCall/content").cloned()).collect();
+        assert_eq!(contents, [Some(json!([{"type": "content", "content": {"type": "text", "text": "Flagged by policy"}}])), None]);
+    }
+
+    /// 2.7.0 `prompt.test.ts` "keeps a slash command's multiline arguments verbatim (#69010)".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keeps_a_slash_commands_multiline_arguments_verbatim() {
+        let acp = Wire::start(Options::default()).await;
+        for text in ["/review def greet():\n    return \"hello  world\"", "/review\n  indented first line"] {
+            acp.prompt(&acp.session_id, text).result().await;
+        }
+        let sent: Vec<(String, Value, Value)> = acp.server.submissions.lock().iter().map(|(kind, _, body)| (kind.clone(), body["name"].clone(), body["text"].clone())).collect();
+        assert_eq!(
+            sent,
+            [
+                ("command".to_string(), json!("review"), json!("def greet():\n    return \"hello  world\"")),
+                ("command".to_string(), json!("review"), json!("  indented first line")),
+            ]
+        );
+    }
+
+    /// 2.7.0 `turn.test.ts` "does not duplicate background child text or reasoning across prompts".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn does_not_duplicate_background_child_text_or_reasoning_across_prompts() {
+        let child = "ses_background";
+        let acp = Wire::start(Options {
+            capabilities: json!({"_meta": {"opencode/child-session-updates": true}}),
+            on_prompt: hook(move |sid, id, text| {
+                if text == "launch" {
+                    return turn(sid, id, vec![child_created(child, sid, "Research")]);
+                }
+                turn(sid, id, vec![part_ended("text", child, "msg_bg", "hello"), part_ended("reasoning", child, "msg_bg", "thi"), succeeded(child)])
+            }),
+            ..Default::default()
+        })
+        .await;
+        let children = |a: &Wire| -> Vec<Value> { a.requests("opencode/session/child_update").iter().map(|m| m["params"].clone()).collect() };
+        assert_eq!(acp.prompt(&acp.session_id, "launch").stop_reason().await, "end_turn");
+        acp.server.send([
+            durable_event("session.execution.started", json!({"sessionID": child})),
+            text_delta(child, "msg_bg", "hel"),
+            reasoning_delta(child, "msg_bg", "thi"),
+        ]);
+        acp.until("background child deltas", |a| children(a).len() == 4).await;
+        assert_eq!(acp.prompt(&acp.session_id, "chat").stop_reason().await, "end_turn");
+        let chunks: Vec<(String, String)> = children(&acp)
+            .iter()
+            .filter(|p| p["type"] == "update")
+            .map(|p| (p["update"]["sessionUpdate"].as_str().unwrap().to_string(), p["update"]["content"]["text"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(chunks, pairs(&[("agent_message_chunk", "hel"), ("agent_thought_chunk", "thi"), ("agent_message_chunk", "lo")]));
+    }
+
+    /// A background child's tool call that ends after the next prompt took over keeps its name and input
+    /// (`turn.ts` `inherit`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_background_childs_tool_call_reads_on_across_prompts() {
+        let child = "ses_background";
+        let acp = Wire::start(Options {
+            capabilities: json!({"_meta": {"opencode/child-session-updates": true}}),
+            on_prompt: hook(move |sid, id, text| {
+                if text == "launch" {
+                    return turn(sid, id, vec![child_created(child, sid, "Research"), tool_started(child, "call_read", "read"), tool_called(child, "call_read", json!({"path": "notes.md"}))]);
+                }
+                turn(sid, id, vec![tool_succeeded(child, "call_read", json!({}), "line one"), succeeded(child)])
+            }),
+            ..Default::default()
+        })
+        .await;
+        for text in ["launch", "chat"] {
+            assert_eq!(acp.prompt(&acp.session_id, text).stop_reason().await, "end_turn");
+        }
+        let calls: Vec<Value> = acp
+            .requests("opencode/session/child_update")
+            .iter()
+            .map(|m| m["params"]["update"].clone())
+            .filter(|u| u["sessionUpdate"] == "tool_call_update")
+            .collect();
+        assert_eq!(calls.iter().map(|u| u["status"].as_str().unwrap()).collect::<Vec<_>>(), ["in_progress", "completed"]);
+        // The end of a call names neither, but its locations come from both.
+        assert!(calls[0]["locations"][0]["path"].as_str().unwrap().ends_with("notes.md"), "{calls:?}");
+        assert_eq!(calls[1]["locations"], calls[0]["locations"]);
+    }
+
+    /// `session.test.ts` "converts MCP configs and deduplicates registrations per session and config".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn converts_mcp_configs_and_deduplicates_registrations_per_session_and_config() {
+        let local = |script: &str| json!({"name": "tools", "command": "bun", "args": [script], "env": [{"name": "TOKEN", "value": "x"}]});
+        let remote = json!({"type": "http", "name": "docs", "url": "https://example.com/mcp", "headers": [{"name": "Authorization", "value": "Bearer x"}]});
+        let acp = Wire::connect(Options::default()).await;
+        let first = acp.new_session("/workspace", json!([local("server.ts"), local("server.ts"), remote])).await;
+        for servers in [json!([local("server.ts"), remote]), json!([local("changed.ts")]), json!([local("server.ts")])] {
+            acp.result("session/resume", json!({"cwd": "/workspace", "sessionId": first["sessionId"], "mcpServers": servers})).await;
+        }
+        acp.new_session("/workspace", json!([local("server.ts")])).await;
+        let added = acp.server.mcp.lock().clone();
+        assert_eq!(added.len(), 5, "{added:?}");
+        let config = |script: &str| ("tools".to_string(), "/workspace".to_string(), json!({"type": "local", "command": ["bun", script], "environment": {"TOKEN": "x"}}));
+        let tools: Vec<_> = added.iter().filter(|(n, _, _)| n == "tools").cloned().collect();
+        assert_eq!(tools, [config("server.ts"), config("changed.ts"), config("server.ts"), config("server.ts")]);
+        let docs: Vec<_> = added.iter().filter(|(n, _, _)| n == "docs").map(|(_, _, c)| c.clone()).collect();
+        assert_eq!(docs, [json!({"type": "remote", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer x"}, "oauth": false})]);
+        // Replacing a session's attachment removes nothing.
+        assert!(acp.server.mcp_removed.lock().is_empty());
+    }
+
+    /// 2.7.0 `session.test.ts` "removes a closed session's MCP servers once no session in the same directory registers
+    /// them".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removes_a_closed_sessions_mcp_servers_once_no_session_in_the_same_directory_registers_them() {
+        let (tools, docs) = (stdio("tools", "server.ts"), stdio("docs", "docs.ts"));
+        let acp = Wire::connect(Options::default()).await;
+        let first = acp.new_session("/workspace", json!([tools, docs])).await;
+        let second = acp.new_session("/workspace/", json!([tools])).await;
+        acp.new_session("/elsewhere", json!([docs])).await;
+        close(&acp, &first).await;
+        assert_eq!(*acp.server.mcp_removed.lock(), pairs(&[("docs", "/workspace")]));
+        close(&acp, &second).await;
+        assert_eq!(*acp.server.mcp_removed.lock(), pairs(&[("docs", "/workspace"), ("tools", "/workspace/")]));
+    }
+
+    /// 2.7.0 `session.test.ts` "removes a deleted session's MCP servers".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removes_a_deleted_sessions_mcp_servers() {
+        let acp = Wire::connect(Options::default()).await;
+        let session = acp.new_session("/workspace", json!([stdio("tools", "server.ts")])).await;
+        assert_eq!(acp.result("session/delete", json!({"sessionId": session["sessionId"]})).await, json!({}));
+        assert_eq!(*acp.server.mcp_removed.lock(), pairs(&[("tools", "/workspace")]));
+    }
+
+    /// 2.7.0 `session.test.ts` "removes MCP servers registered by a session load that fails". A load whose own
+    /// registration fails removes the servers that were added, not the one that wasn't.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removes_mcp_servers_registered_by_a_session_load_that_fails() {
+        for failing in ["/api/session/ses_saved/message", "/api/experimental/mcp/docs"] {
+            let acp = Wire::connect(Options { fetch: Some(Box::new(move |_, path| { let fail = path == failing; Box::pin(async move { fail.then_some(500) }) })), ..Default::default() }).await;
+            acp.server.sessions.lock().insert("ses_saved".into(), make_session("ses_saved", None));
+            let mut servers = vec![stdio("tools", "server.ts")];
+            if failing.ends_with("docs") {
+                servers.insert(0, stdio("docs", "docs.ts"));
+            }
+            let response = acp.request("session/load", json!({"cwd": "/workspace", "sessionId": "ses_saved", "mcpServers": servers})).await;
+            assert!(response.get("error").is_some(), "{response}");
+            assert_eq!(*acp.server.mcp_removed.lock(), pairs(&[("tools", "/workspace")]), "{failing}");
+        }
+    }
+
+    /// 2.7.0 `session.test.ts` "closes a session even when removing its MCP servers fails".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closes_a_session_even_when_removing_its_mcp_servers_fails() {
+        let acp = Wire::connect(Options {
+            fetch: Some(Box::new(|method, path| { let fail = method == "DELETE" && path == "/api/experimental/mcp/tools"; Box::pin(async move { fail.then_some(500) }) })),
+            ..Default::default()
+        })
+        .await;
+        let session = acp.new_session("/workspace", json!([stdio("tools", "server.ts")])).await;
+        close(&acp, &session).await;
+    }
+
+    /// 2.7.0 `session.test.ts` "does not remove MCP servers for a location that has shut down".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn does_not_remove_mcp_servers_for_a_location_that_has_shut_down() {
+        let acp = Wire::connect(Options::default()).await;
+        let session = acp.new_session("/workspace", json!([stdio("tools", "server.ts")])).await;
+        let mut shutdown = ephemeral_event("location.shutdown", json!({}));
+        shutdown["location"] = json!({"directory": "/workspace"});
+        // One stream carries both, so the title arriving means the shutdown was seen.
+        acp.server.send([shutdown, durable_event("session.renamed", json!({"sessionID": session["sessionId"], "title": "after"}))]);
+        acp.until("the title", |a| a.updates().iter().any(|u| u["update"]["sessionUpdate"] == "session_info_update")).await;
+        close(&acp, &session).await;
+        assert!(acp.server.mcp_removed.lock().is_empty());
+    }
+
+    /// 2.7.0 `session.test.ts` "waits for an in-flight MCP removal before re-adding the server for a new session in the
+    /// same directory".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waits_for_an_in_flight_mcp_removal_before_re_adding_the_server() {
+        let (release, order, creates) = (Gate::new(), Arc::new(Mutex::new(Vec::<&str>::new())), Arc::new(AtomicI64::new(0)));
+        let removing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fetch: Fetch = {
+            let (release, order, creates, removing) = (release.clone(), order.clone(), creates.clone(), removing.clone());
+            Box::new(move |method, path| {
+                let (release, order, removing) = (release.clone(), order.clone(), removing.clone());
+                let (method, server) = (method.to_string(), path == "/api/experimental/mcp/tools");
+                if method == "POST" && path == "/api/session" {
+                    creates.fetch_add(1, Ordering::SeqCst);
+                }
+                Box::pin(async move {
+                    if server && method == "PUT" {
+                        order.lock().push("PUT");
+                    } else if server && method == "DELETE" {
+                        removing.store(true, Ordering::SeqCst);
+                        release.wait().await;
+                        order.lock().push("DELETE");
+                    }
+                    None
+                })
+            })
+        };
+        let acp = Wire::connect(Options { fetch: Some(fetch), ..Default::default() }).await;
+        let servers = json!([stdio("tools", "server.ts")]);
+        let first = acp.new_session("/workspace", servers.clone()).await;
+        let closing = acp.start_request("session/close", json!({"sessionId": first["sessionId"]}));
+        acp.until("the removal", |_| removing.load(Ordering::SeqCst)).await;
+        let opening = acp.start_request("session/new", json!({"cwd": "/workspace", "mcpServers": servers}));
+        acp.until("the second session", |_| creates.load(Ordering::SeqCst) == 2).await;
+        acp.result("session/list", json!({"cwd": "/workspace"})).await;
+        let during = order.lock().clone();
+        release.resolve(json!(true));
+        for response in [closing, opening] {
+            let response = tokio::time::timeout(Duration::from_secs(120), response).await.unwrap().unwrap();
+            assert!(response.get("result").is_some(), "{response}");
+        }
+        assert_eq!(during, ["PUT"]);
+        assert_eq!(*order.lock(), ["PUT", "DELETE", "PUT"]);
     }
 }
