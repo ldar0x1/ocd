@@ -380,9 +380,11 @@ agent asking nothing, and "Allow always" saving `*`; `external_directory` asked 
 folder outside the project; `worktree_create` asking `edit` for `.`, hidden when `edit` is denied and denied by a rule
 naming the project's absolute path; and the second reply to an answered permission (404). The first draft of
 `permission270_worktree_create_asks` rejected the ask without feedback and showed a difference this batch leaves alone:
-in 2.7.0 a Code Mode program can catch a declined permission (`Error: Permission.DeclinedError`), finish, and the turn
-goes on, while ocd ends the execution and the turn; the scenario rejects with feedback instead, which both hand to the
-program as the error. Rerun against the 2.7.0 binary: `permission_api` and `t245_policy_actions` identical;
+in 2.7.0 a permission declined for a tool a Code Mode program calls (`read`, a session tool, `worktree_create`) reaches
+the program as `Error: Permission.DeclinedError`, which it can catch; caught or not, the `execute` call completes with
+that text and the turn goes on (`session.execution.succeeded`, a second request), while ocd fails the call with "The
+user declined this tool call" and interrupts the turn. The scenario rejects with feedback instead, which both hand to
+the program as the error. Rerun against the 2.7.0 binary: `permission_api` and `t245_policy_actions` identical;
 `permission_once`, `permission_always`, `permission_reject`, `permission_reject_message`, `tools227_session_move`,
 `codemode231_nested_permission`, `codemode264_expected_input`, `session264_cross_session` and `automation_checks`
 differ only in an instruction hash and the `webfetch` tool in the tool list; `codemode251_interrupted` and
