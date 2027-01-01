@@ -1043,10 +1043,12 @@ mod tests {
         assert_eq!(find("us.anthropic.claude-3-5-haiku-20241022").family.as_deref(), Some("claude-haiku"));
         assert_eq!(find("preview").family.as_deref(), Some("claude-next"));
         assert!(find("preview").cost.is_empty());
-        assert_eq!(find("preview").limit.context, 432_000);
-        assert_eq!(find("work").limit.context, 432_000);
+        // The cap is on `input` (2.7.0, #76283); the output limit is unknown here, so `context` is the same.
+        let capped = oc_ai::catalog::types::Limit { context: 432_000, input: Some(432_000), output: 0 };
+        assert_eq!(find("preview").limit, capped);
+        assert_eq!(find("work").limit, capped);
         // A window nobody measured is 1M, which the caps take to 432k for a known family.
-        assert_eq!(find("haiku").limit.context, 432_000);
+        assert_eq!(find("haiku").limit, capped);
         assert_eq!(find("custom").limit.context, 1_000_000);
     }
 

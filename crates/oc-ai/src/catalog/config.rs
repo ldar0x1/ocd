@@ -3,11 +3,11 @@
 //! (`packages/core/src/v1/config/migrate.ts:106-245`).
 
 use super::models_dev::{IntegrationMethod, IntegrationSpec};
-use super::registry::{CatalogPlugin, ModelEditor, ProviderEditor};
+use super::registry::{resolve_type_default, CatalogPlugin, ModelEditor, ProviderEditor};
 use super::types::{
     aisdk, catalog_compatibility, compatibility_from_interleaved, merge_capabilities, merge_headers, merge_overlay,
     parse_model_ref, provider_compatibility, Cost, CostCache, CostTier, HeaderMap, ModelInfo, ModelRealtime, ModelTime,
-    PartialCapabilities, Variant,
+    PartialCapabilities, ProviderInfo, Variant,
 };
 use super::variant;
 use crate::json::Object;
@@ -15,6 +15,7 @@ use crate::types::Compatibility;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// `Config.Model.Cost.Cache`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -226,7 +227,7 @@ fn assign_model(target: &mut ModelInfo, base: &ModelInfo) {
     macro_rules! opt {
         ($($f:ident),*) => { $( if b.$f.is_some() { target.$f = b.$f; } )* };
     }
-    opt!(canonical, family, compatibility, package, realtime, settings, headers, body, experimental);
+    opt!(canonical, kind, family, compatibility, package, realtime, settings, headers, body, experimental);
 }
 
 /// What [`overlay_provider`] found before overlaying.
@@ -239,13 +240,32 @@ struct Overlaid {
 
 /// `overlayProvider`: applies one configured provider, first copying its source when `canonical` points it at
 /// another provider. An integration document's providers belong to its integration.
-fn overlay_provider(editor: &mut ProviderEditor, id: &str, item: &ConfigProvider, integration_id: Option<&str>) -> Overlaid {
+///
+/// Since 2.7.0 (#75464) the canonical stored is the source's own canonical when it has one, so an alias of an alias
+/// names the provider at the end of the chain. `canonicals` remembers what each provider's config last asked for
+/// across the documents of one fold: a later document that repeats the same `canonical` leaves the provider as the
+/// earlier one made it, and one that names another copies the new source.
+fn overlay_provider(
+    editor: &mut ProviderEditor,
+    id: &str,
+    item: &ConfigProvider,
+    integration_id: Option<&str>,
+    canonicals: Option<&mut HashMap<String, String>>,
+) -> Overlaid {
     let current = editor.get(id).map(|r| r.provider.canonical.clone());
     let current_exists = current.is_some();
     let current_canonical = current.flatten();
     let source_id = item.canonical.clone().or_else(|| current_canonical.clone()).unwrap_or_else(|| id.to_string());
-    let source_exists = editor.get(&source_id).is_some();
-    let changed = item.canonical.is_some() && item.canonical != current_canonical;
+    let source = editor.get(&source_id);
+    let source_exists = source.is_some();
+    let next_canonical =
+        item.canonical.as_ref().map(|asked| source.and_then(|r| r.provider.canonical.clone()).unwrap_or_else(|| asked.clone()));
+    let previous = canonicals.as_ref().and_then(|seen| seen.get(id));
+    let changed = match (&next_canonical, previous) {
+        (None, _) => false,
+        (Some(next), None) => Some(next) != current_canonical.as_ref(),
+        (Some(_), Some(previous)) => item.canonical.as_ref() != Some(previous),
+    };
     let source_provider =
         if changed && source_exists && source_id != id { editor.get(&source_id).map(|r| r.provider.clone()) } else { None };
     editor.update(id, |provider| {
@@ -280,8 +300,8 @@ fn overlay_provider(editor: &mut ProviderEditor, id: &str, item: &ConfigProvider
             provider.integration_id = Some(integration_id.to_string());
         }
         provider.activation = super::types::Activation::Enabled;
-        if item.canonical.is_some() {
-            provider.canonical = item.canonical.clone();
+        if next_canonical.is_some() {
+            provider.canonical = next_canonical.clone();
         }
         // An empty name counts as omitted.
         if let Some(name) = item.name.as_ref().filter(|n| !n.is_empty()) {
@@ -303,7 +323,68 @@ fn overlay_provider(editor: &mut ProviderEditor, id: &str, item: &ConfigProvider
             provider.body = merge_overlay(provider.body.as_ref(), item.body.as_ref());
         }
     });
+    if let (Some(asked), Some(seen)) = (&item.canonical, canonicals) {
+        seen.insert(id.to_string(), asked.clone());
+    }
     Overlaid { current_exists, source_id, source_exists, changed }
+}
+
+/// How a configured model starts again before its fields apply (`overlayFields`' `inherit`).
+struct Inherit<'a> {
+    /// The catalog model it is an alias of.
+    base: Option<&'a ModelInfo>,
+    /// A later document resets a model an earlier one configured: without a base it starts from the default model.
+    reset: bool,
+}
+
+/// `overlayFields`: one configured model's fields, applied before any variant is spelled so every sibling's package
+/// and `enabled` flag is settled by then (2.7.0, #75357).
+fn overlay_fields(model: &mut ModelInfo, item: &ConfigProvider, config: &ConfigModel, inherit: Option<&Inherit<'_>>) {
+    if let Some(inherit) = inherit {
+        if let Some(base) = inherit.base {
+            assign_model(model, base);
+        } else if inherit.reset {
+            let (provider_id, id) = (model.provider_id.clone(), model.id.clone());
+            assign_model(model, &ModelInfo::default_for(&provider_id, &id));
+        }
+        if item.package.is_some() {
+            model.package = None;
+        }
+        if item.settings.as_ref().is_some_and(|s| s.contains_key("baseURL"))
+            && let Some(settings) = model.settings.as_mut()
+        {
+            settings.shift_remove("baseURL");
+        }
+    }
+    apply_model_config(model, config);
+}
+
+/// `resolvePackage(model)`: the package a configured model's variants are spelled for: its own, else the default for
+/// its type among the provider's models as they stand.
+fn variant_package<'a>(
+    model: &ModelInfo,
+    provider_id: &str,
+    provider: Option<&ProviderInfo>,
+    siblings: impl IntoIterator<Item = &'a ModelInfo>,
+) -> Option<String> {
+    if model.package.is_some() {
+        return model.package.clone();
+    }
+    let kind = model.kind.as_deref().unwrap_or("chat");
+    // A chat model's default never looks at its siblings.
+    let siblings: Vec<&ModelInfo> = if kind == "chat" { vec![] } else { siblings.into_iter().collect() };
+    resolve_type_default(provider_id, provider, siblings, kind).package
+}
+
+/// `overlayVariants`: configured reasoning and variant overlays, spelled for `package` after every model's fields.
+fn overlay_variants(model: &mut ModelInfo, package: Option<String>, config: &ConfigModel) {
+    // Configured reasoning replaces the base variants; configured variants still overlay them.
+    if let Some(reasoning) = config.capabilities.as_ref().and_then(|c| c.reasoning.as_ref()) {
+        let mut probe = model.clone();
+        probe.package = package;
+        model.variants = variant::resolve(&probe, &variant::supports(reasoning));
+    }
+    apply_model_variants(model, config);
 }
 
 /// A config document an integration connection contributes (`ConfigIntegration.Document`), as the catalog reads it.
@@ -322,7 +403,7 @@ pub struct IntegrationDocument {
 /// model starts again from the catalog and takes the provider's package and URL; its models are complete here.
 pub fn integrate(editor: &mut ProviderEditor, document: &IntegrationDocument) {
     for (id, item) in &document.providers {
-        let Overlaid { source_id, source_exists, .. } = overlay_provider(editor, id, item, Some(&document.integration_id));
+        let Overlaid { source_id, source_exists, .. } = overlay_provider(editor, id, item, Some(&document.integration_id), None);
         for (mid, config) in item.models.iter().flatten() {
             let base = if source_exists {
                 editor.get(&source_id).and_then(|source| {
@@ -331,30 +412,27 @@ pub fn integrate(editor: &mut ProviderEditor, document: &IntegrationDocument) {
             } else {
                 None
             };
-            editor.update_model(id, mid, |model| {
-                if let Some(base) = &base {
-                    assign_model(model, base);
-                }
-                if item.package.is_some() {
-                    model.package = None;
-                }
-                if item.settings.as_ref().is_some_and(|s| s.contains_key("baseURL"))
-                    && let Some(settings) = model.settings.as_mut()
-                {
-                    settings.shift_remove("baseURL");
-                }
-                apply_model_config(model, config);
-            });
-            // Variants are spelled for the final package, which the update above normalizes from `aisdk:*`.
-            let provider_package = editor.get(id).map(|r| r.provider.package.clone());
-            editor.update_model(id, mid, |model| {
-                if let Some(reasoning) = config.capabilities.as_ref().and_then(|c| c.reasoning.as_ref()) {
-                    let mut probe = model.clone();
-                    probe.package = model.package.clone().or_else(|| provider_package.clone());
-                    model.variants = variant::resolve(&probe, &variant::supports(reasoning));
-                }
-                apply_model_variants(model, config);
-            });
+            let inherit = Inherit { base: base.as_ref(), reset: false };
+            editor.update_model(id, mid, |model| overlay_fields(model, item, config, Some(&inherit)));
+        }
+        // Variants are spelled once every listed model has its fields, for the package its type defaults to.
+        for (mid, config) in item.models.iter().flatten() {
+            if config.variants.is_none() && !config.capabilities.as_ref().is_some_and(|c| c.reasoning.is_some()) {
+                continue;
+            }
+            let package = {
+                let record = editor.get(id);
+                let fresh;
+                let model = match record.and_then(|r| r.models.get(mid)) {
+                    Some(model) => model,
+                    None => {
+                        fresh = ModelInfo::default_for(id, mid);
+                        &fresh
+                    }
+                };
+                variant_package(model, id, record.map(|r| &r.provider), record.into_iter().flat_map(|r| r.models.values()))
+            };
+            editor.update_model(id, mid, |model| overlay_variants(model, package, config));
         }
         // Bound to the connection so its providers disappear as soon as the account changes or signs out.
         if let Some(record) = editor.get(id).cloned() {
@@ -437,8 +515,10 @@ impl ConfigProviders {
 impl CatalogPlugin for ConfigProviders {
     fn providers(&mut self, editor: &mut ProviderEditor) {
         let mut next = vec![];
+        let mut canonicals: HashMap<String, String> = HashMap::new();
         for (index, (id, item)) in self.entries.iter().enumerate() {
-            let Overlaid { current_exists, source_id, source_exists, changed } = overlay_provider(editor, id, item, None);
+            let Overlaid { current_exists, source_id, source_exists, changed } =
+                overlay_provider(editor, id, item, None, Some(&mut canonicals));
             if let Some(named) = self.identity(item) {
                 editor.update(id, |provider| {
                     provider.experimental.get_or_insert_with(Default::default).identity = Some(named.to_string());
@@ -515,57 +595,76 @@ impl CatalogPlugin for ConfigProviders {
         // earlier transform removed the model, or when a later document resets a model an earlier one configured.
         // Otherwise edits from external model transforms would be lost (2.6.4, #70313).
         let mut configured: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+        // Fields first, for every configured model; variants after, so a model's default package can come from
+        // siblings a later entry configures (2.7.0, #75357). A model configured by several documents keeps one entry
+        // with a step per document, in the place of its first.
+        struct Step<'c> {
+            config: &'c ConfigModel,
+            base: Option<&'c ModelInfo>,
+            repackaged: bool,
+        }
+        struct Pending<'c> {
+            steps: Vec<Step<'c>>,
+            had_variants: bool,
+        }
+        let mut pending: IndexMap<(&str, &str), Pending<'_>> = IndexMap::new();
         for (index, definitions) in &self.sources {
             let (provider_id, item) = &self.entries[*index];
             for (mid, config) in item.models.iter().flatten() {
                 let source = definitions.get(mid);
                 let existing = editor.get(provider_id, mid);
+                let exists = existing.is_some();
                 let had_variants = existing.is_some_and(|m| !m.variants.is_empty());
-                let again = !configured.insert((provider_id.as_str(), mid.as_str()));
-                let inherit = existing.is_none() || (source.is_some_and(|s| s.inherit) && again);
+                let key = (provider_id.as_str(), mid.as_str());
+                let resetting = source.is_some_and(|s| s.inherit) && !configured.insert(key);
                 let base = source.and_then(|s| s.base.as_ref());
-                editor.update(provider_id, mid, |model| {
-                    if inherit {
-                        if let Some(base) = base {
-                            assign_model(model, base);
-                            if item.package.is_some() {
-                                model.package = None;
-                            }
-                            if item.settings.as_ref().map(|s| s.contains_key("baseURL")).unwrap_or(false) {
-                                if let Some(settings) = model.settings.as_mut() {
-                                    settings.shift_remove("baseURL");
-                                }
-                            }
-                        }
-                    }
-                    apply_model_config(model, config);
-                });
-                // Variants are spelled for the final package, which the update above normalizes from
-                // `aisdk:*`.
-                let provider_package = editor.provider(provider_id).map(|r| r.provider.package.clone());
-                editor.update(provider_id, mid, |model| {
-                    // Configured reasoning replaces the base variants; configured variants still overlay them.
-                    if let Some(reasoning) = config.capabilities.as_ref().and_then(|c| c.reasoning.as_ref()) {
-                        let mut probe = model.clone();
-                        probe.package = model.package.clone().or_else(|| provider_package.clone());
-                        model.variants = variant::resolve(&probe, &variant::supports(reasoning));
-                    }
-                    apply_model_variants(model, config);
-                });
+                let inherit = (!exists || resetting).then_some(Inherit { base, reset: resetting });
+                editor.update(provider_id, mid, |model| overlay_fields(model, item, config, inherit.as_ref()));
                 // Inherited variants are spelled for the base model's package, so a package override
                 // needs fresh ones. A base without variants has no reasoning support to respell.
                 let repackaged = base.is_some_and(|base| {
-                    !base.variants.is_empty() && editor.get(provider_id, mid).map(|m| &m.package) != Some(&base.package)
+                    !base.variants.is_empty()
+                        && editor.get(provider_id, mid).and_then(|m| m.package.as_ref()) != base.package.as_ref()
                 });
-                let reasoning = config.capabilities.as_ref().is_some_and(|c| c.reasoning.is_some());
+                let step = Step { config, base, repackaged };
+                match pending.get_mut(&key) {
+                    Some(prior) if !resetting => prior.steps.push(step),
+                    Some(prior) => *prior = Pending { steps: vec![step], had_variants: false },
+                    None => {
+                        pending.insert(key, Pending { steps: vec![step], had_variants });
+                    }
+                }
+            }
+        }
+        for ((provider_id, mid), entry) in &pending {
+            let package = |editor: &ModelEditor<'_>| {
+                let fresh;
+                let model = match editor.get(provider_id, mid) {
+                    Some(model) => model,
+                    None => {
+                        fresh = ModelInfo::default_for(provider_id, mid);
+                        &fresh
+                    }
+                };
+                variant_package(model, provider_id, editor.provider(provider_id).map(|r| &r.provider), editor.models_of(provider_id))
+            };
+            let mut has_variants = entry.had_variants;
+            for step in &entry.steps {
+                let reasoning = step.config.capabilities.as_ref().is_some_and(|c| c.reasoning.is_some());
+                if reasoning || step.config.variants.is_some() {
+                    let spelled_for = package(editor);
+                    editor.update(provider_id, mid, |model| overlay_variants(model, spelled_for, step.config));
+                }
                 // Custom models start without variants, so non-empty variants here came from an earlier transform.
-                if config.variants.is_none() && !reasoning && ((base.is_none() && !had_variants) || repackaged) {
+                if step.config.variants.is_none() && !reasoning && ((step.base.is_none() && !has_variants) || step.repackaged) {
+                    let spelled_for = package(editor);
                     editor.update(provider_id, mid, |model| {
                         let mut probe = model.clone();
-                        probe.package = model.package.clone().or(provider_package);
+                        probe.package = spelled_for;
                         model.variants = variant::resolve_default(&probe);
                     });
                 }
+                has_variants = editor.get(provider_id, mid).is_some_and(|m| !m.variants.is_empty());
             }
         }
     }
@@ -584,8 +683,12 @@ fn apply_limit(model: &mut ModelInfo, limit: &ConfigLimit) {
     }
 }
 
-/// Overlay one configured model onto a model definition: the identity, overlay, capability and
-/// limit fields (the first model update of `opencode.config.provider`).
+/// Overlay one configured model onto a model definition: the identity, overlay, capability, limit, cost and
+/// `disabled` fields (the first model update of `opencode.config.provider`; cost and `disabled` moved here from the
+/// variant update in 2.7.0, so a sibling's `enabled` flag is settled before any default package is picked).
+///
+/// `compatibility.supportsToolUpdates` merges like every other compatibility key once the config schema decodes it
+/// (`oc_config::schema::Compatibility`): that key belongs to the opt-in `tool_updates` work.
 pub fn apply_model_config(model: &mut ModelInfo, config: &ConfigModel) {
     if let Some(kind) = &config.kind {
         model.kind = Some(kind.clone());
@@ -627,10 +730,31 @@ pub fn apply_model_config(model: &mut ModelInfo, config: &ConfigModel) {
     if let Some(limit) = &config.limit {
         apply_limit(model, limit);
     }
+    if let Some(cost) = &config.cost {
+        let items: Vec<&ConfigCost> = match cost {
+            ConfigCosts::One(c) => vec![c],
+            ConfigCosts::Many(c) => c.iter().collect(),
+        };
+        model.cost = items
+            .into_iter()
+            .map(|c| Cost {
+                tier: c.tier.clone(),
+                input: c.input,
+                output: c.output,
+                cache: CostCache {
+                    read: c.cache.as_ref().and_then(|c| c.read).unwrap_or(0.0),
+                    write: c.cache.as_ref().and_then(|c| c.write).unwrap_or(0.0),
+                },
+            })
+            .collect();
+    }
+    if let Some(disabled) = config.disabled {
+        model.enabled = !disabled;
+    }
 }
 
-/// The variant, cost and `disabled` fields of one configured model (the second model update, after
-/// the package is normalized).
+/// The variant overlays of one configured model (the second model update, after every model's fields and the
+/// package, which the first update normalizes from `aisdk:*`, are settled).
 pub fn apply_model_variants(model: &mut ModelInfo, config: &ConfigModel) {
     if let Some(variants) = &config.variants {
         for variant in variants {
@@ -652,27 +776,6 @@ pub fn apply_model_variants(model: &mut ModelInfo, config: &ConfigModel) {
                 existing.body = merge_overlay(existing.body.as_ref(), variant.body.as_ref());
             }
         }
-    }
-    if let Some(cost) = &config.cost {
-        let items: Vec<&ConfigCost> = match cost {
-            ConfigCosts::One(c) => vec![c],
-            ConfigCosts::Many(c) => c.iter().collect(),
-        };
-        model.cost = items
-            .into_iter()
-            .map(|c| Cost {
-                tier: c.tier.clone(),
-                input: c.input,
-                output: c.output,
-                cache: CostCache {
-                    read: c.cache.as_ref().and_then(|c| c.read).unwrap_or(0.0),
-                    write: c.cache.as_ref().and_then(|c| c.write).unwrap_or(0.0),
-                },
-            })
-            .collect();
-    }
-    if let Some(disabled) = config.disabled {
-        model.enabled = !disabled;
     }
 }
 

@@ -715,6 +715,7 @@ pub fn catalog_compatibility(input: &Compatibility) -> Compatibility {
         supports_thinking_block_binding: input.supports_thinking_block_binding,
         supports_effort_updates: input.supports_effort_updates,
         supports_system_updates: input.supports_system_updates,
+        supports_tool_updates: input.supports_tool_updates.clone(),
         media_input: input.media_input.clone(),
         ..Default::default()
     }
@@ -726,6 +727,7 @@ pub fn provider_compatibility(input: &Compatibility) -> Compatibility {
         supports_thinking_block_binding: None,
         supports_effort_updates: None,
         supports_system_updates: None,
+        supports_tool_updates: None,
         ..catalog_compatibility(input)
     }
 }

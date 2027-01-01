@@ -150,10 +150,21 @@ pub fn codex_eligible(api_id: &str) -> bool {
     gpt_version(api_id).is_some_and(|(major, minor)| major > 5.0 || (major == 5.0 && minor > 5.0))
 }
 
+/// `apiID.match(/(?:^|[/.])gpt-(\d+)(?:\.(\d+))?/)`: the GPT version of an ID that may carry a host's prefix
+/// (`openai/gpt-6.2-sol`, `openai.gpt-6.1-terra`; 2.7.0, #77073).
+fn listed_gpt_version(api_id: &str) -> Option<(f64, f64)> {
+    static VERSION: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?:^|[/.])gpt-(\d+)(?:\.(\d+))?").unwrap());
+    let captures = VERSION.captures(api_id)?;
+    let major = captures[1].parse::<f64>().ok()?;
+    let minor = captures.get(2).map_or(Some(0.0), |m| m.as_str().parse::<f64>().ok())?;
+    Some((major, minor))
+}
+
 /// The input cap of a ChatGPT plan model (`cap`): 500k for gpt-6.1 and later and for ids that are not
 /// `gpt-N`, else 272k. Astra models stay at 272k in every version.
 pub fn input_cap(api_id: &str) -> i64 {
-    match gpt_version(api_id) {
+    match listed_gpt_version(api_id) {
         None => CURRENT_INPUT,
         Some(_) if api_id.contains("-astra") => LEGACY_INPUT,
         Some((major, minor)) if major > 6.0 || (major == 6.0 && minor >= 1.0) => CURRENT_INPUT,
@@ -382,11 +393,12 @@ pub fn capped_limit(input: i64, limit: &Limit) -> Option<Limit> {
     Some(Limit { input: Some(input), context, output: limit.output })
 }
 
-/// `/^gpt-\d+(?:\.\d+)?-(sol|terra)\b/`: Codex also recommends 500k for newer Sol and Terra on direct API keys, past
-/// the 272k price increase.
+/// `/(?:^|[/.])gpt-\d+(?:\.\d+)?-(sol|terra)\b/`: OpenAI recommends a 500k default input window for GPT-6.1+ Sol and
+/// Terra, past the 272k price increase. Since 2.7.0 (#77073) the name may follow a host's prefix, so the cap holds on
+/// every provider that lists these models.
 fn sol_or_terra(api_id: &str) -> bool {
     static PATTERN: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"^gpt-\d+(?:\.\d+)?-(sol|terra)\b").unwrap());
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?:^|[/.])gpt-\d+(?:\.\d+)?-(sol|terra)(?-u:\b)").unwrap());
     PATTERN.is_match(api_id)
 }
 
@@ -421,8 +433,15 @@ impl CatalogPlugin for OpenAiContextCaps {
         for (pid, mid) in editor.list(None) {
             let Some(model) = editor.get(&pid, &mid) else { continue };
             let api_id = if model.model_id.is_empty() { model.id.as_str() } else { model.model_id.as_str() };
-            let codex = pid == PROVIDER_ID && (signed_in || sol_or_terra(api_id));
-            let input = if codex { Some(input_cap(api_id)) } else { standard_input(model) };
+            // The API ID first, then the catalog ID: a deployment may be named anything.
+            let sol_terra_id = [api_id, model.id.as_str()].into_iter().find(|id| sol_or_terra(id));
+            let input = if pid == PROVIDER_ID && signed_in {
+                Some(input_cap(api_id))
+            } else if sol_terra_id.is_some_and(|id| input_cap(id) == CURRENT_INPUT) {
+                Some(CURRENT_INPUT)
+            } else {
+                standard_input(model)
+            };
             let Some(limit) = input.and_then(|input| capped_limit(input, &model.limit)) else { continue };
             editor.update(&pid, &mid, |model| model.limit = limit);
         }
@@ -431,24 +450,30 @@ impl CatalogPlugin for OpenAiContextCaps {
 
 /// `opencode.provider.claude-context-caps` (2.6.4, #69198).
 pub const CLAUDE_CONTEXT_CAPS_PLUGIN_ID: &str = "opencode.provider.claude-context-caps";
-/// The context window of Claude models with a larger one: Anthropic compacts these at 367k by default (a 400k working
-/// window, less 20k for the reply and a 13k buffer), and automatic compaction here keeps 15% free, so 432k starts it at
-/// 367.2k.
-pub const CLAUDE_CONTEXT: i64 = 432_000;
+/// The input window of Claude models with a larger one: Anthropic compacts these at 367k by default (a 400k working
+/// window, less 20k for the reply and a 13k buffer), and automatic compaction here keeps 15% of the input window free,
+/// so a 432k input cap starts it at 367.2k.
+pub const CLAUDE_INPUT: i64 = 432_000;
 
 /// `ClaudeContextCapsPlugin`: Claude models with a 1M window accept all of it, but every step resends the whole
-/// conversation and Anthropic bills every token of it, so any provider's `claude*` model is capped at
-/// [`CLAUDE_CONTEXT`].
+/// conversation and Anthropic bills every token of it, so any provider's `claude*` model takes an input cap of
+/// [`CLAUDE_INPUT`]. Since 2.7.0 (#76283) the cap is on `input` and `context` stays at `input + output` (bounded by the
+/// catalog's context), so the output limit keeps the model's full reply and summary room instead of taking the prompt
+/// out of 432k; 2.6.7 set `context` itself to 432k.
 pub struct ClaudeContextCaps;
 
 impl CatalogPlugin for ClaudeContextCaps {
     fn models(&mut self, editor: &mut ModelEditor<'_>) {
         for (pid, mid) in editor.list(None) {
             let capped = editor.get(&pid, &mid).is_some_and(|model| {
-                model.family.as_deref().is_some_and(|f| f.starts_with("claude")) && input_window(&model.limit) > CLAUDE_CONTEXT
+                model.family.as_deref().is_some_and(|f| f.starts_with("claude")) && input_window(&model.limit) > CLAUDE_INPUT
             });
             if capped {
-                editor.update(&pid, &mid, |model| model.limit.context = CLAUDE_CONTEXT);
+                editor.update(&pid, &mid, |model| {
+                    let room = CLAUDE_INPUT + model.limit.output;
+                    model.limit.context = if model.limit.context == 0 { room } else { model.limit.context.min(room) };
+                    model.limit.input = Some(CLAUDE_INPUT);
+                });
             }
         }
     }

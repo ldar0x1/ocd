@@ -222,8 +222,9 @@ impl CatalogPlugin for OpencodeZen {
             return;
         }
         for (pid, mid) in editor.list(Some(OPENCODE_PROVIDER)) {
-            let paid = editor.get(&pid, &mid).is_some_and(|m| m.cost.iter().any(|c| c.input > 0.0));
-            if paid {
+            // Only a model with explicit zero prices stays on without a key: a paid or an unpriced one goes (2.7.0).
+            let gone = editor.get(&pid, &mid).is_some_and(|model| !super::registry::is_free(model));
+            if gone {
                 editor.update(&pid, &mid, |model| model.enabled = false);
             }
         }

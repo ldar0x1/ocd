@@ -342,6 +342,11 @@ pub struct Compatibility {
     /// Overrides model-ID detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_system_updates: Option<bool>,
+    /// `"add" | "remove" | "replace"`: mid-conversation tool changes the endpoint accepts in place without breaking
+    /// the prompt cache (2.7.0, `Model.ToolUpdate`). The catalog carries the list; the opt-in `tool_updates`
+    /// feature is what reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_updates: Option<Vec<String>>,
     /// `"assets" | "state" | "root"`: where a System One decision host reads media (models.dev
     /// `compatibility.media_input`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +377,7 @@ impl Compatibility {
             supports_thinking_block_binding,
             supports_effort_updates,
             supports_system_updates,
+            supports_tool_updates,
             media_input
         )
     }

@@ -1,5 +1,5 @@
 //! Port of `packages/core/test/models.test.ts` and `packages/core/test/plugin/models-dev.test.ts` (2.2.2:
-//! models.dev v2 catalog; 2.4.6: the gzipped, version-fenced cache; 2.5.1: `models-dev:v7` (2.6.4: `v9`, 2.6.7: `v10`), the speeds
+//! models.dev v2 catalog; 2.4.6: the gzipped, version-fenced cache; 2.5.1: `models-dev:v7` (2.6.4: `v9`, 2.6.7: `v10`, 2.7.0: `v11`), the speeds
 //! list and promotions).
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const META_KEY: &str = "models-dev:v10:catalog:meta";
+const META_KEY: &str = "models-dev:v11:catalog:meta";
 
 /// A chat model in the models.dev v2 shape, served over one OpenAI-compatible API.
 fn source_model(id: &str, extra: Value) -> Value {
@@ -54,8 +54,9 @@ fn fixture() -> Value {
     })
 }
 
-fn zero_cost() -> Value {
-    json!([{"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}])
+/// The cost of a model without per-token text prices: none (2.7.0, #77052; one zero-cost entry before).
+fn unpriced() -> Value {
+    json!([])
 }
 
 fn fixture_snapshot() -> Value {
@@ -67,7 +68,7 @@ fn fixture_snapshot() -> Value {
             "settings": {"provider": "acme"},
             "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "temperature": true},
             "variants": [], "time": {"released": 1767225600000i64},
-            "cost": zero_cost(),
+            "cost": unpriced(),
             "status": "active", "enabled": true, "limit": {"context": 128000, "output": 8192}
         }],
         "environment": ["ACME_API_KEY"]
@@ -97,7 +98,7 @@ fn fixture2_snapshot() -> Value {
             "settings": {"provider": "beta"},
             "capabilities": {"tools": false, "input": ["text"], "output": ["text"], "temperature": false},
             "variants": [], "time": {"released": 1769904000000i64},
-            "cost": zero_cost(),
+            "cost": unpriced(),
             "status": "active", "enabled": true, "limit": {"context": 64000, "output": 4096}
         }],
         "environment": ["BETA_API_KEY"]
@@ -243,8 +244,8 @@ async fn cached(data: &Value) -> Vec<Snapshot> {
 
 #[test]
 fn cache_keys_and_dates() {
-    assert_eq!(cache_key("https://models.opencode.ai"), "models-dev:v10:catalog");
-    assert_eq!(cache_key("https://example.com"), format!("models-dev:v10:catalog:{}", oc_util::hash::fast("https://example.com")));
+    assert_eq!(cache_key("https://models.opencode.ai"), "models-dev:v11:catalog");
+    assert_eq!(cache_key("https://example.com"), format!("models-dev:v11:catalog:{}", oc_util::hash::fast("https://example.com")));
     assert_eq!(CATALOG_PATH, "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt");
     assert_eq!(released("2026-01-01"), 1767225600000.0);
     assert_eq!(released("2025-02"), 1738368000000.0);
@@ -337,7 +338,11 @@ async fn takes_each_models_package_from_its_first_api_and_skips_urls_packages_bu
     let result = cached(&data).await;
     let model = |p: usize, id: &str| result[p].models.iter().find(|m| m.id == id).unwrap().clone();
     assert_eq!(model(0, "acme-responses").package.as_deref(), Some("@opencode/ai/providers/openai/responses"));
-    assert!(model(0, "acme-responses").settings.is_none());
+    // All four chat packages appear once, so the name breaks the tie: `anthropic`, paired with its own baseURL
+    // (2.7.0, #77052; before, the first package seen won and the provider took the commonest URL of all).
+    assert_eq!(result[0].info.package, "@opencode/ai/providers/anthropic");
+    assert_eq!(Value::Object(result[0].info.settings.clone().unwrap()), json!({"baseURL": "https://claude.acme.test/v1"}));
+    assert_eq!(Value::Object(model(0, "acme-responses").settings.unwrap()), json!({"baseURL": "https://api.acme.test/v1"}));
     // A Responses API that declares `disabled` effort offers Persistent mode (2.6.7, #74258).
     let variants = |id: &str| model(0, id).variants.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
     assert_eq!(variants("acme-responses"), ["high", "persistent"]);
@@ -346,15 +351,16 @@ async fn takes_each_models_package_from_its_first_api_and_skips_urls_packages_bu
     // The selected API's freeform formats, without the ones this version doesn't know (2.3.0).
     assert_eq!(model(0, "acme-responses").capabilities.freeform, Some(vec![FreeformFormat::Text, FreeformFormat::Lark]));
     assert_eq!(model(0, "acme-1").capabilities.freeform, None);
-    // Without an opencode package, the AI SDK package maps to the native one as before.
-    assert_eq!(model(0, "acme-fallback").package.as_deref(), Some("@opencode/ai/providers/anthropic"));
+    // Without an opencode package, the AI SDK package maps to the native one as before (now the provider's, so the
+    // model inherits both it and the URL).
+    assert_eq!(model(0, "acme-fallback").package, None);
     assert_eq!(model(0, "acme-fallback").capabilities.freeform, Some(vec![]));
-    assert_eq!(Value::Object(model(0, "acme-fallback").settings.unwrap()), json!({"baseURL": "https://claude.acme.test/v1"}));
-    assert_eq!(result[1].info.package, "@opencode/ai/providers/azure/responses");
+    assert!(model(0, "acme-fallback").settings.is_none());
+    assert_eq!(result[1].info.package, "@opencode/ai/providers/azure/chat");
     assert!(result[1].info.settings.is_none());
-    assert_eq!(model(1, "gpt-5").package, None);
+    assert_eq!(model(1, "gpt-5").package.as_deref(), Some("@opencode/ai/providers/azure/responses"));
     assert!(model(1, "gpt-5").settings.is_none());
-    assert_eq!(model(1, "custom-chat").package.as_deref(), Some("@opencode/ai/providers/azure/chat"));
+    assert_eq!(model(1, "custom-chat").package, None);
     assert!(model(1, "custom-chat").settings.is_none());
     assert_eq!(
         Value::Object(model(1, "claude").settings.unwrap()),
@@ -438,13 +444,17 @@ fn skips_apis_whose_opencode_entrypoint_this_build_doesnt_have() {
     let result = decode_snapshot(&json!({"acme": acme}).to_string()).unwrap();
     let acme = &result[0];
     assert_eq!(acme.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["next", "sdk-fallback", "image-known"]);
-    assert_eq!(acme.info.package, "@opencode/ai/providers/openai-compatible");
-    assert_eq!(acme.info.settings.as_ref().unwrap()["baseURL"], "https://api.example.test/v1");
+    // Two chat packages once each: the name decides, and the provider's URL is that package's (2.7.0, #77052).
+    assert_eq!(acme.info.package, "@opencode/ai/providers/anthropic");
+    assert_eq!(Value::Object(acme.info.settings.clone().unwrap()), json!({"baseURL": "https://claude.acme.test/v1"}));
     let model = |id: &str| acme.models.iter().find(|m| m.id == id).unwrap();
-    assert_eq!(model("next").package, None);
-    assert_eq!(Value::Object(model("next").settings.clone().unwrap()), json!({"provider": "acme"}));
-    assert_eq!(model("sdk-fallback").package.as_deref(), Some("@opencode/ai/providers/anthropic"));
-    assert_eq!(model("sdk-fallback").settings.as_ref().unwrap()["baseURL"], "https://claude.acme.test/v1");
+    assert_eq!(model("next").package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+    assert_eq!(
+        Value::Object(model("next").settings.clone().unwrap()),
+        json!({"baseURL": "https://api.example.test/v1", "provider": "acme"})
+    );
+    assert_eq!(model("sdk-fallback").package, None);
+    assert!(model("sdk-fallback").settings.is_none());
     assert_eq!(model("image-known").package.as_deref(), Some("@opencode/ai/providers/openai-compatible/images"));
     assert_eq!(model("image-known").settings.as_ref().unwrap()["baseURL"], "https://api.acme.test/v1");
 }
@@ -1122,15 +1132,15 @@ fn bundled_snapshot_normalizes() {
     let anthropic = data.iter().find(|s| s.info.id == "anthropic").unwrap();
     assert_eq!(anthropic.info.package, "@opencode/ai/providers/anthropic");
     assert_eq!(anthropic.info.base_url(), Some("https://api.anthropic.com/v1"));
-    // The compiled catalog the 2.6.7 release binary embeds (a release build fetches models.dev when it is built and
-    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.6.7
+    // The compiled catalog the 2.7.0 release binary embeds (a release build fetches models.dev when it is built and
+    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.7.0
     // source.
     assert_eq!(data.len(), 332);
-    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 11507);
+    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 11689);
     assert!(data.iter().all(|s| s.info.id != "openai-codex" && s.info.id != "openai-chatgpt"));
     let codex = Snapshot::subscription(&data, "openai-codex").unwrap();
     assert_eq!(codex.len(), 23);
-    assert_eq!(codex[0].id, "gpt-6-luna");
+    assert_eq!(codex[0].id, "gpt-6-astra");
     // v9: each subscription model carries its modalities.
     let modalities = codex[0].modalities.as_ref().unwrap();
     assert_eq!(modalities.input, ["text", "image", "pdf"]);
@@ -1151,10 +1161,14 @@ fn bundled_snapshot_normalizes() {
         .filter(|m| m.variants.iter().any(|v| v.id == "persistent"))
         .map(|m| format!("{}/{}", m.provider_id, m.id))
         .collect();
+    let mut persistent = persistent;
+    persistent.sort();
     assert_eq!(
         persistent,
         [
             "azure/gpt-6.3-astra",
+            "cloudflare-ai-gateway/openai/gpt-6.3-astra",
+            "github-copilot/gpt-6.3-astra",
             "openai/gpt-6.3-astra",
             "openai/gpt-6.3-astra-fast",
             "openai/gpt-6.3-astra-healthcare",
@@ -1167,9 +1181,27 @@ fn bundled_snapshot_normalizes() {
     for snapshot in data.iter() {
         for model in snapshot.models.iter() {
             assert_eq!(model.provider_id, snapshot.info.id);
-            assert!(!model.cost.is_empty());
         }
     }
+    // v11 (2.7.0, #77052): a model without per-token text prices has no cost entries (one zero-cost entry before),
+    // which is what tells it from a free one.
+    let models = || data.iter().flat_map(|s| s.models.iter());
+    assert_eq!(models().filter(|m| m.cost.is_empty()).count(), 769);
+    assert_eq!(models().filter(|m| m.cost.is_empty() && m.kind.as_deref().unwrap_or("chat") == "chat").count(), 214);
+    let zen = data.iter().find(|s| s.info.id == "opencode").unwrap();
+    let pickle = zen.models.iter().find(|m| m.id == "big-pickle").unwrap();
+    assert!(oc_ai::catalog::registry::is_free(pickle));
+    let unpriced = zen.models.iter().find(|m| m.id == "whisper-large-v3").unwrap();
+    assert!(unpriced.cost.is_empty() && !oc_ai::catalog::registry::is_free(unpriced));
+    // The tool-list changes a route can apply to a running conversation (2.7.0, #75357).
+    let updates = |m: &&oc_ai::catalog::ModelInfo| m.compatibility.as_ref().and_then(|c| c.supports_tool_updates.clone());
+    assert_eq!(models().filter(|m| updates(m).is_some()).count(), 276);
+    assert_eq!(models().filter(|m| updates(m).as_deref() == Some(&["add".to_string(), "remove".into(), "replace".into()][..])).count(), 207);
+    assert_eq!(models().filter(|m| updates(m).as_deref() == Some(&["add".to_string()][..])).count(), 66);
+    // The default package is the commonest among a provider's chat models (2.7.0, #77052).
+    assert_eq!(google.info.package, "@opencode/ai/providers/google/interactions");
+    assert_eq!(data.iter().find(|s| s.info.id == "azure").unwrap().info.package, "@opencode/ai/providers/azure/responses");
+    assert_eq!(zen.info.package, "@opencode/ai/providers/openai-compatible");
     // Every Anthropic model with reasoning options gets Messages variants.
     let opus = anthropic.models.iter().find(|m| m.id.contains("opus") && !m.variants.is_empty()).unwrap();
     assert!(opus.variants.iter().all(|v| v.settings.as_ref().map(|s| s.contains_key("thinking")).unwrap_or(false)));
@@ -1441,9 +1473,9 @@ fn uses_the_recommended_api_and_its_variants() {
 }
 
 /// "caches gzipped compiled snapshot under v8 and evicts ID-only subscription catalogs" (2.4.6, #68631; 2.5.1, #69456;
-/// 2.6.4 writes v9 and frees v7; 2.6.7 writes v10 and frees v9 too)
+/// 2.6.4 writes v9 and frees v7; 2.6.7 writes v10 and frees v9 too; 2.7.0 writes v11 and frees v10 too)
 #[tokio::test]
-async fn caches_the_gzipped_compiled_snapshot_under_v10() {
+async fn caches_the_gzipped_compiled_snapshot_under_v11() {
     let models: serde_json::Map<String, Value> =
         (0..40).map(|i| (format!("acme-{i}"), source_model(&format!("acme-{i}"), json!({"name": format!("Acme Model {i}")})))).collect();
     let mut repeated = fixture();
@@ -1454,6 +1486,8 @@ async fn caches_the_gzipped_compiled_snapshot_under_v10() {
     cache.set("models-dev:v7:catalog:meta", json!({})).await.unwrap();
     cache.set("models-dev:v9:catalog", json!({})).await.unwrap();
     cache.set("models-dev:v9:catalog:meta", json!({})).await.unwrap();
+    cache.set("models-dev:v10:catalog", json!({})).await.unwrap();
+    cache.set("models-dev:v10:catalog:meta", json!({})).await.unwrap();
     let service = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&repeated, 200));
     assert!(service.refresh(true).await);
 
@@ -1467,6 +1501,8 @@ async fn caches_the_gzipped_compiled_snapshot_under_v10() {
     assert!(cache.get("models-dev:v8:catalog").await.is_none());
     assert!(cache.get("models-dev:v9:catalog").await.is_none());
     assert!(cache.get("models-dev:v9:catalog:meta").await.is_none());
+    assert!(cache.get("models-dev:v10:catalog").await.is_none());
+    assert!(cache.get("models-dev:v10:catalog:meta").await.is_none());
 
     let cold_http = MockHttp::new(&json!({}), 200);
     let cold = ModelsDev::new(options(false, true), cache.clone(), cold_http.clone());
@@ -1699,8 +1735,8 @@ fn does_not_price_a_speed_from_its_tiers_prices_when_the_text_prices_are_not_per
     }});
     let data = view(&decode_snapshot(&acme(json!({"acme-1": model}))).unwrap(), true, false);
     let cost = |id: &str| serde_json::to_value(&data[0].models.iter().find(|m| m.id == id).unwrap().cost).unwrap();
-    assert_eq!(cost("acme-1"), zero_cost());
-    assert_eq!(cost("acme-1-flex"), zero_cost());
+    assert_eq!(cost("acme-1"), unpriced());
+    assert_eq!(cost("acme-1-flex"), unpriced());
 }
 
 /// "marks a model priced below its regular price for a while as a promotion, at its usual price" (2.5.1)
@@ -1929,13 +1965,13 @@ async fn one_cached_catalog_serves_every_view() {
     assert!(Arc::ptr_eq(&plain, &cold.get().await.unwrap()));
 }
 
-/// The bundled catalog is 2.6.7's: its second list and its promotions are kept, and a read without the flags sees
+/// The bundled catalog is 2.7.0's: its second list and its promotions are kept, and a read without the flags sees
 /// neither (a model's declared default variant stays).
 #[test]
 fn the_bundled_catalog_carries_the_speeds_list_and_promotions() {
     let data = bundled();
     assert_eq!(data.len(), 332);
-    assert_eq!(data.iter().filter(|s| s.speeds.is_some()).count(), 32);
+    assert_eq!(data.iter().filter(|s| s.speeds.is_some()).count(), 33);
     let openai = data.iter().find(|s| s.info.id == "openai").unwrap();
     let speeds = openai.speeds.as_ref().unwrap();
     assert!(speeds.iter().any(|m| m.experimental.as_ref().and_then(|e| e.speed.as_ref()).is_some()));
@@ -1943,7 +1979,7 @@ fn the_bundled_catalog_carries_the_speeds_list_and_promotions() {
     assert!(plain.iter().all(|s| s.speeds.is_none()
         && s.models.iter().all(|m| m.experimental.as_ref().is_none_or(|e| e.speed.is_none() && e.promotion.is_none()))));
     assert!(plain.iter().any(|s| s.models.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.default_variant.is_some()))));
-    assert_eq!(plain.iter().map(|s| s.models.len()).sum::<usize>(), 11_507);
+    assert_eq!(plain.iter().map(|s| s.models.len()).sum::<usize>(), 11_689);
     // Decoded once and shared, with no spare capacity left in the lists: the catalog is tens of megabytes.
     assert!(Arc::ptr_eq(&data, &bundled()));
     assert!(data.iter().all(|s| s.models.capacity() == s.models.len()));

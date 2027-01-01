@@ -529,11 +529,14 @@ fn minimax_messages(model: &ModelInfo, support: &Support) -> Variants {
     if MINIMAX_M2.is_match(model_id(model)) {
         return vec![];
     }
-    let configurable = matches!(support, Support::Toggle) || matches!(support, Support::Effort { values: None });
-    if !configurable {
-        return vec![];
+    match support {
+        // Listed effort values are variants of their own (2.7.0, #76508); before, such a model had none.
+        Support::Effort { values: Some(values) } => efforts(values, |effort| {
+            if effort == "none" { thinking_type("disabled") } else { with_effort(&thinking_type("adaptive"), effort) }
+        }),
+        Support::Toggle | Support::Effort { values: None } => toggle(thinking_type("disabled"), thinking_type("adaptive")),
+        Support::BudgetTokens { .. } => vec![],
     }
-    toggle(thinking_type("disabled"), thinking_type("adaptive"))
 }
 
 fn moonshot_messages(model: &ModelInfo, support: &Support) -> Variants {

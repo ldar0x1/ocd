@@ -58,6 +58,37 @@ fn spells_messages_variants_for_each_provider() {
             {"id": "thinking", "settings": {"thinking": {"type": "adaptive"}}},
         ])
     );
+    // MiniMax's listed effort values are variants of their own (2.7.0, #76508).
+    let minimax_effort = |e: &str| json!({"id": e, "settings": {"effort": e, "thinking": {"type": "adaptive"}}});
+    assert_eq!(
+        run(
+            &m("@opencode/ai/providers/minimax/messages", "MiniMax-M4"),
+            &[Support::efforts(&["low", "medium", "high", "xhigh", "max"])]
+        ),
+        json!([minimax_effort("low"), minimax_effort("medium"), minimax_effort("high"), minimax_effort("xhigh"), minimax_effort("max")])
+    );
+    assert_eq!(
+        run(
+            &m("@opencode/ai/providers/minimax/messages", "DeepSeek-Flash"),
+            &[Support::Toggle, Support::efforts(&["low", "high", "max"])]
+        ),
+        json!([
+            {"id": "none", "settings": {"thinking": {"type": "disabled"}}},
+            minimax_effort("low"),
+            minimax_effort("high"),
+            minimax_effort("max"),
+        ])
+    );
+    // A listed `none` turns thinking off; M2 still has no variants, and a budget is not spelled.
+    assert_eq!(
+        run(&m("@opencode/ai/providers/minimax/messages", "MiniMax-M4"), &[Support::efforts(&["none", "high"])]),
+        json!([{"id": "none", "settings": {"thinking": {"type": "disabled"}}}, minimax_effort("high")])
+    );
+    assert_eq!(run(&m("@opencode/ai/providers/minimax/messages", "MiniMax-M2.5"), &[Support::efforts(&["low"])]), json!([]));
+    assert_eq!(
+        run(&m("@opencode/ai/providers/minimax/messages", "MiniMax-M4"), &[Support::BudgetTokens { min: Some(1024.0), max: Some(8192.0) }]),
+        json!([])
+    );
     assert_eq!(
         run(&m("@opencode/ai/providers/moonshot/messages", "k3"), &[Support::Toggle, Support::efforts(&["low", "high", "max"])]),
         json!([

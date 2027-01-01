@@ -6,6 +6,7 @@
 use super::config::{ConfigReasoning, ConfigReasoningBudget};
 use super::models_dev_v1::{is_v1, to_v2};
 use super::native::{native, NativeContext};
+use super::packages;
 use super::types::{
     aisdk, headers_from_value, is_aisdk, package_name, supports_text, Activation, Capabilities, Cost, CostCache, CostTier,
     HeaderMap, Limit, ModelExperimental, ModelInfo, ModelPromotion, ModelSpeed, ModelStatus, ModelTime, ProviderInfo,
@@ -26,19 +27,19 @@ pub const DEFAULT_SOURCE: &str = "https://models.opencode.ai";
 /// KV key for the default source. Versioned so an entry cached for another catalog query or format is never read: v1
 /// was the v1 API, v2 had no realtime models, v3 no embedding or transcription models, v4 stored raw JSON bodies, v5 had
 /// no speeds, v6 no promotions, v7 only stored subscription model IDs, v8 omitted declared effort defaults, v9 omitted
-/// API-specific efforts.
-pub const DEFAULT_CACHE_KEY: &str = "models-dev:v10:catalog";
+/// API-specific efforts, v10 stored zero cost instead of an empty list for models without per-token text pricing.
+pub const DEFAULT_CACHE_KEY: &str = "models-dev:v11:catalog";
 /// Cache freshness and refresh interval.
 pub const TTL: Duration = Duration::from_secs(5 * 60);
 /// Fetch timeout (covers retries).
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A raw snapshot of the catalog at [`CATALOG_PATH`] (2.6.4's `models-dev/snapshot.txt`, #70566), the input of the
+/// A raw snapshot of the catalog at [`CATALOG_PATH`] (2.7.0's `models-dev/snapshot.txt`), the input of the
 /// normalization tests and parity scenarios. Upstream keeps such a text in its tree for development and tests too
 /// (`models-dev/snapshot.txt`); the catalog ocd boots from is [`COMPILED`].
 pub const SNAPSHOT: &str = include_str!("../../../../assets/models-dev/snapshot.txt");
 
-/// The bundled catalog: the `ModelsDev.CompiledSnapshot` the 2.6.4 release binary embeds (#67369), as JSON. A release
+/// The bundled catalog: the `ModelsDev.CompiledSnapshot` the 2.7.0 release binary embeds (#67369), as JSON. A release
 /// build fetches models.dev, normalizes it and gzips the result, so boot skips normalization: `base` is the base64 of
 /// the gzipped snapshots (each provider's models, and with #69456 its `speeds` list when it has one), and `dateCosts`
 /// the dated prices and promotions, applied for the current UTC day.
@@ -95,15 +96,16 @@ pub fn cache_key(source: &str) -> String {
     if source == DEFAULT_SOURCE {
         return DEFAULT_CACHE_KEY.to_string();
     }
-    format!("models-dev:v10:catalog:{}", oc_util::hash::fast(source))
+    format!("models-dev:v11:catalog:{}", oc_util::hash::fast(source))
 }
 
-/// The keys earlier versions cached the catalog under: the unversioned v1 key and the v2 to v9 keys (removed at
-/// startup, each with its `:meta` row). 2.6.4 freed `v7` and `v8`; 2.6.7 also frees `v9`, the key ocd used before.
+/// The keys earlier versions cached the catalog under: the unversioned v1 key and the v2 to v10 keys (removed at
+/// startup, each with its `:meta` row). 2.6.4 freed `v7` and `v8`, 2.6.7 `v9`; 2.7.0 also frees `v10`, the key ocd
+/// used before.
 pub fn legacy_cache_keys(key: &str) -> Vec<String> {
-    ["", "v2:", "v3:", "v4:", "v5:", "v6:", "v7:", "v8:", "v9:"]
+    ["", "v2:", "v3:", "v4:", "v5:", "v6:", "v7:", "v8:", "v9:", "v10:"]
         .iter()
-        .map(|version| key.replacen("models-dev:v10:", &format!("models-dev:{version}"), 1))
+        .map(|version| key.replacen("models-dev:v11:", &format!("models-dev:{version}"), 1))
         .collect()
 }
 
@@ -509,6 +511,9 @@ struct SourceApi {
     /// prompt cache.
     effort_updates: Option<bool>,
     system_updates: Option<bool>,
+    /// `capabilities.tools.updates` (2.7.0): the tool changes the API takes in place. Anything but a list counts as
+    /// none (older catalogs had a boolean), and names this version doesn't know are skipped.
+    tool_updates: Option<Value>,
     /// `capabilities.reasoning` (2.6.7, #74258): what this API offers, when it differs from the model's (a Responses
     /// route that takes `disabled` effort, a Chat Completions route without `max`).
     reasoning: Option<SourceReasoning>,
@@ -521,6 +526,7 @@ fn d_api(value: &Value) -> Option<SourceApi> {
         if let Some(capabilities) = d_opt_record(o.get("capabilities"), "")? {
             if let Some(tools) = d_opt_record(capabilities.get("tools"), "")? {
                 out.freeform = tools.get("freeform").map(|f| d_strings(Some(f), "")).transpose()?;
+                out.tool_updates = tools.get("updates").cloned();
             }
             out.reasoning = match capabilities.get("reasoning") {
                 None => None,
@@ -749,8 +755,17 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
     })
 }
 
+/// `Model.ToolUpdate`: the in-place tool changes a route can declare.
+pub const TOOL_UPDATES: &[&str] = &["add", "remove", "replace"];
+
 /// `routeCompatibility(api)`: what an API's `compatibility` and `capabilities` say about requests, when anything.
 fn route_compatibility(api: &SourceApi) -> Option<Compatibility> {
+    let mut tool_updates: Vec<String> = vec![];
+    for update in api.tool_updates.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if TOOL_UPDATES.contains(&update) && !tool_updates.iter().any(|known| known == update) {
+            tool_updates.push(update.to_string());
+        }
+    }
     let compatibility = Compatibility {
         reasoning_field: api.reasoning_field.clone().filter(|f| !f.is_empty()),
         max_tokens_field: api
@@ -762,29 +777,16 @@ fn route_compatibility(api: &SourceApi) -> Option<Compatibility> {
         // a model-wide flag isn't read: it can describe another API, such as Chat Completions developer messages.
         supports_effort_updates: (api.effort_updates == Some(true)).then_some(true),
         supports_system_updates: (api.system_updates == Some(true)).then_some(true),
+        supports_tool_updates: Some(tool_updates).filter(|updates| !updates.is_empty()),
         ..Default::default()
     };
     let any = compatibility.reasoning_field.is_some()
         || compatibility.max_tokens_field.is_some()
         || compatibility.media_input.is_some()
         || compatibility.supports_effort_updates.is_some()
-        || compatibility.supports_system_updates.is_some();
+        || compatibility.supports_system_updates.is_some()
+        || compatibility.supports_tool_updates.is_some();
     any.then_some(compatibility)
-}
-
-/// `mostCommon(values)`: the most frequent value, the first seen on ties.
-fn most_common<T: Clone + Eq + std::hash::Hash>(values: &[T]) -> Option<T> {
-    let mut counts: IndexMap<&T, usize> = IndexMap::new();
-    for value in values {
-        *counts.entry(value).or_insert(0) += 1;
-    }
-    let mut best: Option<(&T, usize)> = None;
-    for (value, count) in counts {
-        if best.is_none_or(|(_, n)| count > n) {
-            best = Some((value, count));
-        }
-    }
-    best.map(|(value, _)| value.clone())
 }
 
 /// `Date.parse(date)` for the formats models.dev uses; `0` when unparseable.
@@ -820,10 +822,6 @@ pub fn released(date: &str) -> f64 {
     0.0
 }
 
-fn zero_cost() -> Cost {
-    Cost { tier: None, input: 0.0, output: 0.0, cache: CostCache { read: 0.0, write: 0.0 } }
-}
-
 /// `decodeContext(when.context)` read as its size: `gt`, else `gte` (`{gt?, gte?}` of finite numbers).
 fn context_bound(context: Option<&Value>) -> Option<f64> {
     let context = context?.as_object()?;
@@ -855,11 +853,12 @@ fn per_token_text(input: Option<&SourceCost>) -> Option<(&SourceInput, &SourceOu
 }
 
 /// `cost(input)`: only per-token text prices are kept: per-image, per-second and similar prices have no
-/// place in opencode's cost yet. Context overrides become tiers; other conditions (service tier, time of
-/// day…) are left out.
+/// place in opencode's cost yet, so a model without them stays unpriced (an empty list since 2.7.0, #77052; one
+/// zero-cost entry before, which read as free). Context overrides become tiers; other conditions (service tier, time
+/// of day…) are left out.
 fn cost(input: Option<&SourceCost>) -> Vec<Cost> {
     let Some((text_input, text_output)) = per_token_text(input) else {
-        return vec![zero_cost()];
+        return vec![];
     };
     let base = Cost {
         tier: None,
@@ -967,7 +966,11 @@ fn mode_cost(
     date_costs: Option<&mut Vec<DateCost>>,
 ) -> Priced {
     if let Some(cost_) = &mode.cost {
-        return Priced::cost(std::iter::once(cost(Some(cost_)).remove(0)).chain(base.iter().skip(1).cloned()).collect());
+        // A mode whose own prices aren't per token is unpriced too, whatever its base costs.
+        return Priced::cost(match cost(Some(cost_)).into_iter().next() {
+            Some(first) => std::iter::once(first).chain(base.iter().skip(1).cloned()).collect(),
+            None => vec![],
+        });
     }
     if base.is_empty() {
         return Priced::cost(vec![]);
@@ -1475,13 +1478,33 @@ fn normalize_at(input: &Object, today: &str, mut date_costs: Option<&mut Vec<Dat
         if sources.is_empty() {
             continue;
         }
-        // v2 lists APIs per model, so the provider defaults are what most of its models use. A model that
+        // v2 lists APIs per model, so the provider defaults come from its chat models when it has any (falling back
+        // to all packaged models otherwise; 2.7.0, #77052), and its baseURL is paired with that package. A model that
         // builds its own URL would inherit a provider baseURL, so then every model carries its own instead.
-        let packaged: Vec<&Route> = sources.iter().map(|(_, r)| r).filter(|r| r.package.is_some()).collect();
-        let packages: Vec<String> = packaged.iter().filter_map(|r| r.package.clone()).collect();
-        let Some(package) = most_common(&packages) else { continue };
-        let urls: Vec<Option<String>> = packaged.iter().map(|r| r.base_url.clone()).collect();
-        let base_url = if urls.iter().all(Option::is_some) { most_common(&urls).flatten() } else { None };
+        let packaged: Vec<(&SourceModel, &str, Option<&str>)> = sources
+            .iter()
+            .filter_map(|(model, route)| Some((model, route.package.as_deref()?, route.base_url.as_deref())))
+            .collect();
+        let all_have_url = packaged.iter().all(|(_, _, url)| url.is_some());
+        let chat: Vec<(&SourceModel, &str, Option<&str>)> =
+            packaged.iter().filter(|(model, _, _)| model.kind == "chat").copied().collect();
+        let candidates = if chat.is_empty() { &packaged } else { &chat };
+        let prefer = (!all_have_url).then_some(BUILDS_OWN_URL);
+        let Some(package) = packages::most_common(candidates.iter().map(|(_, package, _)| *package), |a, b| {
+            packages::compare_package(Some(&provider_id), a, b, prefer)
+        })
+        .filter(|name| !name.is_empty())
+        .map(str::to_string) else {
+            continue;
+        };
+        let base_url = if all_have_url {
+            packages::most_common_by_name(
+                candidates.iter().filter(|(_, name, _)| *name == package).filter_map(|(_, _, url)| *url),
+            )
+            .map(str::to_string)
+        } else {
+            None
+        };
         let info = ProviderInfo {
             id: provider_id.clone(),
             canonical: None,

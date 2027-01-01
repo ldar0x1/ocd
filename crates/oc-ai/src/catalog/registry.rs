@@ -3,8 +3,13 @@
 //! sorting, default and small model selection.
 
 use super::native::{rewrite_model, rewrite_provider};
-use super::types::{merge_headers, merge_overlay, model_settings, supports_text, Activation, ModelInfo, ModelStatus, ProviderInfo};
+use super::packages;
+use super::types::{
+    is_aisdk, merge_headers, merge_overlay, model_settings, package_name, supports_text, Activation, ModelInfo, ModelStatus,
+    ProviderInfo,
+};
 use indexmap::IndexMap;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -134,6 +139,11 @@ impl<'a> ModelEditor<'a> {
         self.models.get(provider_id).and_then(|m| m.get(model_id))
     }
 
+    /// The models of one available provider as they stand (`models.list(providerID)`), disabled ones included.
+    pub fn models_of(&self, provider_id: &str) -> impl Iterator<Item = &ModelInfo> {
+        self.models.get(provider_id).into_iter().flat_map(|models| models.values())
+    }
+
     /// Edit (or create) a model of an available provider; no-op for unavailable providers.
     pub fn update(&mut self, provider_id: &str, model_id: &str, f: impl FnOnce(&mut ModelInfo)) {
         let provider = self.records.get(provider_id).map(|r| &r.provider);
@@ -255,21 +265,137 @@ fn available_names(records: &IndexMap<String, ProviderRecord>, available: &[Stri
         .collect()
 }
 
-/// Effective model: the model overlaid on its provider (`model.ts:191-215`).
+/// Effective model: the model overlaid on its provider (`Model.snapshot`), on its own: a model without a package
+/// takes its type's default as if the provider had no other model. The catalog passes the siblings
+/// ([`effective_model_with`]).
 pub fn effective_model(model: &ModelInfo, provider: Option<&ProviderInfo>) -> ModelInfo {
+    let defaults = model.package.is_none().then(|| {
+        let id = provider.map(|p| p.id.as_str()).unwrap_or(&model.provider_id);
+        resolve_type_default(id, provider, [], model.kind.as_deref().unwrap_or("chat"))
+    });
+    effective_model_with(model, provider, defaults.as_ref())
+}
+
+/// The package, and sometimes the base URL, a model without a package of its own runs on (`resolveTypeDefault`'s
+/// result).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeDefault {
+    pub package: Option<String>,
+    pub base_url: Option<String>,
+}
+
+const OPENAI_COMPATIBLE: &str = "@opencode/ai/providers/openai-compatible";
+
+/// `OPENAI_COMPATIBLE_BY_TYPE`: the generic entrypoint for a model type on any OpenAI-compatible host.
+fn openai_compatible_for(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "chat" => OPENAI_COMPATIBLE,
+        "decision" => "@opencode/ai/providers/openai-compatible/decisions",
+        "embedding" => "@opencode/ai/providers/openai-compatible/embeddings",
+        "image" => "@opencode/ai/providers/openai-compatible/images",
+        "speech" => "@opencode/ai/providers/openai-compatible/speech",
+        "transcription" => "@opencode/ai/providers/openai-compatible/transcriptions",
+        _ => return None,
+    })
+}
+
+/// `EXPECTED_KIND`: the package kind that serves a model type.
+fn expected_kind(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "chat" => "language",
+        "decision" => "decision",
+        "embedding" => "embedding",
+        "image" => "image",
+        "speech" => "speech",
+        "transcription" => "transcription",
+        "video" => "video",
+        _ => return None,
+    })
+}
+
+/// `Model.resolveTypeDefault(providerID, provider, models, type)` (2.7.0, #75357): the package a model of `kind`
+/// without one of its own runs on. A chat model takes the provider's package, else the OpenAI-compatible one. Another
+/// type takes the provider's package when that is a custom package or serves the type, else what most of the
+/// provider's enabled models of that type use (with their base URL when they all name one), else the
+/// OpenAI-compatible entrypoint for the type. A realtime model has none: a voice session starts through its API.
+pub fn resolve_type_default<'a>(
+    provider_id: &str,
+    provider: Option<&ProviderInfo>,
+    models: impl IntoIterator<Item = &'a ModelInfo>,
+    kind: &str,
+) -> TypeDefault {
+    if kind == "realtime" {
+        return TypeDefault::default();
+    }
+    let provider_package = provider.map(|p| p.package.as_str()).filter(|p| !p.is_empty());
+    if kind == "chat" {
+        return TypeDefault { package: Some(provider_package.unwrap_or(OPENAI_COMPATIBLE).to_string()), base_url: None };
+    }
+    if let Some(package) = provider_package {
+        let spec = packages::package_kind(&package_name(package));
+        let custom = spec.is_none() && !is_aisdk(Some(package));
+        if custom || (spec.is_some() && spec == expected_kind(kind)) {
+            return TypeDefault { package: Some(package.to_string()), base_url: None };
+        }
+    }
+    let siblings: Vec<(&str, &ModelInfo)> = models
+        .into_iter()
+        .filter(|item| item.enabled && item.kind.as_deref() == Some(kind))
+        .filter_map(|item| Some((item.package.as_deref().filter(|p| !p.is_empty())?, item)))
+        .collect();
+    if !siblings.is_empty() {
+        let owner = provider.and_then(|p| p.canonical.as_deref()).unwrap_or(provider_id);
+        let package = packages::most_common(siblings.iter().map(|(package, _)| *package), |a, b| {
+            packages::compare_package(Some(owner), a, b, None)
+        });
+        let urls: Vec<Option<&str>> = siblings
+            .iter()
+            .filter(|(name, _)| Some(*name) == package)
+            .map(|(_, item)| item.settings.as_ref().and_then(|s| s.get("baseURL")).and_then(Value::as_str))
+            .collect();
+        let base_url = if !urls.is_empty() && urls.iter().all(Option::is_some) {
+            packages::most_common_by_name(urls.into_iter().flatten()).map(str::to_string)
+        } else {
+            None
+        };
+        return TypeDefault { package: package.map(str::to_string), base_url };
+    }
+    if let Some(package) = provider_package {
+        if package == OPENAI_COMPATIBLE && kind != "transcription" && let Some(generic) = openai_compatible_for(kind) {
+            return TypeDefault { package: Some(generic.to_string()), base_url: None };
+        }
+        return TypeDefault { package: Some(package.to_string()), base_url: None };
+    }
+    TypeDefault { package: openai_compatible_for(kind).map(str::to_string), base_url: None }
+}
+
+/// The model overlaid on its provider, with `defaults` (the default for its type, when it names no package) as its
+/// package and, unless it has one, base URL.
+pub fn effective_model_with(model: &ModelInfo, provider: Option<&ProviderInfo>, defaults: Option<&TypeDefault>) -> ModelInfo {
     let mut value = model.clone();
     if let Some(canonical) = provider.and_then(|p| p.canonical.clone()) {
         value.canonical = Some(canonical);
     }
-    value.package = model.package.clone().or_else(|| provider.map(|p| p.package.clone()));
+    let package = model.package.clone().or_else(|| defaults.and_then(|d| d.package.clone()));
     if let Some(base) = provider.and_then(|p| p.compatibility.as_ref()) {
         value.compatibility = Some(base.merged(&model.compatibility.clone().unwrap_or_default()));
     }
+    let with_url;
+    let own = match defaults.and_then(|d| d.base_url.as_ref()) {
+        Some(url) if !model.settings.as_ref().is_some_and(|s| s.contains_key("baseURL")) => {
+            let mut settings = model.settings.clone().unwrap_or_default();
+            settings.insert("baseURL".into(), Value::String(url.clone()));
+            with_url = Some(settings);
+            with_url.as_ref()
+        }
+        _ => model.settings.as_ref(),
+    };
     // A Bedrock provider's AWS settings stay off its models on other packages (2.6.7, #74896).
     value.settings = merge_overlay(
-        model_settings(super::inherit::inherited_settings(provider, model.package.as_deref()).as_ref()).as_ref(),
-        model_settings(model.settings.as_ref()).as_ref(),
+        model_settings(super::inherit::inherited_settings(provider, package.as_deref()).as_ref()).as_ref(),
+        model_settings(own).as_ref(),
     );
+    value.package = package;
     value.headers = merge_headers(provider.and_then(|p| p.headers.as_ref()), model.headers.as_ref());
     value.body = merge_overlay(provider.and_then(|p| p.body.as_ref()), model.body.as_ref());
     value
@@ -306,8 +432,11 @@ struct CatalogData {
 /// the default (`model.ts` `PREFERRED_FREE`).
 pub const PREFERRED_FREE: &[&str] = &["big-pickle", "deepseek-v4.1-flash-free", "muse-spark-1.3-contributor-free"];
 
-fn is_free(model: &ModelInfo) -> bool {
-    !model.cost.iter().any(|c| c.input > 0.0)
+/// `Model.isFree(model)`: true only when the model has explicit per-token pricing and every tier has zero input
+/// cost. An unpriced model (an empty cost list: an image or video model, one a plugin registered without prices) is
+/// not free (2.7.0, #77052).
+pub fn is_free(model: &ModelInfo) -> bool {
+    !model.cost.is_empty() && !model.cost.iter().any(|c| c.input > 0.0)
 }
 
 /// The effective models of the available providers, materialized (`Model.snapshot` `read`).
@@ -321,7 +450,21 @@ fn materialize(
         .into_iter()
         .map(|(pid, models)| {
             let provider = records.get(&pid).map(|r| &r.provider);
-            let merged = models.into_iter().map(|(mid, m)| (mid, effective_model(&m, provider))).collect();
+            // The default package by model type, worked out once per type and only when a model needs it.
+            let mut by_type: HashMap<String, TypeDefault> = HashMap::new();
+            let merged = models
+                .iter()
+                .map(|(mid, m)| {
+                    let defaults = m.package.is_none().then(|| {
+                        let kind = m.kind.as_deref().unwrap_or("chat");
+                        by_type
+                            .entry(kind.to_string())
+                            .or_insert_with(|| resolve_type_default(&pid, provider, models.values(), kind))
+                            .clone()
+                    });
+                    (mid.clone(), effective_model_with(m, provider, defaults.as_ref()))
+                })
+                .collect();
             (pid, merged)
         })
         .collect();

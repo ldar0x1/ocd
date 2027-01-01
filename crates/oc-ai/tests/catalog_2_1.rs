@@ -61,6 +61,11 @@ fn paid() -> Vec<Cost> {
     vec![Cost { tier: None, input: 1.0, output: 0.0, cache: CostCache::default() }]
 }
 
+/// Priced at nothing: what makes a model free since 2.7.0 (a model without cost entries is unpriced instead).
+fn zero() -> Vec<Cost> {
+    vec![Cost { tier: None, input: 0.0, output: 0.0, cache: CostCache::default() }]
+}
+
 // ---------------------------------------------------------------------------------------------
 // variant.test.ts
 // ---------------------------------------------------------------------------------------------
@@ -208,7 +213,10 @@ fn defaults_to_big_pickle_when_only_free_opencode_models_are_available() {
     let catalog = build(vec![providers(|e| {
         e.update("opencode", |_| {});
         for (index, id) in ["muse-spark-1.3-contributor-free", "new-free", "deepseek-v4.1-flash-free", "big-pickle"].iter().enumerate() {
-            e.update_model("opencode", id, |m| m.time.released = 4000.0 - index as f64 * 1000.0);
+            e.update_model("opencode", id, |m| {
+                m.time.released = 4000.0 - index as f64 * 1000.0;
+                m.cost = zero();
+            });
         }
     })]);
     let ids: Vec<&str> = catalog.available_models().iter().map(|m| m.id.as_str()).collect();
@@ -216,14 +224,25 @@ fn defaults_to_big_pickle_when_only_free_opencode_models_are_available() {
     assert_eq!(catalog.default_model().unwrap().id, "big-pickle");
 }
 
+/// "keeps the newest default when a paid or unpriced model is available" (2.7.0, #77052: a model without prices is not
+/// a free one)
 #[test]
-fn keeps_the_newest_default_when_a_paid_model_is_available() {
+fn keeps_the_newest_default_when_a_paid_or_unpriced_model_is_available() {
     let _env = ENV.lock().unwrap();
-    let catalog = build(vec![providers(|e| {
+    let base = |e: &mut ProviderEditor| {
         e.update("opencode", |_| {});
-        e.update_model("opencode", "big-pickle", |m| m.time.released = 1000.0);
+        e.update_model("opencode", "big-pickle", |m| {
+            m.time.released = 1000.0;
+            m.cost = zero();
+        });
+        e.update_model("opencode", "unpriced", |m| m.time.released = 2000.0);
+    };
+    let catalog = build(vec![providers(base)]);
+    assert_eq!(catalog.default_model().unwrap().id, "unpriced");
+    let catalog = build(vec![providers(move |e| {
+        base(e);
         e.update_model("opencode", "paid", |m| {
-            m.time.released = 2000.0;
+            m.time.released = 3000.0;
             m.cost = vec![Cost { tier: None, input: 1.0, output: 1.0, cache: CostCache::default() }];
         });
     })]);
@@ -250,11 +269,14 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
                         m.family = Some("gpt-luna".into());
                         m.capabilities.input = vec!["text".into()];
                         m.capabilities.output = vec!["text".into()];
+                        m.cost = zero();
                     });
                     e.update_model(provider_id, "paid", |m| {
                         m.time.released = 2000.0;
                         m.cost = paid();
                     });
+                    // Without prices, so not a free model (2.7.0, #77052).
+                    e.update_model(provider_id, "unpriced", |m| m.time.released = 1500.0);
                     e.update("other", |_| {});
                     e.update_model("other", "local", |_| {});
                 }),
@@ -262,7 +284,8 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
             ]);
             let disabled = matches!(flag, Some("1" | "true"));
             let all: Vec<&str> = catalog.models().iter().map(|m| m.id.as_str()).collect();
-            assert_eq!(all, if disabled { vec!["paid", "local"] } else { vec!["big-pickle", "paid", "local"] }, "{flag:?} {provider_id}");
+            let expected = if disabled { vec!["paid", "unpriced", "local"] } else { vec!["big-pickle", "paid", "unpriced", "local"] };
+            assert_eq!(all, expected, "{flag:?} {provider_id}");
             let available: Vec<&str> = catalog.available_models().iter().map(|m| m.id.as_str()).collect();
             assert_eq!(available, all);
             assert_eq!(catalog.default_model().unwrap().id, if disabled { "paid" } else { "big-pickle" });
@@ -275,7 +298,7 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![
         providers(|e| {
             e.update("opencode", |_| {});
-            e.update_model("opencode", "big-pickle", |_| {});
+            e.update_model("opencode", "big-pickle", |m| m.cost = zero());
         }),
         Box::new(OpencodeZen { connected: false }),
     ];
@@ -285,12 +308,55 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![
         providers(|e| {
             e.update("opencode", |_| {});
-            e.update_model("opencode", "big-pickle", |_| {});
+            e.update_model("opencode", "big-pickle", |m| m.cost = zero());
         }),
         Box::new(OpencodeZen { connected: false }),
     ];
     let catalog = Catalog::build(&mut plugins, &Access::new().integration("opencode", vec![]));
     assert_eq!(catalog.provider("opencode").unwrap().setting("apiKey"), Some(&json!("public")));
+}
+
+/// "disables unpriced models without credentials while keeping free chat and decision models" and "treats output-only
+/// cost as free without credentials" (provider-opencode.test.ts, 2.7.0 #77052): signed out, only what is priced at
+/// nothing stays; before, a model without prices counted as free.
+#[test]
+fn zen_without_credentials_disables_unpriced_models_and_keeps_free_chat_and_decision_models() {
+    let _env = ENV.lock().unwrap();
+    unsafe { std::env::remove_var("OPENCODE_DISABLE_FREE_MODELS") };
+    let setup = |e: &mut ProviderEditor| {
+        e.update("opencode", |_| {});
+        e.update_model("opencode", "free-chat", |m| m.cost = zero());
+        e.update_model("opencode", "output-only", |m| m.cost = vec![Cost { tier: None, input: 0.0, output: 1.0, cache: CostCache::default() }]);
+        e.update_model("opencode", "jev-1.13-free", |m| {
+            m.kind = Some("decision".into());
+            m.cost = zero();
+        });
+        e.update_model("opencode", "unpriced-chat", |_| {});
+        e.update_model("opencode", "seedream-5.5", |m| m.kind = Some("image".into()));
+        e.update_model("opencode", "veo-3.1", |m| m.kind = Some("video".into()));
+        e.update_model("opencode", "paid", |m| m.cost = paid());
+    };
+    let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![providers(setup), Box::new(OpencodeZen { connected: false })];
+    let catalog = Catalog::build(&mut plugins, &Access::new().integration("opencode", vec![]));
+    assert_eq!(catalog.provider("opencode").unwrap().setting("apiKey"), Some(&json!("public")));
+    let enabled = |id: &str| catalog.model("opencode", id).unwrap().enabled;
+    assert!(enabled("free-chat"));
+    assert!(enabled("output-only"));
+    assert!(!enabled("unpriced-chat"));
+    assert!(!enabled("paid"));
+    let of = |kind: &str| catalog.available_models_of(&[kind.to_string()]).iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    assert_eq!(of("decision"), ["jev-1.13-free"]);
+    assert!(of("image").is_empty());
+    assert!(of("video").is_empty());
+    // With credentials nothing is turned off.
+    let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![providers(setup), Box::new(OpencodeZen { connected: true })];
+    let catalog = Catalog::build(&mut plugins, &Access::new().integration("opencode", vec!["key".into()]));
+    assert!(catalog.model("opencode", "unpriced-chat").unwrap().enabled);
+    assert_eq!(of_catalog(&catalog, "image"), ["seedream-5.5"]);
+}
+
+fn of_catalog(catalog: &Catalog, kind: &str) -> Vec<String> {
+    catalog.available_models_of(&[kind.to_string()]).iter().map(|m| m.id.clone()).collect()
 }
 
 // ---------------------------------------------------------------------------------------------

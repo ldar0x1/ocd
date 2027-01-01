@@ -1,5 +1,5 @@
 //! Cross-checks ocd's models.dev normalization against upstream's `ModelsDev.decodeSnapshot`, run with
-//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.6.7`, dependencies installed)
+//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.7.0`, dependencies installed)
 //! and `OCD_BUN_PATH`; skipped otherwise.
 
 #![recursion_limit = "256"]
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 fn upstream_core() -> Option<(PathBuf, PathBuf)> {
     let scratch = std::env::var("OCD_SCRATCH").ok()?;
     let bun = PathBuf::from(std::env::var("OCD_BUN_PATH").ok()?);
-    let core = PathBuf::from(scratch).join("src/opencode-2.6.7/packages/core/src");
+    let core = PathBuf::from(scratch).join("src/opencode-2.7.0/packages/core/src");
     (core.join("models-dev.ts").is_file() && bun.is_file()).then_some((core, bun))
 }
 
@@ -77,7 +77,7 @@ fn ours(data: &[Snapshot]) -> Value {
 
 fn compare(catalog: &str) {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.6.7 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.7.0 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let expected = numbers(upstream_normalize(&core, &bun, catalog, false));
@@ -154,14 +154,14 @@ writeFileSync(process.argv[3], JSON.stringify(result))
     serde_json::from_slice(&std::fs::read(dir.path().join("out.json")).unwrap()).unwrap()
 }
 
-/// The bundled catalog is the compiled snapshot the 2.6.7 release binary embeds (#67369, one flat `dateCosts` list
+/// The bundled catalog is the compiled snapshot the 2.7.0 release binary embeds (#67369, one flat `dateCosts` list
 /// since #68766, each provider's speeds list and the promotions since #69456): ocd decodes it and applies the dated
 /// prices and promotions exactly as upstream's `decodeCompiledSnapshot`, on a day before and a day after an
 /// introductory price ends, and on one before a promotion that has already ended.
 #[test]
 fn bundled_compiled_snapshot_decodes_like_upstream() {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.6.7 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.7.0 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let compiled: CompiledSnapshot = serde_json::from_str(COMPILED).unwrap();
@@ -566,4 +566,137 @@ fn v10_cases_normalize_like_upstream() {
     })
     .to_string();
     compare(&catalog);
+}
+
+/// 2.7.0's models.dev v11 cases (#77052, #77087, #75357, #76788): a model without per-token text prices has no cost
+/// (also a mode whose own prices aren't per token, and its dated cases); the provider's default package comes from its
+/// chat models when it has any, ties go to the package in `BUILDS_OWN_URL` when a model lacks a URL, then to the
+/// provider's own package, then to the name, and the default URL is the commonest among that package's models; an
+/// API's `capabilities.tools.updates` is the list of in-place tool changes, known names only.
+#[test]
+fn v11_cases_normalize_like_upstream() {
+    let model = |id: &str, kind: &str, extra: Value| {
+        let mut m = json!({
+            "id": id, "type": kind, "name": id, "release_date": "2026-01-01",
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}},
+            "limit": {"context": 128000, "output": 8192},
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    };
+    let api = |package: &str, url: Option<&str>| {
+        let mut entry = json!({"sdk": {"opencodeai": package}});
+        if let Some(url) = url {
+            entry["base_url"] = json!(url);
+        }
+        entry
+    };
+    let chat = |id: &str, protocol: &str, package: &str, url: Option<&str>| model(id, "chat", json!({"api": {protocol: api(package, url)}}));
+    let image = |id: &str, package: &str, url: Option<&str>| {
+        model(id, "image", json!({"modalities": {"input": ["text"], "output": ["image"]}, "api": {"images": api(package, url)}}))
+    };
+    let priced = json!({"text": {"input": {"price": 2, "overrides": [{"when": {"context": {"gt": 200000}}, "price": 4}]}, "output": {"price": 10}}});
+    let updates = |value: Value| {
+        json!({"responses": {"base_url": "https://api.tools.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"},
+            "capabilities": {"tools": {"updates": value}}}})
+    };
+    let catalog = json!({
+        // One chat model against three image models: the chat package is the default, with the chat model's URL.
+        "pictures": {"id": "pictures", "name": "Pictures", "env": ["PICTURES_KEY"], "models": {
+            "draw-1": image("draw-1", "@opencode/ai/providers/openai-compatible/images", Some("https://img.pictures.test/v1")),
+            "draw-2": image("draw-2", "@opencode/ai/providers/openai-compatible/images", Some("https://img.pictures.test/v1")),
+            "draw-3": image("draw-3", "@opencode/ai/providers/openai-compatible/images", Some("https://img.pictures.test/v1")),
+            "talk": chat("talk", "chat-completions", "@opencode/ai/providers/openai-compatible", Some("https://chat.pictures.test/v1")),
+        }},
+        // No chat model: every packaged model counts, and the commonest package wins.
+        "studio": {"id": "studio", "name": "Studio", "env": ["STUDIO_KEY"], "models": {
+            "paint-1": image("paint-1", "@opencode/ai/providers/openai-compatible/images", Some("https://a.studio.test/v1")),
+            "paint-2": image("paint-2", "@opencode/ai/providers/openai/images", Some("https://b.studio.test/v1")),
+            "paint-3": image("paint-3", "@opencode/ai/providers/openai/images", Some("https://c.studio.test/v1")),
+        }},
+        // Four chat packages once each: the name decides (`anthropic`), and its URL is the provider's.
+        "tied": {"id": "tied", "name": "Tied", "env": ["TIED_KEY"], "models": {
+            "t-responses": chat("t-responses", "responses", "@opencode/ai/providers/openai/responses", Some("https://api.tied.test/v1")),
+            "t-chat": chat("t-chat", "chat-completions", "@opencode/ai/providers/openai/chat", Some("https://api.tied.test/v1")),
+            "t-compatible": chat("t-compatible", "chat-completions", "@opencode/ai/providers/openai-compatible", Some("https://open.tied.test/v1")),
+            "t-messages": chat("t-messages", "messages", "@opencode/ai/providers/anthropic", Some("https://claude.tied.test/v1")),
+        }},
+        // The provider's own package wins a tie over a name that sorts first.
+        "openai": {"id": "openai", "name": "OpenAI", "env": ["OPENAI_API_KEY"], "models": {
+            "o-messages": chat("o-messages", "messages", "@opencode/ai/providers/anthropic", Some("https://api.openai.test/v1")),
+            "o-responses": chat("o-responses", "responses", "@opencode/ai/providers/openai/responses", Some("https://api.openai.test/v1")),
+        }},
+        // A model without a URL: the package that builds its own URL wins the tie, and no URL is the provider's.
+        "cloud": {"id": "cloud", "name": "Cloud", "env": ["CLOUD_KEY"], "models": {
+            "c-messages": chat("c-messages", "messages", "@opencode/ai/providers/anthropic", Some("https://claude.cloud.test/v1")),
+            "c-converse": chat("c-converse", "converse", "@opencode/ai/providers/amazon-bedrock", None),
+        }},
+        // Two URLs once each on the default package: the name decides.
+        "urls": {"id": "urls", "name": "Urls", "env": ["URLS_KEY"], "models": {
+            "u-b": chat("u-b", "chat-completions", "@opencode/ai/providers/openai-compatible", Some("https://b.urls.test/v1")),
+            "u-a": chat("u-a", "chat-completions", "@opencode/ai/providers/openai-compatible", Some("https://a.urls.test/v1")),
+        }},
+        // Unpriced models: no cost, priced per image, a mode priced per character over a priced base, a tier of an
+        // unpriced base, and a dated multiplier on one.
+        "prices": {"id": "prices", "name": "Prices", "env": ["PRICES_KEY"], "models": {
+            "none": chat("none", "responses", "@opencode/ai/providers/openai/responses", Some("https://api.prices.test/v1")),
+            "per-image": model("per-image", "chat", json!({
+                "cost": {"image": {"output": {"price": 0.04}}},
+                "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": ["flex"]},
+                "api": {"responses": api("@opencode/ai/providers/openai/responses", Some("https://api.prices.test/v1"))},
+            })),
+            "modes": model("modes", "chat", json!({
+                "cost": priced,
+                "experimental": {"modes": {
+                    "audio": {"cost": {"text": {"input": {"unit": "character", "price": 3}}}},
+                    "cheap": {"cost": {"text": {"input": {"price": 1}, "output": {"price": 2}}}},
+                }},
+                "api": {"responses": api("@opencode/ai/providers/openai/responses", Some("https://api.prices.test/v1"))},
+            })),
+            "dated": model("dated", "chat", json!({
+                "cost": {"image": {"output": {"price": 0.04}},
+                    "multipliers": [{"when": {"service_tier": {"equals": "flex"}, "date": {"lt": "2999-01-01"}}, "factor": 0.5}]},
+                "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": ["flex"]},
+                "api": {"responses": api("@opencode/ai/providers/openai/responses", Some("https://api.prices.test/v1"))},
+            })),
+        }},
+        // `capabilities.tools.updates`: a list keeps its known names once each; anything else is none.
+        "tools": {"id": "tools", "name": "Tools", "env": ["TOOLS_KEY"], "models": {
+            "all": model("all", "chat", json!({"api": updates(json!(["add", "remove", "replace"]))})),
+            "mixed": model("mixed", "chat", json!({"api": updates(json!(["replace", "rename", "add", "replace", 7, null]))})),
+            "unknown": model("unknown", "chat", json!({"api": updates(json!(["rename"]))})),
+            "empty": model("empty", "chat", json!({"api": updates(json!([]))})),
+            "legacy": model("legacy", "chat", json!({"api": updates(json!(true))})),
+            "word": model("word", "chat", json!({"api": updates(json!("add"))})),
+        }},
+    })
+    .to_string();
+    compare(&catalog);
+    // The shapes themselves, so the cases above can't pass by both sides skipping a provider.
+    let data = decode_snapshot(&catalog).unwrap();
+    let provider = |id: &str| data.iter().find(|s| s.info.id == id).unwrap_or_else(|| panic!("provider {id}"));
+    let package = |id: &str| (provider(id).info.package.clone(), provider(id).info.settings.as_ref().and_then(|s| s.get("baseURL")).cloned());
+    assert_eq!(package("pictures"), ("@opencode/ai/providers/openai-compatible".into(), Some(json!("https://chat.pictures.test/v1"))));
+    assert_eq!(package("studio").0, "@opencode/ai/providers/openai/images");
+    assert_eq!(package("tied"), ("@opencode/ai/providers/anthropic".into(), Some(json!("https://claude.tied.test/v1"))));
+    assert_eq!(package("openai").0, "@opencode/ai/providers/openai/responses");
+    assert_eq!(package("cloud"), ("@opencode/ai/providers/amazon-bedrock".into(), None));
+    assert_eq!(package("urls").1, Some(json!("https://a.urls.test/v1")));
+    let found = |provider_id: &str, id: &str| {
+        provider(provider_id).models.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("model {provider_id}/{id}")).clone()
+    };
+    for id in ["none", "per-image", "modes-audio", "dated"] {
+        assert!(found("prices", id).cost.is_empty(), "{id}");
+    }
+    assert_eq!(found("prices", "modes").cost.len(), 2);
+    assert_eq!(found("prices", "modes-cheap").cost.iter().map(|c| c.input).collect::<Vec<_>>(), [1.0, 4.0]);
+    let updates = |id: &str| found("tools", id).compatibility.and_then(|c| c.supports_tool_updates);
+    assert_eq!(updates("all"), Some(vec!["add".to_string(), "remove".into(), "replace".into()]));
+    assert_eq!(updates("mixed"), Some(vec!["replace".to_string(), "add".into()]));
+    for id in ["unknown", "empty", "legacy", "word"] {
+        assert_eq!(updates(id), None, "{id}");
+    }
 }

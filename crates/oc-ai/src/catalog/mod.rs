@@ -3,6 +3,7 @@
 //! * [`types`]: `Provider.Info` / `Model.Info` data model and overlay helpers.
 //! * [`models_dev`]: models.dev fetch/cache/snapshot and normalization.
 //! * [`native`]: AI SDK npm package → native package mapping and settings translation.
+//! * [`packages`]: the bundled entrypoints' kinds and a provider's default among several.
 //! * [`variant`]: reasoning variants per package.
 //! * [`registry`]: provider/model folds, availability, effective models, default and small model.
 //! * [`config`]: custom providers from config and the v1 `provider` migration.
@@ -36,6 +37,7 @@ pub mod models_dev_v1;
 pub mod native;
 pub mod native_options;
 pub mod openai;
+pub mod packages;
 pub mod persistent;
 pub mod plugins;
 pub mod portkey;

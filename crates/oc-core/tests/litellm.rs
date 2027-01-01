@@ -821,7 +821,9 @@ async fn enriches_discovered_models_from_models_dev_by_exposed_id_and_underlying
     assert_eq!(serde_json::to_value(&sonnet.capabilities).unwrap(), json!({"tools": true, "input": ["text", "image"], "output": ["text"], "temperature": true}));
     // models.dev's limits; its family makes it a Claude model, whose 1M window the Claude context caps plugin trims.
     assert_eq!(sonnet.family.as_deref(), Some("claude-sonnet"));
-    assert_eq!((sonnet.limit.context, sonnet.limit.output), (oc_ai::catalog::openai::CLAUDE_CONTEXT, 128_000));
+    // (2.7.0, #76283: the cap is on `input`, and `context` keeps the reply's room.)
+    let input = oc_ai::catalog::openai::CLAUDE_INPUT;
+    assert_eq!((sonnet.limit.context, sonnet.limit.input, sonnet.limit.output), (input + 128_000, Some(input), 128_000));
     assert!(sonnet.cost.is_empty());
     let azure = env.discovered(&config, "azure-claude").await;
     assert_eq!(azure.name, "Claude Sonnet 4.6");

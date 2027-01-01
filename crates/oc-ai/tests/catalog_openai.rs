@@ -367,7 +367,9 @@ fn caps_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
             m.cost = vec![];
             m.limit = FULL;
         });
-        for (provider, id) in [("openai", "gpt-4.1"), ("openrouter", "openai/gpt-4.1-mini")] {
+        for (provider, id) in
+            [("openai", "gpt-4.1"), ("openrouter", "openai/gpt-4.1-mini"), ("llmgateway", "gpt-5.6-sol"), ("llmgateway", "gpt-6.2-sol")]
+        {
             e.update_model(provider, id, |m| {
                 m.cost = vec![base_cost()];
                 m.limit = FULL;
@@ -378,7 +380,25 @@ fn caps_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
             m.limit = FULL;
             m.cost = vec![base_cost(), tier(300_000, 2.0, 15.0)];
         });
-        for (provider, id) in [("opencode", "gpt-6.3-astra"), ("openrouter", "openai/gpt-6.2-sol"), ("opencode", "grok-4.6")] {
+        // A deployment named anything: the catalog ID says what it is.
+        e.update_model("azure", "gpt-6.2-sol", |m| {
+            m.model_id = "custom-deployment".into();
+            m.limit = FULL;
+            m.cost = tiered();
+        });
+        e.update_model("infer", "infer/gpt-6.2-sol:low-cost", |m| {
+            m.limit = Limit { context: 271_999, input: None, output: 128_000 };
+            m.cost = vec![base_cost()];
+        });
+        for (provider, id) in [
+            ("opencode", "gpt-6.2-sol"),
+            ("opencode", "gpt-6.3-astra"),
+            ("opencode", "gpt-7"),
+            ("openrouter", "openai/gpt-5.6-sol"),
+            ("openrouter", "openai/gpt-6.2-sol"),
+            ("amazon-bedrock", "openai.gpt-6.1-terra"),
+            ("opencode", "grok-4.6"),
+        ] {
             e.update_model(provider, id, |m| {
                 m.limit = FULL;
                 m.cost = tiered();
@@ -408,7 +428,10 @@ fn caps_openai_models_under_every_chatgpt_method() {
         let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![caps_setup(), Box::new(OpenAiContextCaps { sign_in })];
         let catalog = Catalog::build(&mut plugins, &Access::new());
         let limit = |provider: &str, id: &str| catalog.model(provider, id).unwrap().limit;
-        assert_eq!(limit("openrouter", "openai/gpt-6.2-sol"), legacy, "{method}");
+        // Sol and Terra from 6.1 take 500k on every provider (2.7.0, #77073); another provider's other GPT models
+        // keep their listing's first price increase.
+        assert_eq!(limit("openrouter", "openai/gpt-6.2-sol"), current, "{method}");
+        assert_eq!(limit("opencode", "gpt-7"), legacy, "{method}");
         assert_eq!(limit("openai", "gpt-5.5"), legacy, "{method}");
         assert_eq!(limit("openai", "gpt-5.6-sol"), legacy, "{method}");
         assert_eq!(limit("openai", "gpt-6-luna"), legacy, "{method}");
@@ -425,9 +448,11 @@ fn caps_openai_models_under_every_chatgpt_method() {
     }
 }
 
-/// "matches Codex for direct Sol and Terra API keys and respects third-party pricing" (2.6.4)
+/// "applies 500k cap to GPT-6.1+ Sol and Terra across providers and respects pricing tiers otherwise" (2.7.0, #77073;
+/// 2.6.4's "matches Codex for direct Sol and Terra API keys and respects third-party pricing" capped them on `openai`
+/// only)
 #[test]
-fn matches_codex_for_direct_sol_and_terra_api_keys_and_respects_third_party_pricing() {
+fn applies_500k_cap_to_gpt_6_1_sol_and_terra_across_providers_and_respects_pricing_tiers_otherwise() {
     let key = CredentialValue::key("sk-test");
     let sign_in = SignIn::from_connection(Some("credential:crd_key"), Some(&key));
     assert_eq!(sign_in, SignIn::None);
@@ -443,38 +468,52 @@ fn matches_codex_for_direct_sol_and_terra_api_keys_and_respects_third_party_pric
     assert_eq!(limit("openai", "gpt-6.2-sol"), current);
     assert_eq!(limit("openai", "gpt-6.1-terra"), current);
     assert_eq!(limit("openai", "gpt-6.1-sol"), current);
+    assert_eq!(limit("opencode", "gpt-6.2-sol"), current);
     assert_eq!(limit("opencode", "gpt-6.3-astra"), capped);
-    assert_eq!(limit("openrouter", "openai/gpt-6.2-sol"), capped);
+    assert_eq!(limit("opencode", "gpt-7"), capped);
+    assert_eq!(limit("openrouter", "openai/gpt-5.6-sol"), capped);
+    assert_eq!(limit("openrouter", "openai/gpt-6.2-sol"), current);
+    assert_eq!(limit("amazon-bedrock", "openai.gpt-6.1-terra"), current);
+    // Unpriced beyond its base: nothing says where a Sol before 6.1 gets dearer.
+    assert_eq!(limit("llmgateway", "gpt-5.6-sol"), FULL);
+    assert_eq!(limit("llmgateway", "gpt-6.2-sol"), current);
+    assert_eq!(limit("azure", "gpt-6.2-sol"), current);
+    // A window already under the cap is left alone.
+    assert_eq!(limit("infer", "infer/gpt-6.2-sol:low-cost"), Limit { context: 271_999, input: None, output: 128_000 });
     assert_eq!(limit("azure", "deployment"), Limit { context: 428_000, input: Some(300_000), output: 128_000 });
     assert_eq!(limit("opencode", "grok-4.6"), FULL);
     assert_eq!(limit("openai", "gpt-6.1-sol-fast"), current);
 }
 
-/// "caps 1M Claude models from any provider and leaves smaller windows alone" (2.6.4)
+/// "caps 1M Claude models from any provider and leaves smaller windows alone" (2.6.4; 2.7.0, #76283: the cap is on
+/// `input`, and `context` keeps room for the reply)
 #[test]
 fn caps_1m_claude_models_from_any_provider_and_leaves_smaller_windows_alone() {
-    let models: [(&str, &str, &str, i64, Option<i64>); 5] = [
-        ("anthropic", "claude-opus-5-5", "claude-opus", 1_000_000, None),
-        ("openrouter", "anthropic/claude-sonnet-5", "claude-sonnet", 1_000_000, None),
-        ("anthropic", "claude-haiku-5", "claude-haiku", 200_000, None),
-        ("anthropic", "claude-sonnet-5", "claude-sonnet", 1_000_000, Some(400_000)),
-        ("openrouter", "google/gemini-4-neon", "gemini", 1_000_000, None),
+    let models: [(&str, &str, &str, i64, i64, Option<i64>); 6] = [
+        ("anthropic", "claude-opus-5-6", "claude-opus", 1_000_000, 128_000, None),
+        ("anthropic", "claude-opus-5-5", "claude-opus", 1_000_000, 64_000, None),
+        ("openrouter", "anthropic/claude-sonnet-5", "claude-sonnet", 1_000_000, 64_000, None),
+        ("anthropic", "claude-haiku-5", "claude-haiku", 200_000, 64_000, None),
+        ("anthropic", "claude-sonnet-5", "claude-sonnet", 1_000_000, 64_000, Some(400_000)),
+        ("openrouter", "google/gemini-4-neon", "gemini", 1_000_000, 64_000, None),
     ];
     let setup = providers(move |e| {
-        for (provider, id, family, context, input) in models {
+        for (provider, id, family, context, output, input) in models {
             e.update_model(provider, id, |m| {
                 m.family = Some(family.into());
-                m.limit = Limit { context, input, output: 64_000 };
+                m.limit = Limit { context, input, output };
             });
         }
     });
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![setup, Box::new(oc_ai::catalog::openai::ClaudeContextCaps)];
     let catalog = Catalog::build(&mut plugins, &Access::new());
     let limits: Vec<Limit> = models.iter().map(|(provider, id, ..)| catalog.model(provider, id).unwrap().limit).collect();
-    let capped = Limit { context: 432_000, input: None, output: 64_000 };
+    let opus = Limit { context: 560_000, input: Some(432_000), output: 128_000 };
+    let capped = Limit { context: 496_000, input: Some(432_000), output: 64_000 };
     assert_eq!(
         limits,
         [
+            opus,
             capped,
             capped,
             Limit { context: 200_000, input: None, output: 64_000 },
@@ -482,6 +521,24 @@ fn caps_1m_claude_models_from_any_provider_and_leaves_smaller_windows_alone() {
             Limit { context: 1_000_000, input: None, output: 64_000 },
         ]
     );
+    // The input window is what compaction measures against, whatever the reply's room.
+    assert_eq!(oc_ai::catalog::openai::input_window(&opus), 432_000);
+    assert_eq!(oc_ai::catalog::openai::input_window(&capped), 432_000);
+    // A catalog context smaller than `input + output` bounds the window, and an unknown one becomes it.
+    let setup = providers(|e| {
+        e.update_model("anthropic", "tight", |m| {
+            m.family = Some("claude-opus".into());
+            m.limit = Limit { context: 450_000, input: None, output: 64_000 };
+        });
+        e.update_model("anthropic", "unknown", |m| {
+            m.family = Some("claude-opus".into());
+            m.limit = Limit { context: 0, input: Some(600_000), output: 64_000 };
+        });
+    });
+    let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![setup, Box::new(oc_ai::catalog::openai::ClaudeContextCaps)];
+    let catalog = Catalog::build(&mut plugins, &Access::new());
+    assert_eq!(catalog.model("anthropic", "tight").unwrap().limit, Limit { context: 450_000, input: Some(432_000), output: 64_000 });
+    assert_eq!(catalog.model("anthropic", "unknown").unwrap().limit, Limit { context: 496_000, input: Some(432_000), output: 64_000 });
 }
 
 #[test]
