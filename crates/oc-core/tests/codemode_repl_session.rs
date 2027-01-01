@@ -203,6 +203,15 @@ async fn repl_in_a_session() {
     assert!(row.visible_seq > 0);
     assert_eq!(row.mode_and_build().0.as_deref(), Some("full:plain"));
     assert_eq!(notices(&app, &s1.id), 0);
+    // tool-execute.test.ts (2.7.0, #76531) "hints when a script reads inputs without defining an input block in that
+    // call": variables stay in the REPL, an input block is gone with its call, and the description says so.
+    assert!(execute_description(&mock.requests.lock()[0]).contains("Input blocks only exist for the call that defines them and do not carry over."));
+    prompt(s1.id.clone(), vec![execute("call_block", "// @input: memo <<'END'\nhi\nEND\ninputs.memo"), text("Read.")]).await;
+    assert_eq!(output(&app, &s1.id, "call_block"), "hi");
+    prompt(s1.id.clone(), vec![execute("call_reused", "inputs.memo"), text("Gone.")]).await;
+    let reused = output(&app, &s1.id, "call_reused");
+    assert!(reused.contains("ReferenceError: Unknown identifier 'inputs'."), "{reused}");
+    assert!(reused.contains(oc_codemode::execute_tool::MISSING_INPUTS_HINT), "{reused}");
 
     // A fork through the latest message shares the state.
     let s2 = app.sessions.fork(&s1.id, None).unwrap();

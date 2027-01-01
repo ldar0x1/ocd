@@ -123,8 +123,8 @@ pub struct Loaded {
 
 /// `modelTools({model, websearch, fullCodeMode})` (`tool/model-policy.ts`, 2.4.1 #64515, 2.4.5): the built-in tools
 /// hidden for a request with `model`: `edit` and `write` for GPT-5+, which edits with `patch`, `patch` for every other
-/// model, `websearch` while web search is unavailable, and `glob`, `grep` and `webfetch` where full Code Mode applies
-/// (programs search and fetch through shell and their `fetch` global).
+/// model, `websearch` while web search is unavailable, and `glob` and `grep` where full Code Mode applies
+/// (programs search through shell; 2.7.0 removed `webfetch`, which was hidden there too).
 pub fn model_hidden_tools(model: Option<(&str, &str)>, websearch_disabled: bool, full_codemode: bool) -> Vec<&'static str> {
     let mut hidden = Vec::new();
     if websearch_disabled {
@@ -870,7 +870,7 @@ impl Engine {
         // `modelTools` (`tool/model-policy.ts`): the tools the session's model doesn't get leave the snapshot before
         // the catalog is built, so they are neither offered, listed, counted nor run. The policy reads the model the
         // session selected, before a hook routes it (Copilot Auto keeps `edit` and `write` whatever model it picks). An
-        // agent that can't run `execute` (such as explore) keeps every tool direct and gets the flag-off policy.
+        // agent that can't run `execute` keeps every tool direct and gets the flag-off policy.
         let websearch_disabled = self.websearch_disabled(&location).await;
         let policy_model = self.policy_model(&session, &agent, &location).await;
         let mut hidden = model_hidden_tools(policy_model.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), websearch_disabled, snapshot.full);
@@ -1005,7 +1005,7 @@ impl Engine {
             }
         }
         // `experimental.full_codemode` (off in releases unless turned on): shell, read, edit, write, patch and
-        // websearch register as Code Mode tools. The model policy hides grep, glob and webfetch where Code Mode
+        // websearch register as Code Mode tools. The model policy hides grep and glob where Code Mode
         // applies (`modelTools`); an agent that can't run `execute` keeps them.
         if full_codemode(&location.entries) {
             let shell = oc_tools::shell::select::resolve(
@@ -2388,6 +2388,8 @@ impl Engine {
             subagent: false,
             // `CodeModeTool.check` offers no direct tool.
             offered: Some(Arc::default()),
+            // A check has no description to leave `fetch` out of.
+            fetch: true,
         };
         let host: Arc<dyn oc_tools::ToolHost> = Arc::new(crate::host::CoreHost {
             app: self.app.clone(),

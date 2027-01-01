@@ -1,8 +1,7 @@
 """opencode 2.6.7's failed-tool text (#72674, batch S6 of the 2.6.7 catch-up): a failed tool stores and shows its
 cause's message, cut to the tool output limits, and the tool's own message only when the cause has none. These
 scenarios fail the file tools on files and folders this user can't open or write, glob and grep in a folder it can't
-list, the shell in a missing working directory, webfetch on a closed port and on HTTP errors, a missing skill and
-subagent session, and a Code Mode tool called at the top level (the repair note comes first, then the resolved
+list, the shell in a missing working directory, a missing skill and subagent session, and a Code Mode tool called at the top level (the repair note comes first, then the resolved
 message), and record each failed call's stored type and message and what the model was sent for it.
 
 Compared against the official 2.6.7 binary. No scenario turns on `all` or `machines`."""
@@ -119,15 +118,10 @@ def errors267_search_shell(ctx):
 
 @scenario("errors267", hold_for_title=0, timeout=240)
 def errors267_fetch_skill(ctx):
-    """webfetch on a closed port and on an HTTP 404 and 500, a skill that doesn't exist, a subagent session that
-    doesn't exist, and an MCP resource on a server that isn't there."""
-    ctx.mock.routes["/missing"] = (404, {"error": "nope"})
-    ctx.mock.routes["/broken"] = (500, {"error": "down"})
-    base = f"http://127.0.0.1:{ctx.mock.port}"
+    """A skill that doesn't exist, a subagent session that doesn't exist, and an MCP resource on a server that isn't
+    there. (Until 2.7.0 removed the tool it began with `webfetch` on a closed port and on an HTTP 404 and 500;
+    `webfetch270_fetch` makes those requests with `fetch()`.)"""
     calls = [
-        ("webfetch", {"url": "http://127.0.0.1:9/closed", "format": "text"}),
-        ("webfetch", {"url": f"{base}/missing", "format": "text"}),
-        ("webfetch", {"url": f"{base}/broken", "format": "text"}),
         ("skill", {"id": "nope"}),
         ("subagent", {"description": "Resume", "prompt": "go on", "agent": "general",
                       "sessionID": "ses_000000000000aaaaaaaaaaaaaa"}),

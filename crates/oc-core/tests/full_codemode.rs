@@ -1,8 +1,8 @@
 //! `experimental.full_codemode` (2.3.1): the built-in tools Code Mode programs call (`tools.shell`,
-//! `read`, `edit`, `write`, `patch`, `websearch`, the first five pinned), grep, glob and webfetch hidden, and slow
+//! `read`, `edit`, `write`, `patch`, `websearch`, the first five pinned), grep and glob hidden, and slow
 //! scripts moved to the background as `codemode` jobs whose result arrives as a `<codemode>` message
-//! (`tool-shell.test.ts`, `tool-read.test.ts`, `tool-search.test.ts`, `tool-webfetch.test.ts`,
-//! `subagent-idle-e2e.test.ts` "Code Mode session jobs").
+//! (`tool-shell.test.ts`, `tool-read.test.ts`, `tool-search.test.ts`, `subagent-idle-e2e.test.ts` "Code Mode session
+//! jobs"). 2.7.0 removed the `webfetch` tool these lists used to hide too (#75741).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -242,20 +242,22 @@ async fn full_codemode_end_to_end() {
     let s_on = session(&on).await;
     let selected = engine.select(&s_on.id).await.unwrap();
     let direct: Vec<&str> = selected.snapshot.direct.iter().map(|(n, _)| n.as_str()).collect();
-    for name in ["shell", "read", "edit", "write", "patch", "websearch", "grep", "glob", "webfetch"] {
+    for name in ["shell", "read", "edit", "write", "patch", "websearch", "grep", "glob"] {
         assert!(!direct.contains(&name), "{name} is direct: {direct:?}");
     }
-    // tool-model-policy.test.ts: the model policy hides grep, glob and webfetch where full Code Mode applies, and
+    // tool-model-policy.test.ts: the model policy hides grep and glob where full Code Mode applies, and
     // `patch` from a model that edits with `edit` and `write`; they stay registered.
     let registered: Vec<&str> = selected.snapshot.registered.iter().map(|(n, _)| n.as_str()).collect();
-    for name in ["grep", "glob", "webfetch"] {
+    for name in ["grep", "glob"] {
         assert!(registered.contains(&name), "{name} is not registered: {registered:?}");
     }
+    // 2.7.0 (#75741) has no `webfetch` tool in any mode: programs fetch with their `fetch` global.
+    assert!(!registered.contains(&"webfetch"), "{registered:?}");
     let paths: Vec<String> = listed(&selected.snapshot);
     for name in ["shell", "read", "edit", "write", "websearch", "hold"] {
         assert!(paths.contains(&name.to_string()), "{name} is not listed: {paths:?}");
     }
-    for name in ["patch", "grep", "glob", "webfetch"] {
+    for name in ["patch", "grep", "glob"] {
         assert!(!paths.contains(&name.to_string()), "{name} is listed: {paths:?}");
     }
     assert!(selected.snapshot.full);
@@ -264,10 +266,10 @@ async fn full_codemode_end_to_end() {
     let inputs: Vec<&String> = execute.input_schema["properties"].as_object().unwrap().keys().collect();
     assert_eq!(inputs, ["code", "timeout", "background"]);
     assert!(execute.description.contains("Don't poll, sleep, or run it again."), "{}", execute.description);
-    // tool-execute.test.ts "with full_codemode, execute names Bun's file APIs instead of ruling out filesystem
-    // access" (2.6.7 wording, #74742).
+    // tool-execute.test.ts "with full_codemode, execute names file(path) instead of ruling out filesystem access"
+    // (2.7.0's wording).
     assert!(
-        execute.description.contains("Use `fetch` for HTTP requests, and `Bun.file`, `Bun.write`, and `Bun.Glob` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."),
+        execute.description.contains("Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."),
         "{}",
         execute.description
     );
@@ -327,7 +329,7 @@ async fn full_codemode_end_to_end() {
     let selected = engine.select(&s.id).await.unwrap();
     assert!(!selected.snapshot.full && !selected.snapshot.execute_enabled);
     let direct: Vec<&str> = selected.snapshot.direct.iter().map(|(n, _)| n.as_str()).collect();
-    for name in ["shell", "read", "edit", "write", "grep", "glob", "webfetch"] {
+    for name in ["shell", "read", "edit", "write", "grep", "glob"] {
         assert!(direct.contains(&name), "{name} is not direct: {direct:?}");
     }
     assert_eq!(
@@ -337,13 +339,44 @@ async fn full_codemode_end_to_end() {
     let shell_inputs = selected.snapshot.direct_tool("shell").unwrap().definition(&DefinitionContext::default()).input_schema;
     assert!(shell_inputs["properties"].get("timeout").is_some() && shell_inputs["properties"].get("background").is_some());
 
+    // tool-model-policy.test.ts (2.7.0, #77063) "keeps the explore agent's tools direct with execute when
+    // full_codemode is off" and "gives the explore agent Code Mode without write access": explore runs `execute` in
+    // every build.
+    let explore = |dir: &std::path::Path| {
+        let app = app.clone();
+        let directory = dir.display().to_string();
+        async move {
+            let input = CreateInput {
+                location: Some(LocationRef { directory, workspace_id: None }),
+                agent: Some("explore".into()),
+                ..Default::default()
+            };
+            app.sessions.create(input).await.unwrap()
+        }
+    };
+    let s = explore(&default).await;
+    let selected = engine.select(&s.id).await.unwrap();
+    let mut direct: Vec<&str> = selected.snapshot.direct.iter().map(|(n, _)| n.as_str()).collect();
+    direct.sort();
+    assert_eq!(direct, ["glob", "grep", "read", "shell", "websearch"]);
+    assert!(selected.snapshot.execute_enabled && !selected.snapshot.full);
+    assert_eq!(listed(&selected.snapshot), Vec::<String>::new());
+    // It fetches through `execute`: its own rules allow `webfetch`.
+    assert!(selected.snapshot.fetch);
+    assert!(oc_core::codemode::execute_definition(&selected.snapshot).unwrap().description.contains("Use `fetch` for HTTP requests."));
+    let s = explore(&on).await;
+    let selected = engine.select(&s.id).await.unwrap();
+    assert_eq!(selected.snapshot.direct.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), Vec::<&str>::new());
+    assert!(selected.snapshot.execute_enabled && selected.snapshot.full);
+    assert_eq!(listed(&selected.snapshot), ["read", "shell", "websearch"]);
+
     // Without the flag (off, or left to `all_flags`, or unset) nothing moves.
     for dir in [&off, &default] {
         let s = session(dir).await;
         let selected = engine.select(&s.id).await.unwrap();
         let direct: Vec<&str> = selected.snapshot.direct.iter().map(|(n, _)| n.as_str()).collect();
         // The model policy has already hidden `patch` from this model, which edits with `edit` and `write`.
-        for name in ["shell", "read", "edit", "write", "grep", "glob", "webfetch"] {
+        for name in ["shell", "read", "edit", "write", "grep", "glob"] {
             assert!(direct.contains(&name), "{name} is not direct: {direct:?}");
         }
         assert!(!direct.contains(&"patch"), "{direct:?}");
@@ -365,7 +398,7 @@ async fn full_codemode_end_to_end() {
         assert!(!selected.snapshot.full);
         let execute = oc_core::codemode::execute_definition(&selected.snapshot).unwrap();
         assert_eq!(execute.input_schema["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["code"]);
-        assert_eq!(execute.description, oc_codemode::execute_tool::DESCRIPTION);
+        assert_eq!(execute.description, oc_codemode::execute_tool::description(false));
     }
 
     // A shell and a read through Code Mode: parallel shells, each with the Code Mode default timeout.

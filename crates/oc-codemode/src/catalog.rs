@@ -211,10 +211,10 @@ fn outdent(text: &str) -> String {
     lines(text).into_iter().map(|(line, end)| format!("{}{end}", line.strip_prefix("  ").unwrap_or(line))).collect()
 }
 
-/// The `# Code Mode` header, with `search`'s signature.
+/// The `# Code Mode` header, with `search`'s signature (2.7.0's wording, #75747).
 pub fn header() -> String {
     format!(
-        "# Code Mode\n\nThe tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`. Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\nTools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({{ ... }})`. Search before saying you can't do something. Never guess names or arguments.\n\n- {SEARCH_SIGNATURE}"
+        "# Code Mode\n\nEverything below and `search` is a JS API for `execute`, not a direct tool; direct calls fail. Only names supplied as separate tool schemas may be called directly.\n\nTools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({{ ... }})`. Search before saying you can't do something. Never guess names or arguments.\n\n- {SEARCH_SIGNATURE}"
     )
 }
 
@@ -480,7 +480,7 @@ pub fn render(catalog: &Catalog) -> String {
         catalog.blocks.iter().filter(|block| standalone(block) == keep).map(Block::text).collect::<Vec<_>>().join("\n")
     };
     let mut parts = vec![catalog.header.clone()];
-    parts.extend(section("## Tools\n", &text(true), "\n", ""));
+    parts.extend(section("## Runtime API\n", &text(true), "\n", ""));
     parts.extend(section(NAMESPACES_INTRO, &text(false), "\n", ""));
     parts.join("\n\n")
 }

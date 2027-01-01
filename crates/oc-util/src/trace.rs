@@ -1,6 +1,6 @@
 //! Trace propagation headers of upstream's Effect HTTP client.
 //!
-//! Every request upstream sends through `effect/http/HttpClient` (model requests, `webfetch`,
+//! Every request upstream sends through `effect/http/HttpClient` (model requests,
 //! web search providers, models.dev, remote skills, well-known manifests, provider auth calls)
 //! runs inside an `http.client <METHOD>` span and carries `HttpTraceContext.toHeaders(span)`:
 //!

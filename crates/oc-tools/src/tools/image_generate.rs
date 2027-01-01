@@ -206,7 +206,7 @@ impl ImageGenerateTool {
     async fn read_bytes(&self, ctx: &ToolContext, source: &str) -> Result<Vec<u8>, ToolError> {
         let lower = source.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            // Downloads follow the same rule as the webfetch tool, so denying web access also covers image URLs.
+            // Downloads follow the `webfetch` rules, so denying web access also covers image URLs.
             let mut metadata = Metadata::new();
             metadata.insert("url".into(), json!(source));
             ctx.host

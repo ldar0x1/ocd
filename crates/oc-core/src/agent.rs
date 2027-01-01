@@ -109,14 +109,10 @@ impl Agents {
         f(entry);
     }
 
-    /// Built-in agents (AgentPlugin then PlanPlugin order), as without `full_codemode`.
+    /// Built-in agents (AgentPlugin then PlanPlugin order). Since 2.7.0 (#77063) explore may run `execute` in every
+    /// build, which is how it fetches now that the `webfetch` tool is gone; 2.6.4 (#69849) allowed it only with
+    /// `full_codemode`, as the last rule.
     pub fn builtin(home: &std::path::Path) -> Agents {
-        Agents::builtin_with(home, false)
-    }
-
-    /// Built-in agents. With `full_codemode`, where scripts reach files and the web through the same policy, explore
-    /// may run `execute`; without it explore keeps its direct tools (2.6.4, #69849).
-    pub fn builtin_with(home: &std::path::Path, full_codemode: bool) -> Agents {
         use Effect::*;
         let mut a = Agents::default();
         a.update(DEFAULT_ID, |i| {
@@ -148,12 +144,10 @@ impl Agents {
                 rule("read", "*.env", Ask),
                 rule("read", "*.env.*", Ask),
                 rule("read", "*.env.example", Allow),
+                rule("execute", "*", Allow),
                 rule("subagent", "*", Deny),
                 rule("external_directory", "*", Allow),
             ]);
-            if full_codemode {
-                i.permissions.push(rule("execute", "*", Allow));
-            }
         });
         a.update("compaction", |i| {
             i.name = "Compaction".into();
@@ -253,5 +247,38 @@ mod tests {
         assert_eq!(keys, ["id", "name", "request", "instructions", "description", "mode", "hidden", "permissions"]);
         assert_eq!(serde_json::from_value::<Agent>(value).unwrap(), *plan);
         assert!(serde_json::to_value(&agents.items["build"]).unwrap().get("instructions").is_none());
+    }
+
+    /// `plugin/agent.ts` (2.7.0, #77063): explore runs `execute` in every build, the rule standing after the `read`
+    /// rules and before `subagent`, and `webfetch` stays allowed for the `fetch` inside it.
+    #[test]
+    fn explore_allows_execute_before_denying_subagents() {
+        let agents = Agents::builtin(std::path::Path::new("/home/explore-test"));
+        let rules: Vec<String> = agents.items["explore"]
+            .permissions
+            .iter()
+            .map(|rule| {
+                let value = serde_json::to_value(rule).unwrap();
+                format!("{} {} {}", value["action"].as_str().unwrap(), value["resource"].as_str().unwrap(), value["effect"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                "* * deny",
+                "shell * allow",
+                "grep * allow",
+                "glob * allow",
+                "webfetch * allow",
+                "websearch * allow",
+                "read * allow",
+                "read *.env ask",
+                "read *.env.* ask",
+                "read *.env.example allow",
+                "execute * allow",
+                "subagent * deny",
+                "external_directory * allow",
+            ]
+        );
     }
 }

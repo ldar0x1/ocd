@@ -1,7 +1,8 @@
 """opencode 2.2.7 tool changes: read's negative and past-the-end offsets, close-name suggestions and `skill://` files;
-shell's `Exit code: N` notices and truncation; webfetch and Code Mode `fetch` without the URL fragment or credentials;
+shell's `Exit code: N` notices and truncation; Code Mode `fetch` without the URL fragment or credentials;
 Code Mode `import`/`require`; `session_move` asking for `external_directory`; and the background job list
-(`GET /api/experimental/job`)."""
+(`GET /api/experimental/job`). (`tools227_webfetch` was retired when 2.7.0 removed the `webfetch` tool;
+`tools227_codemode` and `webfetch270_fetch` compare the same rules through `fetch()`.)"""
 import time
 
 from parity.loop import run_prompt
@@ -45,24 +46,6 @@ def tools227_shell(ctx):
         {"tools": [call("shell", {"command": "head -c 120000 /dev/zero | tr '\\0' y"}, "call_line")]},
         {"text": "Done."},
     ], text="run them", config_extra={"permission": {"shell": "allow"}})
-
-
-@scenario("tools227")
-def tools227_webfetch(ctx):
-    """webfetch: rules match the URL without its fragment, a redirect target loses its fragment before the check, and
-    a URL with credentials is refused before anything is sent."""
-    base = f"http://127.0.0.1:{ctx.mock.port}"
-    ctx.mock.routes["/page"] = (200, "fetched page\n")
-    ctx.mock.routes["/hop"] = (302, "", {"location": "/page#frag"})
-    permission = {"webfetch": {"*": "deny", f"{base}/page": "allow", f"{base}/hop": "allow"}}
-    run_prompt(ctx, [
-        {"tools": [call("webfetch", {"url": f"{base}/page#top", "format": "text"}, "call_fragment")]},
-        {"tools": [call("webfetch", {"url": f"{base}/hop", "format": "text"}, "call_hop")]},
-        {"tools": [call("webfetch", {"url": f"http://user:pw@127.0.0.1:{ctx.mock.port}/page", "format": "text"},
-                        "call_credentials")]},
-        {"text": "Done."},
-    ], text="fetch them", config_extra={"permission": permission})
-    ctx.rec("fetched", [r["path"] for r in ctx.mock.requests if r["kind"] == "GET"])
 
 
 @scenario("tools227")

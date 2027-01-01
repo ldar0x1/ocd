@@ -613,61 +613,6 @@ async fn read_skill_uris() {
     }
 }
 
-// tool-webfetch.test.ts "matches rules against the URL as written without the fragment and rejects credentials"
-// (#60502, #61701).
-#[tokio::test]
-async fn webfetch_drops_the_fragment_and_rejects_credentials() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let requests: Arc<Mutex<Vec<String>>> = Arc::default();
-    let seen = requests.clone();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = socket.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
-            seen.lock().push(request.lines().next().unwrap_or_default().to_string());
-            let response = if request.starts_with("GET /hop ") {
-                format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{port}/page#frag\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-            } else if request.starts_with("GET /creds ") {
-                "HTTP/1.1 302 Found\r\nlocation: http://user:pw@127.0.0.1/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
-            } else {
-                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()
-            };
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(MockHost::default());
-    let ctx = context(dir.path(), host.clone());
-    let tool = tools::webfetch::WebFetchTool::new();
-    let url = format!("http://127.0.0.1:{port}/#top");
-    let ok = run(&tool, json!({"url": url, "format": "text"}), ctx.clone()).await.unwrap();
-    assert_eq!(text(&ok), "ok");
-    // The rule resource is the URL as written, without the fragment; the metadata keeps the input.
-    let request = host.requests.lock()[0].clone();
-    assert_eq!(request.resources, vec![format!("http://127.0.0.1:{port}/")]);
-    assert_eq!(request.metadata.as_ref().unwrap()["url"], json!(url));
-    // 2.4.3 (#66000): "Allow always" saves the site, not every URL.
-    let site = format!("http://127.0.0.1:{port}");
-    assert_eq!(request.save, Some(vec![site.clone(), format!("{site}/*")]));
-    // 2.3.2 (#64534): the structured output no longer repeats the `url` and `format` it was called with.
-    assert_eq!(ok.output.as_ref().unwrap(), &json!({"contentType": "text/plain", "output": "ok"}));
-
-    // A redirect target is checked without its fragment.
-    run(&tool, json!({"url": format!("http://127.0.0.1:{port}/hop"), "format": "text"}), ctx.clone()).await.unwrap();
-    assert_eq!(requests.lock().last().unwrap(), "GET /page HTTP/1.1");
-
-    let sent = requests.lock().len();
-    let error = run(&tool, json!({"url": "https://user@example.com/", "format": "text"}), ctx.clone()).await.unwrap_err();
-    assert_eq!((error.message.as_str(), error.model_message().as_str()), ("Unable to fetch https://user@example.com/", "URL must not include credentials"));
-    let error = run(&tool, json!({"url": format!("http://127.0.0.1:{port}/creds"), "format": "text"}), ctx).await.unwrap_err();
-    assert_eq!(error.model_message(), "URL must not include credentials");
-    assert_eq!(requests.lock().len(), sent + 1);
-}
-
 // tool-read.test.ts "suggests a path written from the parent of the location first" (#62147).
 #[tokio::test]
 async fn read_suggests_the_rerooted_path_first() {
@@ -1244,11 +1189,13 @@ async fn registry_snapshot_and_execute() {
     let mut registry = Registry::new();
     tools::register_builtins(&mut registry, &services);
     assert!(registry.errors().is_empty());
-    let rules = vec![PermissionRule { action: "webfetch".into(), resource: "*".into(), effect: Effect::Deny }];
+    // 2.7.0 (#75741): there is no `webfetch` tool; a web request is `fetch()` inside Code Mode.
+    assert!(registry.get("webfetch").is_none());
+    let rules = vec![PermissionRule { action: "websearch".into(), resource: "*".into(), effect: Effect::Deny }];
     let snapshot = registry.snapshot(&rules);
     let names: Vec<String> = snapshot.registered_definitions().into_iter().map(|d| d.name).collect();
     // `generate_image` and `generate_video` are Code Mode tools since 2.4.3 (#66465), `classify` since it came (2.4.6).
-    assert_eq!(names, vec!["edit", "glob", "grep", "patch", "question", "read", "shell", "skill", "subagent", "todowrite", "websearch", "write"]);
+    assert_eq!(names, vec!["edit", "glob", "grep", "patch", "question", "read", "shell", "skill", "subagent", "todowrite", "write"]);
     assert_eq!(snapshot.codemode.len(), 11);
     let claude = DefinitionContext { model_id: Some("claude-sonnet".into()), shell: Some("/bin/bash".into()), ..Default::default() };
     let defs = snapshot.definitions(&claude, None);
@@ -1266,8 +1213,10 @@ async fn registry_snapshot_and_execute() {
     assert_eq!(err.message, "Tool is not available for this request: edit");
     let err = snapshot.execute("nope", json!({}), ctx.clone(), None, &NoHooks).await.unwrap_err();
     assert_eq!(err.message, "No tool named \"nope\" is currently available. Please use a tool from the available tool list.");
-    let err = snapshot.execute("webfetch", json!({}), ctx.clone(), None, &NoHooks).await.unwrap_err();
-    assert!(err.message.starts_with("No tool named \"webfetch\""));
+    for name in ["websearch", "webfetch"] {
+        let err = snapshot.execute(name, json!({}), ctx.clone(), None, &NoHooks).await.unwrap_err();
+        assert!(err.message.starts_with(&format!("No tool named \"{name}\"")), "{}", err.message);
+    }
     let disabled = registry.snapshot(&[PermissionRule { action: "*".into(), resource: "*".into(), effect: Effect::Deny }]);
     assert!(disabled.direct.is_empty());
     assert!(!disabled.execute_enabled);

@@ -205,7 +205,9 @@ execution is interrupted.
 
 ### The `execute` tool and catalog instructions
 
-- `execute_tool::{NAME, DESCRIPTION, input_schema()}` — the tool definition (verbatim upstream description).
+- `execute_tool::{NAME, description_for(full, repl, fetch), input_schema()}` — the tool definition (verbatim upstream
+  descriptions, 2.7.0: eight of them, by full Code Mode, its REPL and whether the `webfetch` rules leave `fetch`
+  usable; `tests/execute_texts_2_7_0.rs` compares each with upstream's source).
 - `execute_tool::format_result(&ExecResult)` — the text output (value as text or compact JSON since 2.3.0, #63258, or
   error message plus suggestions, then `Warnings:` and `Logs:` sections; since 2.3.1, #64344, a `null` value is left
   out when warnings or logs follow, so a program that only logs gives `Logs:\n...`); `execute_tool::format_execute_output(text)`
@@ -214,7 +216,7 @@ execution is interrupted.
   `{ output, toolCalls, error?, files }` structure; `ProgressRows` tracks `{ tool, status, input? }` progress rows
   from the host hooks (fetch rows show `{ method, url }`); `display_input`, `fetch_display`, `output_file`.
 - `catalog::inventory(&catalog, &namespaces, &pinned, &order)` builds the catalog tree; `catalog::build(&inventory)`
-  the catalog as blocks (2.6.4, #68798): a search-first header, then `## Tools` (pinned top-level tools with their
+  the catalog as blocks (2.6.4, #68798): a search-first header, then `## Runtime API` (`## Tools` before 2.7.0; pinned top-level tools with their
   signatures, then under "Other tools (look up the signature with `search(...)` before calling):" the unpinned ones a
   sentence each, in registration order within about 2,000 tokens (chars/4 rounded) and listed by name, with "More tools
   aren't listed here…" when some don't fit) and `## Namespaces` (one line each, " (more: search)" when some of its tools
@@ -232,8 +234,11 @@ execution is interrupted.
   … `TAG` blocks out of a program (lenient about spacing and the tag's quotes; each block becomes blank lines, so line
   numbers hold) and checks the rest compiles with `codemode::compile`, giving the blocks' text for the `inputs`
   binding, or the diagnostic the program fails with first: `SyntaxError: duplicate input block name "x"`, `input block
-  "x" has no closing TAG line` (when no code precedes the block), or a parse error with a hint when a program line
-  equals a block's tag. Core runs `execute` and automation code through it in every mode.
+  "x" has no closing TAG line` (2.7.0: wherever the opener stands in code, with `(line N is a comment; close with a
+  line of just TAG, not a comment)` when a commented tag follows; an opener inside a multi-line template literal or a
+  block comment stays text, and a closing line may end in blanks), or a parse error with a hint when a program line
+  equals a block's tag. `execute_tool::MISSING_INPUTS_HINT` (2.7.0) follows a script's `ReferenceError: Unknown
+  identifier 'inputs'.` when the call defined no block. Core runs `execute` and automation code through it in every mode.
 - `experimental.codemode_vm` (#62358) was a flag for upstream's bytecode VM. Since 2.3.0 upstream always runs the VM
   and the key is deprecated and ignored; ocd accepts it and runs this interpreter, which is tested against the VM.
 

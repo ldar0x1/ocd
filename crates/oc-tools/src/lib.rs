@@ -9,7 +9,6 @@ pub mod file_diff;
 pub mod file_mutation;
 pub mod formatter;
 pub mod host;
-pub mod html;
 pub mod image;
 pub mod jsdiff;
 pub mod mime;

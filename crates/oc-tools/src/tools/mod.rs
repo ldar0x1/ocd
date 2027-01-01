@@ -18,7 +18,6 @@ pub mod shell;
 pub mod skill;
 pub mod subagent;
 pub mod todo;
-pub mod webfetch;
 pub mod websearch;
 pub mod write;
 
@@ -99,7 +98,8 @@ pub struct Services {
 
 /// Built-in tools in upstream registration order (`core/src/plugin/internal.ts`):
 /// patch, edit, glob, grep, generate_image, generate_video, classify, opencode.*, MCP resource tools, question, read, shell, skill,
-/// subagent, todowrite (kept only where `experimental.todo` is on, see oc-core), webfetch, websearch, write.
+/// subagent, todowrite (kept only where `experimental.todo` is on, see oc-core), websearch, write. 2.7.0 removed
+/// `webfetch` (#75741): a web request is `fetch()` inside Code Mode, under the `webfetch` permission.
 pub fn builtin(services: &Services) -> (Vec<Arc<dyn crate::tool::Tool>>, Vec<crate::tool::Namespace>) {
     let mut tools: Vec<Arc<dyn crate::tool::Tool>> = vec![
         Arc::new(patch::PatchTool::new(services.formatter.clone())),
@@ -121,7 +121,6 @@ pub fn builtin(services: &Services) -> (Vec<Arc<dyn crate::tool::Tool>>, Vec<cra
     tools.push(Arc::new(skill::SkillTool));
     tools.push(Arc::new(subagent::SubagentTool));
     tools.push(Arc::new(todo::TodoTool));
-    tools.push(Arc::new(webfetch::WebFetchTool::new()));
     tools.push(Arc::new(websearch::WebSearchTool::new(services.websearch.clone())));
     tools.push(Arc::new(write::WriteTool::new(services.formatter.clone())));
     (tools, vec![opencode::namespace()])

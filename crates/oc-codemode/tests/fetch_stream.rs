@@ -9,7 +9,8 @@
 //! body sends as its bytes. Since 2.5.1 `redirect: "manual"` returns a redirect response itself and `redirect:
 //! "error"` fails on it (#69042). Since 2.6.4 a failed program lists the calls that already ran (#69795), a body may
 //! be an ArrayBuffer, any other typed array than a Uint8Array is refused, and `arrayBuffer()` gives an ArrayBuffer
-//! (#70511).
+//! (#70511). 2.7.0 reworded that list's first line ("The following tool calls already ran before the script failed:"),
+//! which the one case that has it was edited to.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

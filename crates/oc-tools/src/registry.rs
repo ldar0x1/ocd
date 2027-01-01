@@ -200,6 +200,7 @@ impl Registry {
             repl: false,
             subagent: false,
             offered: None,
+            fetch: !wholly_disabled("webfetch", rules),
         }
     }
 }
@@ -245,6 +246,9 @@ pub struct Snapshot {
     /// `DirectOffers` (2.6.4, #69434): the direct tools the model's request advertised (after the session hooks), which
     /// a Code Mode program may also call by registry ID or dotted path. `None`: every direct tool.
     pub offered: Option<Arc<HashSet<String>>>,
+    /// Whether `execute`'s description offers HTTP `fetch` (2.7.0, #75741): false when the rules deny every
+    /// `webfetch`, where a program's `fetch` could only be refused.
+    pub fetch: bool,
 }
 
 impl Snapshot {

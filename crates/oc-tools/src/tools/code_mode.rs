@@ -1,6 +1,6 @@
 //! The built-in tools under `experimental.full_codemode` (2.3.1): `shell`, `read`, `edit`, `write`,
-//! `patch` and `websearch` move into Code Mode, where programs call them as `tools.<name>`, and `grep`, `glob` and
-//! `webfetch` are hidden (programs use their own code and the `fetch` global). Each plugin registers its tool with
+//! `patch` and `websearch` move into Code Mode, where programs call them as `tools.<name>`, and `grep` and `glob`
+//! are hidden (programs search through shell). Each plugin registers its tool with
 //! the Code Mode options, so the change is made here, over the registered tool (#64284, #64335, #64364, #64368,
 //! #64372, #64386, #64475, #64497).
 
@@ -11,9 +11,9 @@ use serde_json::Value;
 
 use crate::tool::{DefinitionContext, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult};
 
-/// The tools `modelTools` hides while full Code Mode applies (`fullCodeModeHidden`): programs search and fetch
-/// through shell and their `fetch` global, so these tools only add noise.
-pub const HIDDEN: &[&str] = &["glob", "grep", "webfetch"];
+/// The tools `modelTools` hides while full Code Mode applies (`fullCodeModeHidden`): programs search through shell,
+/// so these tools only add noise. (`webfetch` was on the list until 2.7.0 removed the tool.)
+pub const HIDDEN: &[&str] = &["glob", "grep"];
 
 /// `read`'s description in Code Mode (2.4.3, #65732, #66927), which attaches media to the `execute` result instead of
 /// numbering lines.

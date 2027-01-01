@@ -340,10 +340,11 @@ def loop_llm_request(ctx):
 
 @scenario("loop")
 def loop_trace_headers(ctx):
-    """trace propagation headers of every outgoing request (title, model steps, webfetch) over two prompts."""
+    """trace propagation headers of every outgoing request (title, model steps, a page fetched by a script) over two
+    prompts. (The page was fetched with the `webfetch` tool until 2.7.0 removed it.)"""
     url = f"http://127.0.0.1:{ctx.mock.port}/page"
     ctx.set_script([
-        {"tools": [{"name": "webfetch", "args": {"url": url, "format": "text"}}]},
+        {"tools": [{"name": "execute", "args": {"code": f'return (await fetch("{url}")).status'}}]},
         {"text": "Fetched."},
         {"text": "Again."},
     ])

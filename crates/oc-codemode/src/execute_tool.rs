@@ -11,60 +11,96 @@ use crate::host::{CallResult, ExtensionInvocation, HostValue, ToolInvocation};
 
 pub const NAME: &str = "execute";
 
-/// Invariant model-facing guidance; the changing tool catalog is delivered through the catalog instructions. Scripts
-/// have the calling session's ID as the `sessionID` global (2.6.4, #70429). The `fetch` line is 2.6.7's wording (#74742).
-pub const DESCRIPTION: &str = concat!(
-    "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\n",
-    "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
-    "The `sessionID` global is the calling session's ID.\n",
-    "Each call is a fresh program; nothing carries over from earlier calls.\n",
-    "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.\n",
-    "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
-    "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
-    "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order."
-);
-
-/// The description with `full_codemode`: the runtime also has Bun's file APIs, a script runs as a job that moves to
-/// the background after its timeout, and input blocks are described (`description(true, false, false)`: 2.6.4 says
-/// the model will be notified, #69949, #70518).
-pub const FULL_DESCRIPTION: &str = concat!(
-    "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.\n",
-    "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
-    "The `sessionID` global is the calling session's ID.\n",
-    "Each call is a fresh program; nothing carries over from earlier calls.\n",
-    "Use `fetch` for HTTP requests, and `Bun.file`, `Bun.write`, and `Bun.Glob` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.\n",
-    "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
-    "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
-    "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.\n",
-    "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.\n",
-    "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.\n",
-    "// @input: readme <<'END'\n",
-    "Run `npm run ${task}` from C:\\work\\app\n",
-    "END\n",
-    "await tools.write({ path: \"README.md\", content: inputs.readme })\n",
-    "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`."
-);
+// The lines every description shares.
+const SEND_LINE: &str = "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.";
+const SESSION_LINE: &str = "The `sessionID` global is the calling session's ID.";
+const FRESH_LINE: &str = "Each call is a fresh program; nothing carries over from earlier calls.";
 
 /// The line `codemode_repl` puts in place of "Each call is a fresh program; ..." when the REPL applies.
 /// (2.6.4's text; the second line is part of it.)
 pub const REPL_LINE: &str = "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed).\nReturned values and logs enter conversation context; variables stay in the REPL. Keep intermediate results in variables, process them programmatically, and return only what you need for the next decision. Inspect stored results in subsequent calls instead of repeating work.";
 
-const FRESH_LINE: &str = "Each call is a fresh program; nothing carries over from earlier calls.";
+const CALL_LINES: &str = concat!(
+    "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
+    "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
+    "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order."
+);
 
-/// `description(full, repl)` (2.4.6): [`description`], where the REPL (`codemode_repl`, which needs full Code Mode)
-/// says that top-level bindings persist instead of that each call is fresh.
-pub fn description_for(full: bool, repl: bool) -> String {
-    let text = description(full);
-    if full && repl { text.replacen(FRESH_LINE, REPL_LINE, 1) } else { text.to_string() }
+/// `formatTimeout` (2.7.0): an `execute` foreground wait in milliseconds, for the description and background
+/// receipts: whole minutes as `N minute(s)`, anything else in seconds.
+pub fn format_timeout(ms: u64) -> String {
+    if ms % 60_000 == 0 {
+        format!("{} minute{}", ms / 60_000, if ms == 60_000 { "" } else { "s" })
+    } else {
+        // `${ms / 1000} seconds`: JavaScript prints the quotient without a trailing `.0`.
+        let seconds = ms as f64 / 1000.0;
+        format!("{seconds} seconds")
+    }
 }
 
-/// The model-facing description: [`FULL_DESCRIPTION`] with `full_codemode`, else [`DESCRIPTION`].
-pub fn description(full: bool) -> &'static str {
-    if full { FULL_DESCRIPTION } else { DESCRIPTION }
+/// `description(full, repl, fetch)` (2.7.0, #75741, #76528, #76531): invariant model-facing guidance; the changing
+/// tool catalog is delivered through the catalog instructions. Scripts have the calling session's ID as the
+/// `sessionID` global (2.6.4, #70429). With `full` (`full_codemode`) the runtime also has the `file(path)` global, a
+/// script runs as a job that moves to the background after its timeout, and input blocks are described; with `repl`
+/// (`codemode_repl`, which needs full Code Mode) top-level bindings persist instead of each call being fresh. Without
+/// `fetch` the policy denies every `webfetch`, so HTTP isn't offered.
+pub fn description_for(full: bool, repl: bool, fetch: bool) -> String {
+    let http = if fetch { " and HTTP requests" } else { "" };
+    let repl = full && repl;
+    let mut lines: Vec<String> = vec![
+        if full {
+            format!("Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls{http}, and compose results.")
+        } else {
+            format!("Run JavaScript in a confined Code Mode runtime to script tool calls{http} and compose their results.")
+        },
+        SEND_LINE.into(),
+        SESSION_LINE.into(),
+        if repl { REPL_LINE } else { FRESH_LINE }.into(),
+        match (full, fetch) {
+            (true, true) => "Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
+            (true, false) => "HTTP `fetch` is denied by permission policy. Use `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
+            (false, true) => "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
+            (false, false) => "HTTP `fetch` is denied by permission policy. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
+        }
+        .into(),
+        CALL_LINES.into(),
+    ];
+    if full {
+        lines.push(format!(
+            "If a script is still running after its timeout ({} by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.",
+            format_timeout(BLOCK_TIMEOUT_MS)
+        ));
+        // Only described with full Code Mode, where scripts pass multi-line text to calls.
+        lines.push(format!(
+            "Put any multi-line text (a file body, patch, replacement, or command) in an input block at the top of `code` and read it as `inputs.<name>`. Nothing inside needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.{}",
+            if repl { " Input blocks only exist for the call that defines them and do not carry over." } else { "" }
+        ));
+        lines.extend(
+            [
+                "// @input: readme <<'END'",
+                "Run `npm run ${task}` from C:\\work\\app",
+                "END",
+                "await tools.write({ path: \"README.md\", content: inputs.readme })",
+                "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`.",
+            ]
+            .map(String::from),
+        );
+    }
+    lines.join("\n")
 }
 
-/// The default wait of a full Code Mode script before it moves to the background (`BLOCK_TIMEOUT`, 2 minutes).
+/// The model-facing description where `fetch` is offered and each call is a fresh program: with `full_codemode`, or
+/// without.
+pub fn description(full: bool) -> String {
+    description_for(full, false, true)
+}
+
+/// The default wait of a full Code Mode script before it moves to the background (`DEFAULT_TIMEOUT_MS`, 2 minutes).
 pub const BLOCK_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
+
+/// `MAX_TIMEOUT_MS` (2.7.0): the longest a full Code Mode script is waited for in the foreground, which the `timeout`
+/// input's description names.
+pub const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 
 /// `FullInput` (2.4.5): `CodeMode.Input` with the shell tool's `timeout` (a positive integer, in ms) and `background`,
 /// only with `full_codemode`, where every script runs as a job.
@@ -76,7 +112,7 @@ pub fn full_input_schema() -> Json {
             "timeout": {
                 "type": "integer",
                 "exclusiveMinimum": 0,
-                "description": format!("Optional time in milliseconds to wait for the script before moving it to the background (default {BLOCK_TIMEOUT_MS}). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.")
+                "description": format!("Optional time in milliseconds to wait for the script before moving it to the background. Defaults to {BLOCK_TIMEOUT_MS} and is capped at {MAX_TIMEOUT_MS} (10 minutes). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.")
             },
             "background": {
                 "type": "boolean",
@@ -217,9 +253,22 @@ pub fn format_result(result: &ExecResult) -> String {
     format_result_with(result, &[])
 }
 
+/// What a script that read `inputs` is told when its call defined no input block (`MISSING_INPUTS_HINT`, 2.7.0
+/// #76531): a block of an earlier call is gone, also in the REPL.
+pub const MISSING_INPUTS_HINT: &str = "No // @input: block was defined in this call; input blocks do not carry over between calls. Define it at the top of `code`:\n// @input: name <<'END'\n...\nEND";
+
+/// The first line of the failure a script reading an undefined `inputs` ends with.
+const UNKNOWN_INPUTS: &str = "ReferenceError: Unknown identifier 'inputs'.";
+
 /// [`format_result`] with the execution's progress rows: a script stopped by a tool failure also names the call that
 /// failed (2.4.3, #67075), and a failed script lists the calls that already ran (2.6.4, #69795).
 pub fn format_result_with(result: &ExecResult, calls: &[ExecuteCall]) -> String {
+    format_result_for(result, calls, true)
+}
+
+/// [`format_result_with`], where `has_inputs` says whether the call defined an input block: without one, a script
+/// that failed on reading `inputs` gets [`MISSING_INPUTS_HINT`].
+pub fn format_result_for(result: &ExecResult, calls: &[ExecuteCall], has_inputs: bool) -> String {
     let output = match result {
         ExecResult::Success { value, .. } => format_value(value),
         ExecResult::Failure { error, .. } => {
@@ -228,6 +277,13 @@ pub fn format_result_with(result: &ExecResult, calls: &[ExecuteCall]) -> String 
                 if !error.message.contains(hint.as_str()) {
                     parts.push(hint.clone());
                 }
+            }
+            // `message.split("\n", 1)[0]`: the first line, whatever stack lines follow it.
+            if !has_inputs
+                && error.kind == crate::interp::errors::DiagnosticKind::ExecutionFailure
+                && error.message.split('\n').next() == Some(UNKNOWN_INPUTS)
+            {
+                parts.push(MISSING_INPUTS_HINT.to_string());
             }
             if error.kind == crate::interp::errors::DiagnosticKind::ToolFailure {
                 parts.extend(failed_call(calls));
@@ -277,7 +333,7 @@ fn ran_calls(calls: &[ExecuteCall]) -> Vec<String> {
     if ran.is_empty() {
         return Vec::new();
     }
-    let mut lines = vec![String::new(), "Tool calls that already ran; a failed script doesn't undo them:".to_string()];
+    let mut lines = vec![String::new(), "The following tool calls already ran before the script failed:".to_string()];
     if ran.len() > RAN_CALLS_SHOWN {
         lines.push(format!("- … {} earlier calls", ran.len() - RAN_CALLS_SHOWN));
     }
@@ -525,8 +581,13 @@ impl ProgressRows {
 /// Assembles the execute tool's output from an execution result, progress rows, and collected files. A row's
 /// metadata is for clients, which read it from the execute call's metadata, so the output's rows leave it out.
 pub fn output(result: &ExecResult, tool_calls: Vec<ExecuteCall>, files: Vec<ExecuteFile>) -> ExecuteOutput {
+    output_for(result, tool_calls, files, true)
+}
+
+/// [`output`], where `has_inputs` says whether the call defined an input block (see [`format_result_for`]).
+pub fn output_for(result: &ExecResult, tool_calls: Vec<ExecuteCall>, files: Vec<ExecuteFile>, has_inputs: bool) -> ExecuteOutput {
     ExecuteOutput {
-        output: format_result_with(result, &tool_calls),
+        output: format_result_for(result, &tool_calls, has_inputs),
         tool_calls: tool_calls.into_iter().map(|call| ExecuteCall { metadata: None, ..call }).collect(),
         error: if result.ok() { None } else { Some(true) },
         files,
@@ -623,14 +684,84 @@ mod tests {
     // longest variant, full Code Mode with the REPL, stays within the default MCP client budget.
     #[test]
     fn every_description_fits_4096_characters() {
-        let longest = description_for(true, true);
+        let longest = description_for(true, true, true);
         assert!(longest.contains("Persistent REPL"), "{longest}");
         for (full, repl) in [(false, false), (true, false), (true, true)] {
-            let text = description_for(full, repl);
-            assert!(text.encode_utf16().count() <= 4096, "{full} {repl}: {}", text.chars().count());
-            assert!(text.contains("\nThe `sessionID` global is the calling session's ID.\n"), "{text}");
+            for fetch in [false, true] {
+                let text = description_for(full, repl, fetch);
+                assert!(text.encode_utf16().count() <= 4096, "{full} {repl}: {}", text.chars().count());
+                assert!(text.contains("\nThe `sessionID` global is the calling session's ID.\n"), "{text}");
+            }
         }
-        assert_eq!(description_for(false, true), DESCRIPTION);
+        // The REPL needs full Code Mode: without it the description is the plain one.
+        assert_eq!(description_for(false, true, true), description(false));
+    }
+
+    // tool-execute.test.ts (2.7.0) "with full_codemode, execute names file(path) instead of ruling out filesystem
+    // access".
+    #[test]
+    fn the_full_description_names_file_and_where_input_blocks_go() {
+        let carry_over = "Input blocks only exist for the call that defines them and do not carry over.";
+        let full = description(true);
+        assert!(full.contains("Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."));
+        assert!(!full.contains("direct filesystem access"));
+        assert_eq!(
+            full.split('\n').next().unwrap(),
+            "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results."
+        );
+        assert!(!full.contains("variables stay in the REPL") && full.contains("at the top of `code`") && !full.contains(carry_over));
+        let plain = description_for(false, true, true);
+        assert!(!plain.contains("// @input:") && !plain.contains(carry_over));
+        let longest = description_for(true, true, true);
+        assert!(longest.contains("Returned values and logs enter conversation context; variables stay in the REPL."));
+        assert!(longest.contains(carry_over));
+    }
+
+    // tool-registry.test.ts (2.7.0, #75741) "offers fetch in the execute description unless webfetch is wholly
+    // denied": the texts (the rules that pick one are tested where the snapshot is made).
+    #[test]
+    fn the_description_says_when_fetch_is_denied() {
+        for full in [false, true] {
+            let allowed = description_for(full, false, true);
+            assert!(allowed.contains("Use `fetch` for HTTP requests") && allowed.contains("HTTP requests"));
+            let denied = description_for(full, false, false);
+            assert!(!denied.contains("Use `fetch` for HTTP requests") && !denied.contains("HTTP requests"), "{denied}");
+            assert!(denied.contains("HTTP `fetch` is denied by permission policy"));
+        }
+    }
+
+    // tool-execute.test.ts (2.7.0, #76531) "hints when a script reads inputs without defining an input block in that
+    // call": the formatting (the runs are tested in core).
+    #[test]
+    fn hints_when_inputs_is_read_without_a_block() {
+        let failure = |kind: DiagnosticKind, message: &str| ExecResult::Failure {
+            error: Diagnostic { kind, message: message.into(), location: None, suggestions: None },
+            logs: None,
+            truncated: false,
+            tool_calls: vec![],
+        };
+        let missing = failure(DiagnosticKind::ExecutionFailure, "ReferenceError: Unknown identifier 'inputs'.\n    at <program>:1:8");
+        assert_eq!(
+            format_result_for(&missing, &[], false),
+            format!("ReferenceError: Unknown identifier 'inputs'.\n    at <program>:1:8\n{MISSING_INPUTS_HINT}")
+        );
+        // With a block in the call, for another identifier, another kind of failure, or the text not on the first line.
+        assert!(!format_result_for(&missing, &[], true).contains(MISSING_INPUTS_HINT));
+        assert!(!format_result_with(&missing, &[]).contains(MISSING_INPUTS_HINT));
+        for other in [
+            failure(DiagnosticKind::ExecutionFailure, "ReferenceError: Unknown identifier 'other'."),
+            failure(DiagnosticKind::ExecutionFailure, "Error: ReferenceError: Unknown identifier 'inputs'."),
+            failure(DiagnosticKind::ExecutionFailure, "Error: x\nReferenceError: Unknown identifier 'inputs'."),
+            failure(DiagnosticKind::ToolFailure, "ReferenceError: Unknown identifier 'inputs'."),
+        ] {
+            assert!(!format_result_for(&other, &[], false).contains(MISSING_INPUTS_HINT));
+        }
+        // The hint comes before the calls that already ran.
+        let ran = [ExecuteCall { tool: "read".into(), status: CallStatus::Completed, input: None, metadata: None }];
+        assert_eq!(
+            format_result_for(&failure(DiagnosticKind::ExecutionFailure, "ReferenceError: Unknown identifier 'inputs'."), &ran, false),
+            format!("ReferenceError: Unknown identifier 'inputs'.\n{MISSING_INPUTS_HINT}\n\nThe following tool calls already ran before the script failed:\n- read({{}})")
+        );
     }
 
     #[test]

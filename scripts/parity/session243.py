@@ -1,6 +1,7 @@
 """opencode 2.4.3 session and tool changes (batch S1): Plan mode as agent instructions, `read`'s whole lines and
-oversized-line excerpt, grep's match window and note, a patch's whole `+` lines, "Allow always" saving a web site,
-a Markdown agent's `name`, and the project ID and branch list of git repositories."""
+oversized-line excerpt, grep's match window and note, a patch's whole `+` lines, a Markdown agent's `name`, and the
+project ID and branch list of git repositories. (`s243_webfetch_always`, "Allow always" saving a web site, was retired
+when 2.7.0 removed the `webfetch` tool; `webfetch270_always` compares it through `fetch()`.)"""
 import os
 import subprocess
 
@@ -82,31 +83,6 @@ def s243_read_grep_patch(ctx):
         {"tools": [call("read", {"path": "notes.md"}, "call_notes")]},
         {"text": "Done."},
     ], text="look", files=files, config_extra={"permission": {"*": "allow"}})
-
-
-@scenario("session243", hold_for_title=0)
-def s243_webfetch_always(ctx):
-    """"Allow always" on a webfetch ask saves the site (`origin` and `origin/*`), so another page of the site is
-    fetched without asking."""
-    base = f"http://127.0.0.1:{ctx.mock.port}"
-    ctx.mock.routes["/a"] = (200, "page a\n")
-    ctx.mock.routes["/b"] = (200, "page b\n")
-    boot(ctx, [
-        {"tools": [call("webfetch", {"url": f"{base}/a", "format": "text"}, "call_a")]},
-        {"tools": [call("webfetch", {"url": f"{base}/b", "format": "text"}, "call_b")]},
-        {"text": "Done."},
-    ], config_extra={"permission": {"webfetch": "ask"}})
-    sid = ctx.create_session()
-    mark = len(ctx.server.events)
-    ctx.prompt(sid, "fetch", wait=False)
-    ev = ctx.wait_for("permission.asked", start=mark, timeout=30)
-    if ev:
-        ctx.rec("asked.save", ev["data"].get("save"))
-        ctx.call("permission.reply", "POST", f"/api/session/{sid}/permission/{ev['data']['id']}/reply",
-                 {"decision": "always"})
-    ctx.wait_idle(sid, start=mark)
-    ctx.call("permission.saved", "GET", "/api/permission/saved")
-    ctx.call("messages", "GET", f"/api/session/{sid}/message")
 
 
 @scenario("session243", hold_for_title=0)

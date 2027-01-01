@@ -141,6 +141,33 @@ fn definition_is_verbatim_and_gated() {
     assert!(matches!(codemode::instruction_source(&disabled).read, Read::Removed));
 }
 
+// tool-registry.test.ts (2.7.0, #75741) "offers fetch in the execute description unless webfetch is wholly denied".
+#[test]
+fn offers_fetch_in_the_execute_description_unless_webfetch_is_wholly_denied() {
+    let rule = |action: &str, resource: &str, effect| oc_schema::PermissionRule { action: action.into(), resource: resource.into(), effect };
+    let execute = |rules: &[oc_schema::PermissionRule]| codemode::execute_definition(&registry().snapshot(rules)).unwrap().description;
+    let allowed = execute(&[]);
+    assert!(allowed.contains("Use `fetch` for HTTP requests") && allowed.contains("HTTP requests"));
+    // A rule for some URLs leaves `fetch` on offer, as does a blanket deny that a later rule opens again.
+    let scoped = execute(&[rule("webfetch", "https://example.com/*", oc_schema::Effect::Deny)]);
+    assert_eq!(scoped, allowed);
+    let reopened = execute(&[rule("webfetch", "*", oc_schema::Effect::Deny), rule("webfetch", "https://example.com/*", oc_schema::Effect::Allow)]);
+    assert_eq!(reopened, allowed);
+    for rules in [
+        vec![rule("webfetch", "*", oc_schema::Effect::Deny)],
+        // Narrow denies after the blanket one keep it denied, and so does a `*` action that `execute` is carved out of.
+        vec![rule("webfetch", "*", oc_schema::Effect::Deny), rule("webfetch", "https://example.com/*", oc_schema::Effect::Deny)],
+        vec![rule("*", "*", oc_schema::Effect::Deny), rule("execute", "*", oc_schema::Effect::Allow)],
+    ] {
+        let denied = execute(&rules);
+        assert!(!denied.contains("Use `fetch` for HTTP requests") && !denied.contains("HTTP requests"), "{denied}");
+        assert!(denied.contains("HTTP `fetch` is denied by permission policy"), "{denied}");
+        assert_eq!(denied, oc_codemode::execute_tool::description_for(false, false, false));
+    }
+    // The definition is made from the rules of each request: an earlier policy's is not reused.
+    assert_eq!(execute(&[]), allowed);
+}
+
 #[test]
 fn instruction_source_renders_the_catalog() {
     let snapshot = registry().snapshot(&[]);
@@ -150,7 +177,7 @@ fn instruction_source_renders_the_catalog() {
     let text = (source.initial)(summary).unwrap();
     // 2.6.4 (#68798): the search-first header, then the namespaces with the pinned `orders.lookup` in full; unpinned
     // tools are found with `search`.
-    assert!(text.starts_with("# Code Mode\n\nThe tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`."), "{text}");
+    assert!(text.starts_with("# Code Mode\n\nEverything below and `search` is a JS API for `execute`, not a direct tool; direct calls fail. Only names supplied as separate tool schemas may be called directly."), "{text}");
     assert!(text.contains(
         "\n## Namespaces\n\nA namespace is not a tool. Call `search({ namespace })` to find its tools.\n- orders // Purchases and shipments\n  - tools.orders.lookup({\n    /** Order id */\n    id: string,\n  }): Promise<{\n    id: string,\n    status: string,\n  }> // Look up an order by ID\n- viz"
     ), "{text}");
@@ -556,11 +583,11 @@ async fn a_failed_call_is_named_with_what_already_ran() {
     };
     let failed = run("await tools.send(\"first\"); await tools.echo({ text: \"\" })").await;
     assert!(
-        failed.ends_with("\n\nFailed call: echo({\"text\":\"\"})\n\nTool calls that already ran; a failed script doesn't undo them:\n- send({\"text\":\"first\"})"),
+        failed.ends_with("\n\nFailed call: echo({\"text\":\"\"})\n\nThe following tool calls already ran before the script failed:\n- send({\"text\":\"first\"})"),
         "{failed}"
     );
     let thrown = run("await tools.send(\"first\"); null.x").await;
-    assert!(thrown.ends_with("\n\nTool calls that already ran; a failed script doesn't undo them:\n- send({\"text\":\"first\"})"), "{thrown}");
+    assert!(thrown.ends_with("\n\nThe following tool calls already ran before the script failed:\n- send({\"text\":\"first\"})"), "{thrown}");
     // A lone call needs no pointing out, and a call that failed first leaves nothing that ran.
     let lone = run("await tools.echo({ text: \"\" })").await;
     assert!(!lone.contains("Failed call") && !lone.contains("already ran"), "{lone}");
@@ -573,7 +600,7 @@ async fn a_failed_call_is_named_with_what_already_ran() {
     // A program error is not a tool failure, but what ran is listed all the same.
     let boom = run("await tools.send(\"a\"); await tools.send(\"b\"); throw new Error(\"boom\")").await;
     assert!(!boom.contains("Failed call"), "{boom}");
-    assert!(boom.ends_with("already ran; a failed script doesn't undo them:\n- send({\"text\":\"a\"})\n- send({\"text\":\"b\"})"), "{boom}");
+    assert!(boom.ends_with("already ran before the script failed:\n- send({\"text\":\"a\"})\n- send({\"text\":\"b\"})"), "{boom}");
     // The latest ten are listed, each cut to 150 characters of input.
     let many = run("for (let i = 0; i < 12; i++) await tools.send(String(i)); await tools.send(\"y\".repeat(200)); null.x").await;
     let listed: Vec<&str> = many.split("doesn't undo them:\n").nth(1).unwrap().lines().collect();
@@ -744,8 +771,21 @@ async fn binds_input_blocks_as_raw_strings_and_keeps_the_programs_line_numbers()
         run(vec!["// @input: x <<'EOF'", "1", "EOF", "const after = `", "EOF", "`", "return inputs.x + after"]).await,
         "1\nEOF\n"
     );
-    // After program code, an opener without a closing line is a plain comment.
-    assert_eq!(run(vec!["const x = 1", "// @input: note <<'EOF'", "return x"]).await, "1");
+    // An opener without a closing line is an error after program code too (2.7.0, #76528; a plain comment until
+    // then), with a hint when a commented copy of the tag follows; inside a multi-line template literal or a block
+    // comment it is plain text.
+    assert_eq!(
+        run(vec!["const x = 1", "// @input: note <<'EOF'", "return x"]).await,
+        "SyntaxError: input block \"note\" has no closing EOF line\n    at <program>:2:1"
+    );
+    assert_eq!(
+        run(vec!["// @input: note <<'EOF'", "a", "// EOF", "return inputs.note"]).await,
+        "SyntaxError: input block \"note\" has no closing EOF line (line 3 is a comment; close with a line of just EOF, not a comment)\n    at <program>:1:1"
+    );
+    assert_eq!(run(vec!["const s = `", "// @input: note <<'EOF'", "`", "return s"]).await, "\n// @input: note <<'EOF'\n");
+    assert_eq!(run(vec!["/*", "// @input: note <<'EOF'", "*/", "return typeof inputs"]).await, "undefined");
+    // A closing line may end in spaces or tabs.
+    assert_eq!(run(vec!["// @input: body <<'END'", "hello", "END  \t", "return inputs.body"]).await, "hello");
     assert_eq!(run(vec!["// @input: note <<'EOF'", "a"]).await, "SyntaxError: input block \"note\" has no closing EOF line\n    at <program>:1:1");
     assert_eq!(
         run(vec!["// @input: a <<'X'", "1", "X", "// @input: a <<'Y'", "2", "Y", "return inputs.a"]).await,
@@ -759,6 +799,34 @@ async fn binds_input_blocks_as_raw_strings_and_keeps_the_programs_line_numbers()
     );
     // Without blocks there is no `inputs`.
     assert_eq!(run(vec!["return typeof inputs"]).await, "undefined");
+}
+
+// tool-execute.test.ts (2.7.0, #76531) "hints when a script reads inputs without defining an input block in that
+// call" (the REPL half is in `codemode_repl_session.rs`).
+#[tokio::test]
+async fn hints_when_a_script_reads_inputs_without_an_input_block() {
+    let hint = "No // @input: block was defined in this call; input blocks do not carry over between calls.";
+    let snapshot = Registry::new().snapshot(&[]);
+    let run = |code: &'static str| {
+        let snapshot = snapshot.clone();
+        async move {
+            let result = codemode::execute(&snapshot, json!({ "code": code }), context(Arc::default())).await.unwrap();
+            let output = result.output.unwrap();
+            assert_eq!(output["error"], json!(true), "{code}");
+            output["output"].as_str().unwrap().to_string()
+        }
+    };
+    let missing = run("return inputs.foo").await;
+    assert_eq!(
+        missing,
+        format!("ReferenceError: Unknown identifier 'inputs'.\n    at <program>:1:8\n{}", oc_codemode::execute_tool::MISSING_INPUTS_HINT)
+    );
+    assert!(missing.contains(hint));
+    // The first line decides, so a script's own error of that name gets the hint as well (as the 2.7.0 binary does).
+    assert!(run("throw new ReferenceError(\"Unknown identifier 'inputs'.\")").await.ends_with(oc_codemode::execute_tool::MISSING_INPUTS_HINT));
+    assert!(!run("return other.foo").await.contains(hint));
+    assert!(!run("// @input: note <<'END'\nhi\nEND\nthrow new ReferenceError(\"Unknown identifier 'inputs'.\")").await.contains(hint));
+    assert!(!run("throw new Error(\"ReferenceError: Unknown identifier 'inputs'.\")").await.contains(hint));
 }
 
 /// A Code Mode tool for the 2.5.1 row tests: `slow` never settles, `fail` fails, `publish` returns metadata with

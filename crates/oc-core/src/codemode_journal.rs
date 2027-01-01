@@ -95,6 +95,8 @@ pub struct Journal {
     pub stop: CancellationToken,
     /// A REPL cell's: the digest of the saved REPL state it started from; none while it can't be saved.
     pub base: Mutex<Option<String>>,
+    /// The run answers from a recording saved before a restart ([`Journal::resume`]).
+    resumed: bool,
 }
 
 /// A short digest of a value, to tell a re-run's call from the recorded one.
@@ -108,13 +110,18 @@ pub fn digest(value: &Value) -> String {
 impl Journal {
     /// A journal for a fresh run.
     pub fn new() -> Arc<Journal> {
-        Arc::new(Journal { recorder: Recorder::new(), state: Mutex::new(State::default()), stop: CancellationToken::new(), base: Mutex::new(None) })
+        Arc::new(Journal { recorder: Recorder::new(), state: Mutex::new(State::default()), stop: CancellationToken::new(), base: Mutex::new(None), resumed: false })
     }
 
     /// A journal that answers from `saved` first.
     pub fn resume(saved: Saved) -> Arc<Journal> {
         let state = State { replay: saved.entries, replay_before: saved.before, ..Default::default() };
-        Arc::new(Journal { recorder: Recorder::replaying(saved.trace), state: Mutex::new(state), stop: CancellationToken::new(), base: Mutex::new(None) })
+        Arc::new(Journal { recorder: Recorder::replaying(saved.trace), state: Mutex::new(state), stop: CancellationToken::new(), base: Mutex::new(None), resumed: true })
+    }
+
+    /// Whether this journal was made by [`Journal::resume`]: the run is a re-run of one saved before a restart.
+    pub fn resumed(&self) -> bool {
+        self.resumed
     }
 
     /// Begins call `kind` named `name` with input digest `digest`; `idempotent` says it may run again after a save.

@@ -1,4 +1,4 @@
-// Regenerates crates/oc-codemode/tests/fixtures/catalog-golden.json from upstream core (last run: 2.6.4):
+// Regenerates crates/oc-codemode/tests/fixtures/catalog-golden.json from upstream core (last run: 2.7.0):
 //   bun gen-catalog-golden.ts <opencode checkout> <golden> <out>
 // <golden> is the current file, whose base inventories and stored summaries (catalogs a session stored before blocks,
 // from 2.4.6) it keeps. Catalogs, renders, update texts and the legacy decodes come from

@@ -183,7 +183,7 @@ pub fn is_audio_video(mime: &str) -> bool {
     AUDIO_VIDEO.contains(&mime)
 }
 
-/// `Mime.isTextual`: text the model can read as-is (shared by webfetch and MCP results).
+/// `Mime.isTextual`: text the model can read as-is (MCP results; until 2.7.0 the webfetch tool too).
 pub fn is_textual(mime: &str) -> bool {
     mime.is_empty()
         || mime.starts_with("text/")

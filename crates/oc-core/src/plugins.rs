@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 116] = [
+pub const BUILTIN_PLUGINS: [&str; 115] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -145,7 +145,6 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
     // 2.4.3: `agent()` and `llm()` in Code Mode (`codemode_agents`); nothing without its flag.
     "opencode.tool.codemode-agents",
     "opencode.tool.todo",
-    "opencode.tool.webfetch",
     "opencode.tool.websearch",
     "opencode.tool.write",
     "opencode.warming",
@@ -179,7 +178,7 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 94;
+const POST_START: usize = 93;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -293,7 +292,6 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
         "skill" => "opencode.tool.skill",
         "subagent" => "opencode.tool.subagent",
         "todowrite" => "opencode.tool.todo",
-        "webfetch" => "opencode.tool.webfetch",
         "websearch" => "opencode.tool.websearch",
         "write" => "opencode.tool.write",
         _ if tool.options().namespace.as_deref() == Some(crate::automation::tools::NAMESPACE) => crate::automation::PLUGIN_ID,
@@ -1734,7 +1732,7 @@ impl Plugins {
 
     /// Agents: built-in (`opencode.agent`, `opencode.plan`) → plugins → configuration and browser.
     pub async fn agents(&self, location: &Location, home: &Path) -> crate::agent::Agents {
-        let mut builtin = crate::agent::Agents::builtin_with(home, crate::runner::full_codemode(&location.entries));
+        let mut builtin = crate::agent::Agents::builtin(home);
         // Built-in plugins removed by configuration (`-opencode.agent`, `-opencode.plan`).
         if !self.builtin_enabled(&location.key, "opencode.agent") {
             builtin.items.retain(|id, _| id == "plan");

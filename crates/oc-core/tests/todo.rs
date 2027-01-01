@@ -51,16 +51,17 @@ async fn todowrite_is_absent_unless_experimental_todo_is_enabled() {
         let names: Vec<String> = registry.list().into_iter().map(|(id, _)| id).collect();
         assert_eq!(names.iter().any(|n| n == "todowrite"), expected, "{name}: {names:?}");
         if expected {
-            // Registered between `subagent` and `webfetch`, on the native list.
+            // Registered between `subagent` and `websearch`, on the native list (2.7.0 removed `webfetch`, which
+            // came between).
             let at = names.iter().position(|n| n == "todowrite").unwrap();
-            assert_eq!((names[at - 1].as_str(), names[at + 1].as_str()), ("subagent", "webfetch"));
+            assert_eq!((names[at - 1].as_str(), names[at + 1].as_str()), ("subagent", "websearch"));
             let snapshot = registry.snapshot(&[]);
             assert!(snapshot.direct_tool("todowrite").is_some() && snapshot.codemode_tool("todowrite").is_none());
         }
     }
     let ids = oc_core::plugins::internal_plugins();
     let at = ids.pre.iter().position(|id| id == "opencode.tool.todo").expect("opencode.tool.todo is a pre plugin");
-    assert_eq!((ids.pre[at - 1].as_str(), ids.pre[at + 1].as_str()), ("opencode.tool.codemode-agents", "opencode.tool.webfetch"));
+    assert_eq!((ids.pre[at - 1].as_str(), ids.pre[at + 1].as_str()), ("opencode.tool.codemode-agents", "opencode.tool.websearch"));
 }
 
 struct NoStore;

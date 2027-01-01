@@ -1,7 +1,8 @@
 //! The Code Mode catalog as blocks (2.6.4, #68798): builds, renders, updates and the decoding of catalogs stored
-//! before blocks, against goldens produced by upstream core 2.6.4 (`packages/core/src/codemode/{catalog,
-//! instructions}.ts`), regenerated with
-//! `bun tests/recorder/gen-catalog-golden.ts <opencode-2.6.4> tests/fixtures/catalog-golden.json <out>`, and the
+//! before blocks, against goldens produced by upstream core 2.7.0 (`packages/core/src/codemode/{catalog,
+//! instructions}.ts`; against 2.6.4's they differ only by the header's second paragraph and the `## Runtime API`
+//! title), regenerated with
+//! `bun tests/recorder/gen-catalog-golden.ts <opencode-2.7.0> tests/fixtures/catalog-golden.json <out>`, and the
 //! tests of upstream's `catalog.test.ts`, its seeded property test included.
 
 use std::collections::BTreeMap;
@@ -186,7 +187,7 @@ fn lists_signatures_other_tools_and_namespaces() {
     assert_eq!(
         listing(&text),
         [
-            "## Tools",
+            "## Runtime API",
             "",
             "- tools.read({",
             "  id: string,",
@@ -237,7 +238,7 @@ fn lists_other_tools_up_to_a_budget() {
     let lines: Vec<&str> = listing(&text).split('\n').collect();
     assert_eq!(
         lines[..4],
-        ["## Tools", "", "Other tools (look up the signature with `search(...)` before calling):", "- tools.plugin_0000 // Plugin."]
+        ["## Runtime API", "", "Other tools (look up the signature with `search(...)` before calling):", "- tools.plugin_0000 // Plugin."]
     );
     assert_eq!(*lines.last().unwrap(), "More tools aren't listed here: find them with `search(...)`.");
     // About 2,000 tokens of lines, at 4 characters a token.
@@ -316,7 +317,7 @@ fn reads_a_catalog_stored_before_blocks() {
     assert_eq!(
         listing(&render(&Catalog::decode(&legacy).unwrap())),
         [
-            "## Tools",
+            "## Runtime API",
             "",
             "- tools.read({",
             "  path: string,",

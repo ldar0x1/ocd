@@ -28,10 +28,11 @@ pub fn execute_definition(snapshot: &Snapshot) -> Option<ToolDefinition> {
         return None;
     }
     Some(
-        // Full Code Mode (2.4.5) describes its file APIs and takes `timeout` and `background`.
+        // Full Code Mode (2.4.5) describes its file APIs and takes `timeout` and `background`; without `fetch` the
+        // description says HTTP is denied (2.7.0).
         ToolDefinition::new(
             execute_tool::NAME,
-            execute_tool::description_for(snapshot.full, snapshot.repl),
+            execute_tool::description_for(snapshot.full, snapshot.repl, snapshot.fetch),
             execute_tool::input_schema_for(snapshot.full),
         )
             .with_freeform(Some(oc_schema::Freeform::text().with_field("code")))
@@ -296,7 +297,7 @@ fn journaled_checks(checks: FetchChecks, journal: &Arc<crate::codemode_journal::
     (authorize, redirect, api)
 }
 
-/// `codemode/fetch.ts`: the same rules as the webfetch tool, so a URL denied there is denied here; "Allow always"
+/// `codemode/fetch.ts`: the `webfetch` rules (the permission outlived the tool 2.7.0 removed, #75741); "Allow always"
 /// saves the URL's site (2.4.3, #66000). A correction reaches the program as the error's message; a decline ends the
 /// execution like a declined tool call.
 fn fetch_authorize(ctx: ToolContext, stop: Stopper) -> oc_codemode::web::Authorize {
@@ -346,7 +347,7 @@ fn fetch_assert(
     })
 }
 
-/// Redirects are followed by `fetch` so each new URL meets the same deny rules as the webfetch tool's hops
+/// Redirects are followed by `fetch` so each new URL meets the `webfetch` deny rules
 /// (`assertNotDenied`, which never asks), with the original call's method and the URL it redirected from.
 fn fetch_redirect_check(ctx: ToolContext) -> oc_codemode::web::CheckRedirect {
     Arc::new(move |next: String, args: Vec<HostValue>, from: String| {
@@ -988,12 +989,18 @@ pub async fn execute_run(
     }
     let _unnest = Unnest(host.clone());
     let repl = repl.filter(|_| snapshot.full && snapshot.repl);
+    // Whether this call defined an input block (`hasInputs`, 2.7.0 #76531): without one, a script that fails on
+    // reading `inputs` is told that blocks don't carry over. A run resumed after a restart counts as having one, as
+    // upstream's restored runs do.
+    let mut has_inputs = true;
+    let resumed = journal.as_ref().is_some_and(|journal| journal.resumed());
     let result = if let Some(repl) = repl {
         // The REPL (2.4.6): the input blocks are taken out, and the rest runs as a cell of the session's interpreter,
         // whose parse failure is explained as a program's is.
         match oc_codemode::input_blocks::parse(&code) {
             Err(error) => oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
             Ok(parsed) => {
+                has_inputs = resumed || parsed.inputs.is_some();
                 let extensions =
                     extensions(Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()), journal.as_ref());
                 let runtime = crate::codemode_repl::Runtime::new(entries(snapshot), ExecutionLimits::default(), host.clone(), extensions);
@@ -1041,6 +1048,7 @@ pub async fn execute_run(
         match oc_codemode::input_blocks::prepare(&code) {
         Err(error) => oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
         Ok(prepared) => {
+            has_inputs = resumed || prepared.inputs.is_some();
             let runtime = runtime.with_bindings(program_bindings(&ctx.session_id, prepared.inputs_value(), Vec::new()));
             let result = run_prepared(&runtime, &prepared.code, &cancel, &stop, &host).await;
             // However the script ends, its workers close and the agents it still waited on stop.
@@ -1060,7 +1068,7 @@ pub async fn execute_run(
     let mut collected = std::mem::take(&mut *files.lock().unwrap());
     collected.sort_by_key(|c| c.index);
     let files: Vec<ExecuteFile> = collected.into_iter().flat_map(|c| c.files).collect();
-    let value = execute_tool::output(&result, tool_calls.clone(), files);
+    let value = execute_tool::output_for(&result, tool_calls.clone(), files, has_inputs);
     let mut content = vec![ToolContent::Text { text: value.output.clone() }];
     for file in &value.files {
         content.push(ToolContent::File {
@@ -1250,7 +1258,7 @@ impl Tool for ExecuteTool {
         execute_definition(&self.0).unwrap_or_else(|| {
             ToolDefinition::new(
                 execute_tool::NAME,
-                execute_tool::description_for(self.0.full, self.0.repl),
+                execute_tool::description_for(self.0.full, self.0.repl, self.0.fetch),
                 execute_tool::input_schema_for(self.0.full),
             )
         })

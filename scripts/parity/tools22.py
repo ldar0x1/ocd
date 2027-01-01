@@ -1,31 +1,12 @@
-"""opencode 2.2 tool changes: webfetch follows redirects itself and checks each target, patch self-moves and chained
-hunks, subagents refuse image models by type, and custom commands keep a literal `$0`."""
+"""opencode 2.2 tool changes: patch self-moves and chained hunks, subagents refuse image models by type, and custom
+commands keep a literal `$0`. (`tools22_webfetch_redirects` was retired when 2.7.0 removed the `webfetch` tool;
+`webfetch270_fetch` follows the same redirects with `fetch()`.)"""
 import json
 import os
 import sys
 
 from parity.loop import run_prompt
 from parity.registry import scenario
-
-
-@scenario("tools22")
-def tools22_webfetch_redirects(ctx):
-    """webfetch follows a redirect chain, stops at a target the rules deny, and refuses a non-HTTP target."""
-    base = f"http://127.0.0.1:{ctx.mock.port}"
-    ctx.mock.routes["/r1"] = (302, "", {"location": "/r2"})
-    ctx.mock.routes["/r2"] = (301, "", {"location": f"{base}/page"})
-    ctx.mock.routes["/page"] = (200, "fetched page\n")
-    ctx.mock.routes["/to-secret"] = (307, "", {"location": "/secret"})
-    ctx.mock.routes["/secret"] = (200, "secret\n")
-    ctx.mock.routes["/to-file"] = (308, "", {"location": "file:///etc/hostname"})
-    permission = {"webfetch": {"*": "allow", f"{base}/secret": "deny"}}
-    run_prompt(ctx, [
-        {"tools": [{"name": "webfetch", "args": {"url": f"{base}/r1", "format": "text"}, "id": "call_chain"}]},
-        {"tools": [{"name": "webfetch", "args": {"url": f"{base}/to-secret", "format": "text"}, "id": "call_deny"}]},
-        {"tools": [{"name": "webfetch", "args": {"url": f"{base}/to-file", "format": "text"}, "id": "call_file"}]},
-        {"text": "Done."},
-    ], text="fetch them", config_extra={"permission": permission})
-    ctx.rec("fetched", [r["path"] for r in ctx.mock.requests if r["kind"] == "GET"])
 
 
 def gpt_provider(port, models):
