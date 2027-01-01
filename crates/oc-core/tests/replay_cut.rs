@@ -353,3 +353,42 @@ fn replays_tools_migrated_from_v1_which_never_recorded_when_they_ran() {
         ]
     );
 }
+
+/// A hosted tool's result marked as JSON goes back as JSON; the mark itself never leaves, and without it the text stays
+/// text.
+#[test]
+fn replays_a_marked_hosted_result_as_json() {
+    let tool = |id: &str, text: &str, native: Value| {
+        json!({"type": "tool", "id": id, "name": "web_search", "executed": true, "native": native,
+            "state": {"status": "completed", "input": {}, "content": [{"type": "text", "text": text}]},
+            "time": {"created": 1, "completed": 1, "ran": 1}})
+    };
+    let message = assistant(
+        "msg_hosted",
+        "model",
+        json!([
+            tool("json", "{\"found\":true}", json!({"itemId": "i", "$opencodeJsonResult": true})),
+            tool("string", "\"now\"", json!({"$opencodeJsonResult": true})),
+            tool("text", "{\"found\":true}", json!({"itemId": "t"})),
+        ]),
+        Some("stop"),
+        None,
+    );
+    let out = lower(&[message], "model");
+    let results: Vec<_> = out[0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["type"] == "tool-result")
+        .map(|p| (p["result"].clone(), p.get("providerMetadata").cloned()))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (json!({"type": "json", "value": {"found": true}}), Some(json!({"provider": {"itemId": "i"}}))),
+            (json!({"type": "json", "value": "now"}), None),
+            (json!({"type": "text", "value": "{\"found\":true}"}), Some(json!({"provider": {"itemId": "t"}}))),
+        ]
+    );
+    assert!(!serde_json::to_string(&out).unwrap().contains("$opencodeJsonResult"));
+}

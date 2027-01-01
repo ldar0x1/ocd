@@ -241,7 +241,7 @@ function nativeSettings(settings: Record<string, unknown>) {
 function requestSettings(settings: Record<string, unknown> | undefined) {
   if (settings === undefined) return undefined
   // These configure the SDK provider when it is created, not each request.
-  const drop = ["accessToken", "apiKey", "authToken", "baseURL", "fetch"]
+  const drop = ["accessToken", "apiKey", "authToken", "gatewayApiKey", "baseURL", "fetch", "queryParams"]
   const result = Object.fromEntries(Object.entries(nativeSettings(settings)).filter(([key]) => !drop.includes(key)))
   return Object.keys(result).length === 0 ? undefined : result
 }
@@ -282,12 +282,14 @@ function identityBearer(input: any, init: any, authorization: string | undefined
   }
 }
 
-function prepareOptions(model: any, pkg: string, bearer?: () => string | undefined) {
+// `omit` names the provider's connection settings that another provider's package must not get
+// (`foreignConnectionKeys`, 2.7.0); Rust works them out.
+function prepareOptions(model: any, pkg: string, omit: readonly string[], bearer?: () => string | undefined) {
   const projected = mapBodyToProviderOptions(model, pkg)
   const settings = model.settings ?? {}
   const options: Record<string, any> = {
     name: model.canonical ?? model.providerID,
-    ...nativeSettings(settings),
+    ...Object.fromEntries(Object.entries(nativeSettings(settings)).filter(([key]) => !omit.includes(key))),
     headers: model.headers,
     body: projected.body,
   }
@@ -448,7 +450,8 @@ export class AISDKService {
   }
 
   /** `AISDK.language(model)`. */
-  async language(requested: any) {
+  async language(input: any) {
+    const { $omit: omit = [], ...requested } = input
     // An identity's token renews often. One model serves all of them, and its transport sends the latest.
     const authorization: [string, string] | undefined =
       requested.settings?.apiKey === IDENTITY_KEY
@@ -479,7 +482,7 @@ export class AISDKService {
     if (typeof model.package !== "string" || !model.package.startsWith(AISDK_PREFIX))
       throw new InitError(new Error(`Unsupported package ${model.package}`))
     const pkg = packageName(model.package)
-    const options = prepareOptions(model, pkg, () => this.bearers.get(key))
+    const options = prepareOptions(model, pkg, omit, () => this.bearers.get(key))
     const sdkKey = this.cacheKey({
       providerID: model.providerID,
       canonical: model.canonical,

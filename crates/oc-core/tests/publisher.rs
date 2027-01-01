@@ -222,3 +222,46 @@ async fn a_failed_subagent_call_names_its_child() {
         assert_eq!(failed.data["error"], serde_json::json!({ "type": kind, "message": expected }));
     }
 }
+
+/// session-runner-tool-events.test.ts "provider-executed JSON success encodes canonical JSON once and marks native for
+/// replay": the stored text is JSON, a string in quotes, and a text result carries no mark (2.7.0's AI SDK strings).
+#[tokio::test]
+async fn a_hosted_json_result_is_marked_for_replay() {
+    use oc_ai::types::ToolResultValue;
+    use serde_json::json;
+    let (bus, session, publisher, _dir) = setup().await;
+    let native = json!({"p": {"itemId": "ws_1"}}).as_object().cloned();
+    for (id, result, native) in [
+        ("ws_1", ToolResultValue::Json(json!({"type": "web_search_call", "id": "ws_1"})), native),
+        ("str_1", ToolResultValue::Json(json!("2026-12-12T00:00:00Z")), None),
+        ("text_1", ToolResultValue::text("plain"), None),
+    ] {
+        let call = json!({"type": "tool-call", "id": id, "name": "web_search", "input": {}, "providerExecuted": true});
+        publisher.publish(&serde_json::from_value(call).unwrap()).await.unwrap();
+        let mut event = json!({"type": "tool-result", "id": id, "name": "web_search", "result": result, "providerExecuted": true});
+        if let Some(native) = native {
+            event["providerMetadata"] = json!(native);
+        }
+        publisher.publish(&serde_json::from_value(event).unwrap()).await.unwrap();
+    }
+    let tools: Vec<_> = bus
+        .db()
+        .session_messages(&session)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, m)| if let Message::Assistant(a) = m { Some(a.content) } else { None })
+        .flatten()
+        .map(|part| {
+            let part = serde_json::to_value(part).unwrap();
+            (part["state"]["content"][0]["text"].clone(), part.get("native").cloned())
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            (json!("{\"type\":\"web_search_call\",\"id\":\"ws_1\"}"), Some(json!({"itemId": "ws_1", "$opencodeJsonResult": true}))),
+            (json!("\"2026-12-12T00:00:00Z\""), Some(json!({"$opencodeJsonResult": true}))),
+            (json!("plain"), None),
+        ]
+    );
+}

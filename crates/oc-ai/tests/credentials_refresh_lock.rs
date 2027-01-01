@@ -161,11 +161,18 @@ async fn bounds_a_stuck_refresh_and_allows_a_later_attempt() {
     let (store, a, _) = locations(&method);
     expiring(&store).await;
     *method.stuck.lock() = true;
-    a.set_refresh_timeout(Duration::from_millis(100));
+    a.set_refresh_timeouts(Duration::from_millis(100), Duration::from_secs(3));
     let connection = a.active("openai").await.unwrap().unwrap();
     let error = a.resolve(&connection).await.unwrap_err();
     assert_eq!(error, IntegrationError::Authorization("Operation timed out after '100ms'".into()));
     *method.stuck.lock() = false;
+    method.entered.notified().await;
+    a.set_refresh_timeouts(Duration::from_secs(60), Duration::from_secs(60));
+    // The stuck refresh keeps the lock until its own limit, so a late rotated token is not lost (2.7.0): a caller
+    // until then shares its failure.
+    let held = a.resolve(&connection).await.unwrap_err();
+    assert_eq!(held, IntegrationError::Authorization("Operation timed out after '3s'".into()));
+    assert_eq!(method.calls.load(Ordering::SeqCst), 1);
     let later = {
         let (a, connection) = (a.clone(), connection.clone());
         tokio::spawn(async move { a.resolve(&connection).await })
@@ -173,6 +180,26 @@ async fn bounds_a_stuck_refresh_and_allows_a_later_attempt() {
     method.entered.notified().await;
     method.release.notify_one();
     assert_eq!(later.await.unwrap().unwrap().unwrap().as_oauth().unwrap().access, "new-access");
+}
+
+/// `credential-refresh.test.ts` "saves a refresh that answers after the caller gave up" (2.7.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saves_a_refresh_that_answers_after_the_caller_gave_up() {
+    let method = Gated::new();
+    let (store, a, b) = locations(&method);
+    let id = expiring(&store).await;
+    a.set_refresh_timeouts(Duration::from_millis(50), Duration::from_secs(300));
+    let connection = a.active("openai").await.unwrap().unwrap();
+    let error = a.resolve(&connection).await.unwrap_err();
+    assert_eq!(error, IntegrationError::Authorization("Operation timed out after '50ms'".into()));
+    method.entered.notified().await;
+    assert_eq!(store.get(&id).await.unwrap().unwrap().value.as_oauth().unwrap().access, "old-access");
+    // The next caller gets the running refresh's result instead of refreshing the replaced token.
+    method.release.notify_one();
+    let value = b.resolve(&connection).await.unwrap().unwrap();
+    assert_eq!(value.as_oauth().unwrap().access, "new-access");
+    assert_eq!(method.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.get(&id).await.unwrap().unwrap().value, value);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

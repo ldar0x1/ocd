@@ -1,5 +1,6 @@
 //! Catalog model → runtime [`LanguageModel`] (`packages/core/src/model-resolver.ts`).
 
+use super::inherit::foreign_connection_keys;
 use super::registry::Catalog;
 use super::types::{
     headers_to_object, is_aisdk, merge_headers, merge_overlay, model_settings, native_settings, omit, package_name,
@@ -127,6 +128,10 @@ pub struct IdentityAuth {
     pub replaces_key: bool,
 }
 
+/// `Provider.CREDENTIAL_KEYS`: settings that carry a credential; a package gets its credential separately (2.7.0 adds
+/// `gatewayApiKey`).
+pub const CREDENTIAL_KEYS: &[&str] = &["accessToken", "apiKey", "authToken", "gatewayApiKey"];
+
 /// `AISDK.IDENTITY_KEY`: AI SDK packages require a key, so a provider that sends an identity's token gets this
 /// placeholder, which the sidecar's transport removes before the request leaves.
 pub const IDENTITY_KEY: &str = "opencode-identity-bearer";
@@ -144,8 +149,8 @@ fn apply_identity(runtime_info: &mut ModelInfo, options: &ResolveOptions) {
     runtime_info.headers = identity.headers.clone();
     if identity.replaces_key {
         let settings = runtime_info.settings.get_or_insert_with(Object::new);
-        for key in ["apiKey", "authToken", "accessToken"] {
-            settings.shift_remove(key);
+        for key in CREDENTIAL_KEYS {
+            settings.shift_remove(*key);
         }
         let key = if is_aisdk(runtime_info.package.as_deref()) { Value::String(IDENTITY_KEY.into()) } else { Value::Bool(false) };
         settings.insert("apiKey".into(), key);
@@ -362,20 +367,6 @@ pub fn native_credential_settings(provider_id: &str, specifier: &str, credential
     }
 }
 
-/// `CONNECTION_SETTINGS`: settings a provider's plugin sets or reads for the whole provider, which only its own
-/// package paths take. Its models on other packages (Azure's Claude models on anthropic-compatible) would send them
-/// as provider options. A provider declared with `canonical` copies its canonical provider's settings, so it takes
-/// the same exclusions (2.6.7, #74596).
-fn foreign_connection_keys(provider_id: &str, specifier: &str) -> &'static [&'static str] {
-    let (package, keys): (&str, &'static [&'static str]) = match provider_id {
-        "azure" => ("@opencode/ai/providers/azure", &["resourceName", "apiVersion", "useDeploymentBasedUrls"]),
-        "google-vertex" => ("@opencode/ai/providers/google-vertex", &["project", "location"]),
-        "cloudflare-workers-ai" => ("@opencode/ai/providers/cloudflare-workers-ai", &["accountId"]),
-        _ => return &[],
-    };
-    if specifier.starts_with(package) { &[] } else { keys }
-}
-
 /// `fromCatalogModel`: build the runtime model for an effective catalog model (provider settings merged).
 pub fn from_catalog_model(
     model: &ModelInfo,
@@ -445,9 +436,9 @@ pub fn from_catalog_model(
     // AI SDK-only settings, connection settings for another package of the provider, and credential keys never
     // reach the package (2.6.4, #68623 and #69891).
     let mut dropped: Vec<&str> = super::native_options::SDK_SETTINGS.to_vec();
-    dropped.extend_from_slice(foreign_connection_keys(resolved.canonical.as_deref().unwrap_or(&resolved.provider_id), &specifier));
+    dropped.extend(foreign_connection_keys(resolved.canonical.as_deref().unwrap_or(&resolved.provider_id), &specifier));
     if credential.is_some() {
-        dropped.extend_from_slice(&["accessToken", "apiKey", "authToken"]);
+        dropped.extend_from_slice(CREDENTIAL_KEYS);
     }
     let mut settings = omit(&mapped, &dropped);
     if let Some(canonical) = &resolved.canonical {
@@ -596,52 +587,41 @@ fn default_encoding(
 
 /// `hasConfiguredAuth`.
 pub fn has_configured_auth(model: &ModelInfo) -> bool {
-    ["apiKey", "gatewayApiKey", "authToken", "accessToken"].iter().any(|key| {
+    CREDENTIAL_KEYS.iter().any(|key| {
         model.settings.as_ref().and_then(|s| s.get(*key)).and_then(Value::as_str).map(|v| !v.is_empty()).unwrap_or(false)
     })
 }
 
-/// `usesAPIKeyAuth`: packages whose auth is a plain API key (keyless when explicitly enabled).
+/// `KEYLESS_ALLOWLIST`: besides OpenAI's, Azure's and the OpenAI-compatible packages, the entrypoints that run without a
+/// key.
+const KEYLESS: &[&str] = &[
+    "anthropic",
+    "anthropic-compatible",
+    "baseten",
+    "cerebras",
+    "cloudflare-ai-gateway",
+    "cloudflare-workers-ai",
+    "deepinfra",
+    "deepseek",
+    "fireworks",
+    "google",
+    "google/interactions",
+    "groq",
+    "mistral",
+    "openrouter",
+    "togetherai",
+    "vercel-ai-gateway",
+    "xai",
+];
+
+/// `usesAPIKeyAuth`: bundled packages whose auth is a plain API key (keyless when explicitly enabled). Every OpenAI,
+/// Azure and, since 2.7.0, OpenAI-compatible entrypoint; AI SDK packages read their own environment, so they keep their
+/// settings.
 pub fn uses_api_key_auth(package: Option<&str>) -> bool {
-    let Some(package) = package else { return false };
-    let name = package_name(package);
-    matches!(
-        name.as_str(),
-        "@ai-sdk/openai"
-            | "@ai-sdk/anthropic"
-            | "@ai-sdk/cerebras"
-            | "@ai-sdk/deepinfra"
-            | "@ai-sdk/openai-compatible"
-            | "@ai-sdk/google"
-            | "@ai-sdk/groq"
-            | "@ai-sdk/mistral"
-            | "@ai-sdk/togetherai"
-            | "@ai-sdk/xai"
-            | "@openrouter/ai-sdk-provider"
-            | "@ai-sdk/azure"
-            | "@opencode/ai/providers/openai"
-            | "@opencode/ai/providers/anthropic"
-            | "@opencode/ai/providers/anthropic-compatible"
-            | "@opencode/ai/providers/baseten"
-            | "@opencode/ai/providers/cerebras"
-            | "@opencode/ai/providers/cloudflare-ai-gateway"
-            | "@opencode/ai/providers/cloudflare-workers-ai"
-            | "@opencode/ai/providers/deepinfra"
-            | "@opencode/ai/providers/deepseek"
-            | "@opencode/ai/providers/fireworks"
-            | "@opencode/ai/providers/openai-compatible"
-            | "@opencode/ai/providers/openai-compatible/decisions"
-            | "@opencode/ai/providers/google"
-            | "@opencode/ai/providers/google/interactions"
-            | "@opencode/ai/providers/groq"
-            | "@opencode/ai/providers/mistral"
-            | "@opencode/ai/providers/togetherai"
-            | "@opencode/ai/providers/vercel-ai-gateway"
-            | "@opencode/ai/providers/xai"
-            | "@opencode/ai/providers/openrouter"
-            | "@opencode/ai/providers/azure"
-    ) || name.starts_with("@opencode/ai/providers/openai/")
-        || name.starts_with("@opencode/ai/providers/azure/")
+    let Some(name) = package.map(package_name) else { return false };
+    let Some(provider) = super::inherit::package_provider(&name) else { return false };
+    matches!(provider, "openai" | "azure" | "openai-compatible")
+        || name.strip_prefix("@opencode/ai/providers/").is_some_and(|path| KEYLESS.contains(&path))
 }
 
 impl Catalog {
@@ -757,9 +737,9 @@ pub fn from_catalog_media(
     // AI SDK-only settings, connection settings for another package of the provider, and credential keys never
     // reach the package (2.6.4, #68623 and #69891).
     let mut dropped: Vec<&str> = super::native_options::SDK_SETTINGS.to_vec();
-    dropped.extend_from_slice(foreign_connection_keys(resolved.canonical.as_deref().unwrap_or(&resolved.provider_id), &specifier));
+    dropped.extend(foreign_connection_keys(resolved.canonical.as_deref().unwrap_or(&resolved.provider_id), &specifier));
     if credential.is_some() {
-        dropped.extend_from_slice(&["accessToken", "apiKey", "authToken"]);
+        dropped.extend_from_slice(CREDENTIAL_KEYS);
     }
     let mut settings = omit(&mapped, &dropped);
     if let Some(canonical) = &resolved.canonical {

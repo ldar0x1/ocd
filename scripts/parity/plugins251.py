@@ -43,7 +43,7 @@ def _auto(ctx, sid, variant, label):
 
 
 def _auto_models(ctx):
-    rows = copilot.copilot_models(ctx, lambda rows: any(m["id"] == "auto" for m in rows))
+    rows = copilot.copilot_models(ctx, lambda rows: [m["id"] for m in rows] == ["auto"])
     ctx.rec("models", rows)
 
 

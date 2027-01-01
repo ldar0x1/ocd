@@ -37,6 +37,8 @@ struct Fake {
     refresh_delay_ms: u64,
     /// Never answers the `server/discover` probe, like a slow legacy server.
     hang_discover: bool,
+    /// Never answers a tool call, nor the notification that cancels it.
+    hang_calls: bool,
     /// Answers the `server/discover` probe with this HTTP status, like Spring AI's 500 for a method it lacks.
     discover_status: Option<u16>,
     /// Offers resources, and answers `resources/templates/list` with a 404 carrying JSON-RPC method-not-found.
@@ -59,6 +61,10 @@ async fn mcp_post(State(fake): State<Shared>, uri: Uri, headers: HeaderMap, body
     if method == "server/discover" && fake.lock().hang_discover {
         fake.lock().requests.push((uri.to_string(), headers.clone(), message.clone()));
         tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    if matches!(method.as_str(), "tools/call" | "notifications/cancelled") && fake.lock().hang_calls {
+        fake.lock().requests.push((uri.to_string(), headers.clone(), message.clone()));
+        tokio::time::sleep(Duration::from_secs(600)).await;
     }
     let mut fake = fake.lock();
     fake.requests.push((uri.to_string(), headers.clone(), message.clone()));
@@ -265,6 +271,28 @@ async fn load(manager: &McpManager, name: &str, config: ServerConfig) {
 
 fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(String::from)
+}
+
+/// A request that times out fails at once, as the SDK's does: the notification that cancels it is sent, but not waited
+/// for (it may itself be waiting, on a stuck server or a token refresh).
+#[tokio::test]
+async fn a_timed_out_request_does_not_wait_for_its_cancellation() {
+    let (fake, port) = start_fake(|fake| fake.hang_calls = true).await;
+    let manager = manager(None);
+    let mut config = remote(port, None);
+    if let ServerConfig::Remote(remote) = &mut config {
+        remote.timeout = Some(TimeoutConfig { startup: Some(60_000), catalog: None, execution: Some(300) });
+    }
+    load(&manager, "web", config).await;
+    let call = manager.call_tool("web", "hello", None, None);
+    let error = tokio::time::timeout(Duration::from_secs(120), call).await.expect("waited for the cancellation").unwrap_err();
+    assert!(error.to_string().ends_with("Request timed out"), "{error}");
+    let cancelled = || fake.lock().requests.iter().any(|(_, _, message)| message["method"] == "notifications/cancelled");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !cancelled() {
+        assert!(std::time::Instant::now() < deadline, "never told the server");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -607,6 +635,21 @@ async fn oauth_callback_state_mismatch() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(response.text().await.unwrap().contains("User said no"));
     assert_eq!(handle.wait().await.unwrap_err(), "User said no");
+
+    // "reports the error when error_description is empty" (2.7.0), from the browser and pasted.
+    for paste in [false, true] {
+        let handle = manager.auth_start("secure").await.unwrap();
+        let auth_url = url::Url::parse(&handle.url).unwrap();
+        let param = |name: &str| auth_url.query_pairs().find(|(k, _)| k == name).unwrap().1.into_owned();
+        let denied = format!("{}?state={}&error=access_denied&error_description=", param("redirect_uri"), param("state"));
+        if paste {
+            handle.submitter().submit(&denied).unwrap();
+        } else {
+            let html = reqwest::get(denied).await.unwrap().text().await.unwrap();
+            assert!(html.contains("Authorization cancelled"), "{html}");
+        }
+        assert_eq!(handle.wait().await.unwrap_err(), "access_denied");
+    }
     let _ = Method::GET;
     tokio::time::sleep(Duration::from_millis(10)).await;
     manager.shutdown().await;
@@ -800,6 +843,50 @@ async fn refresh_result_is_discarded_when_the_row_changed_meanwhile() {
     .unwrap()
     .unwrap();
     assert_eq!(result["refresh"], "r3");
+}
+
+/// `mcp/oauth.test.ts` "fails as temporarily unavailable when the token endpoint never answers" (2.7.0): the caller
+/// gives up, but the refresh runs on and its rotated token is saved for the next one.
+#[tokio::test]
+async fn a_refresh_that_answers_after_the_caller_gave_up_is_saved() {
+    use futures::FutureExt;
+    use oc_mcp::oauth::refresh::{Limits, RefreshError, refresh_credential, refresh_credential_within};
+    let store: Arc<dyn McpCredentialStore> = Arc::new(MemoryCredentialStore::default());
+    let id = store.create("mcp_late", "x", json!({"type": "oauth", "access": "a1", "refresh": "r1", "expires": 1})).await.unwrap();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let limits = Limits { wait: Duration::from_millis(50), run: Duration::from_secs(300) };
+    let error = refresh_credential_within(limits, store.clone(), &id, |_| true, move |_| {
+        async move {
+            released.await.unwrap();
+            Ok(json!({"type": "oauth", "access": "a2", "refresh": "r2", "expires": 1}))
+        }
+        .boxed()
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(&error, RefreshError::Failed(message) if message == "Operation timed out after '50ms'"), "{error:?}");
+    assert_eq!(store.get(&id).await.unwrap().unwrap().value["access"], "a1");
+    let next = tokio::spawn({
+        let (store, id) = (store.clone(), id.clone());
+        async move {
+            refresh_credential(store, &id, |current| current["refresh"] == "r1", |_| {
+                async { Err(RefreshError::Failed("spent the replaced token".into())) }.boxed()
+            })
+            .await
+        }
+    });
+    release.send(()).unwrap();
+    assert_eq!(next.await.unwrap().unwrap().unwrap()["access"], "a2");
+    assert_eq!(store.get(&id).await.unwrap().unwrap().value["refresh"], "r2");
+
+    // A refresh that never answers frees the lock at its own limit.
+    let limits = Limits { wait: Duration::from_secs(60), run: Duration::from_millis(50) };
+    let error = refresh_credential_within(limits, store.clone(), &id, |_| true, |_| std::future::pending().boxed()).await.unwrap_err();
+    assert!(matches!(&error, RefreshError::Failed(message) if message == "Operation timed out after '50ms'"), "{error:?}");
+    let value = refresh_credential(store.clone(), &id, |_| true, |_| {
+        async { Ok(json!({"type": "oauth", "access": "a3", "refresh": "r3", "expires": 1})) }.boxed()
+    });
+    assert_eq!(value.await.unwrap().unwrap()["access"], "a3");
 }
 
 #[tokio::test]

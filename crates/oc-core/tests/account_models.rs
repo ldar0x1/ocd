@@ -26,6 +26,9 @@ struct Remote {
     requests: Mutex<Vec<(String, HeaderMap)>>,
     status: Mutex<u16>,
     body: Mutex<Value>,
+    /// Holds the answers to requests with this authorization until `released`.
+    hold: Mutex<Option<String>>,
+    released: tokio::sync::watch::Sender<bool>,
 }
 
 async fn serve(remote: Arc<Remote>) -> String {
@@ -34,7 +37,11 @@ async fn serve(remote: Arc<Remote>) -> String {
         // The answer is read before the request shows, so a test that sees the request may change the next answer.
         let status = StatusCode::from_u16(*remote.status.lock()).unwrap();
         let body = remote.body.lock().clone();
+        let held = remote.hold.lock().clone().filter(|hold| header(&headers, "authorization") == Some(hold)).is_some();
         remote.requests.lock().push((path, headers));
+        if held {
+            let _ = remote.released.subscribe().wait_for(|released| *released).await;
+        }
         (status, Json(body))
     }
     *remote.status.lock() = 200;
@@ -139,6 +146,8 @@ async fn the_chatgpt_accounts_own_list_replaces_the_models_dev_list_once_it_load
         {"slug": "gpt-6.1-sol", "visibility": "hide", "supported_in_api": true},
         {"slug": "gpt-5.4", "visibility": "list", "supported_in_api": false},
     ]});
+    // The list waits until the catalog was read without it.
+    *remote.hold.lock() = Some("Bearer chatgpt-token".into());
     create(
         &env,
         "openai",
@@ -155,21 +164,52 @@ async fn the_chatgpt_accounts_own_list_replaces_the_models_dev_list_once_it_load
     let before = ids(&env, &config, "openai").await;
     assert!(before.iter().any(|id| id == "gpt-6.1-sol"), "{before:?}");
 
-    // Only the listed model is left; a fast variant of it would stay, as the account offers the priority tier.
-    let catalog = env.models.catalog_at(&config, Some(KEY)).await.unwrap();
-    let mut want: Vec<String> = catalog
-        .provider_models("openai")
-        .into_iter()
-        .filter(|m| m.id == "gpt-5.6-sol" || (m.model_id == "gpt-5.6-sol" && m.id.ends_with("-fast")))
-        .map(|m| m.id.clone())
-        .collect();
-    want.sort();
-    let want: Vec<&str> = want.iter().map(String::as_str).collect();
-    until(&env, &config, "openai", &want).await;
+    assert!(!before.iter().any(|id| id == "gpt-5.6-sol"), "{before:?}");
+
+    // Only the listed model is left, one the plan's list doesn't have, with its fast mode, as the account offers the
+    // priority tier.
+    remote.released.send_replace(true);
+    until(&env, &config, "openai", &["gpt-5.6-sol", "gpt-5.6-sol-fast"]).await;
     let seen = requests(&remote, 1).await;
     assert_eq!(seen[0].0, "/v1/models");
     assert_eq!(header(&seen[0].1, "authorization"), Some("Bearer chatgpt-token"));
     assert!(header(&seen[0].1, "user-agent").is_some_and(|ua| !ua.is_empty()));
+}
+
+// provider-chatgpt.test.ts "falls back to the plan list while a switched-to account's list loads" (2.7.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switched_to_chatgpt_account_gets_the_plan_list_while_its_own_loads() {
+    let env = setup();
+    let remote = Arc::new(Remote::default());
+    let base = serve(remote.clone()).await;
+    env.plugins.account_models.set_chatgpt_resource(&format!("{base}/v1"));
+    let listed = |slug: &str| json!({"models": [{"slug": slug, "visibility": "list", "supported_in_api": true}]});
+    let sharing = |access: &str, client: &str| CredentialValue::Oauth {
+        method_id: "chatgpt-token-sharing".into(),
+        refresh: "refresh".into(),
+        access: access.into(),
+        expires: FAR,
+        metadata: json!({"clientID": client}).as_object().cloned(),
+    };
+    *remote.body.lock() = listed("gpt-6.1-sol");
+    *remote.hold.lock() = Some("Bearer token-a".into());
+    create(&env, "openai", sharing("token-a", "oaiapp_a")).await;
+    let config = entries(json!({}));
+    let plan = ids(&env, &config, "openai").await;
+    assert!(plan.len() > 1, "{plan:?}");
+    remote.released.send_replace(true);
+    until(&env, &config, "openai", &["gpt-6.1-sol"]).await;
+
+    *remote.body.lock() = listed("gpt-5.6-sol");
+    remote.released.send_replace(false);
+    *remote.hold.lock() = Some("Bearer token-b".into());
+    create(&env, "openai", sharing("token-b", "oaiapp_b")).await;
+    // Never the first account's list: the plan's, until the new account's own arrives.
+    assert_eq!(ids(&env, &config, "openai").await, plan);
+    requests(&remote, 2).await;
+    assert_eq!(ids(&env, &config, "openai").await, plan);
+    remote.released.send_replace(true);
+    until(&env, &config, "openai", &["gpt-5.6-sol"]).await;
 }
 
 /// Two `openrouter` models of the catalog, read with no list loaded yet.

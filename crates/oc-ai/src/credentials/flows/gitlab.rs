@@ -5,19 +5,14 @@ use crate::credentials::callback::{Handler, Once, Request, Response};
 use crate::credentials::form::FormAnswer;
 use crate::credentials::http::{FlowContext, str_field};
 use crate::credentials::integration::{
-    AuthorizeResult, BoxFuture, FlowError, FlowResult, OAuthMethod, OAuthMethodInfo,
+    AuthorizeResult, FlowError, FlowResult, OAuthMethod, OAuthMethodInfo,
 };
 use crate::credentials::page::{self, CallbackPageOptions};
 use crate::credentials::redirect::{self, Params};
 use crate::credentials::pkce;
 use crate::credentials::{EnvSource, Metadata, OAuthValue, now_ms};
 use async_trait::async_trait;
-use futures::FutureExt;
-use futures::future::Shared;
-use once_cell::sync::Lazy;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -31,13 +26,7 @@ pub const GITLAB_COM_HOST: &str = "gitlab.com";
 pub const OAUTH_SCOPE: &str = "api";
 pub const CALLBACK_HOST: &str = "127.0.0.1";
 pub const CALLBACK_PORT: u16 = 8080;
-pub const REFRESH_RETENTION_MS: u64 = 60_000;
 pub const INSTRUCTIONS: &str = "Complete authorization in your browser. This window will close automatically.";
-
-type SharedRefresh = Shared<BoxFuture<Result<OAuthValue, FlowError>>>;
-
-/// Refreshes of the same refresh token share one exchange; successes are retained 60 s.
-static REFRESHING: Lazy<Mutex<HashMap<String, (SharedRefresh, u64)>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub struct GitLabPkce {
     pub ctx: FlowContext,
@@ -341,27 +330,21 @@ impl OAuthMethod for GitLabPkce {
         let instance_url = self.credential_instance_url(value.metadata.as_ref());
         // Refresh with the application that issued the token.
         let client_id = self.credential_client_id(&value);
-        let key = format!("{instance_url}\0{}", value.refresh);
-        let ctx = self.ctx.clone();
         let redirect_uri = self.redirect_uri();
-        let refresh_token = value.refresh.clone();
-        let effect: BoxFuture<FlowResult<OAuthValue>> = Box::pin(async move {
-            exchange(
-                &ctx,
-                &instance_url,
-                &client_id,
-                &[
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh_token.as_str()),
-                    ("redirect_uri", redirect_uri.as_str()),
-                ],
-                Grant::Refresh,
-                &redirect_uri,
-            )
-            .await
-            .map(|tokens| credential(&instance_url, &client_id, tokens))
-        });
-        single_flight(key, effect).await
+        let tokens = exchange(
+            &self.ctx,
+            &instance_url,
+            &client_id,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", value.refresh.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
+            ],
+            Grant::Refresh,
+            &redirect_uri,
+        )
+        .await?;
+        Ok(credential(&instance_url, &client_id, tokens))
     }
 
     fn can_revoke(&self) -> bool {
@@ -400,34 +383,4 @@ impl OAuthMethod for GitLabPkce {
         let url = self.credential_instance_url(value.metadata.as_ref());
         instance(&url).ok().map(|(_, host)| host)
     }
-}
-
-/// Joins refreshes of the same key onto one exchange.
-async fn single_flight(key: String, effect: BoxFuture<FlowResult<OAuthValue>>) -> FlowResult<OAuthValue> {
-    let (shared, owner) = {
-        let now = now_ms();
-        let mut map = REFRESHING.lock();
-        map.retain(|_, (_, until)| *until >= now);
-        match map.get(&key) {
-            Some((existing, _)) => (existing.clone(), false),
-            None => {
-                let shared = effect.shared();
-                map.insert(key.clone(), (shared.clone(), u64::MAX));
-                (shared, true)
-            }
-        }
-    };
-    let result = shared.clone().await;
-    if owner {
-        let mut map = REFRESHING.lock();
-        match &result {
-            Ok(_) => {
-                map.insert(key, (shared, now_ms() + REFRESH_RETENTION_MS));
-            }
-            Err(_) => {
-                map.remove(&key);
-            }
-        }
-    }
-    result
 }

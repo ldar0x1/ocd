@@ -974,8 +974,17 @@ impl Client {
                     "method": "notifications/cancelled",
                     "params": {"requestId": id, "reason": reason}
                 }));
-                if let Err(error) = self.transport.send(notification, SendOptions::default()).await {
-                    self.on_error(&McpError::other(format!("Failed to send cancellation: {}", error.to_js_string())));
+                // The request fails without waiting for the notification, as the SDK's does: its send may itself wait, for
+                // instance on a token refresh that outlives the request.
+                let Some(client) = self.weak().upgrade() else { return };
+                let mut send = Box::pin(async move {
+                    if let Err(error) = client.transport.send(notification, SendOptions::default()).await {
+                        client.on_error(&McpError::other(format!("Failed to send cancellation: {}", error.to_js_string())));
+                    }
+                });
+                // Started here, so it keeps its place before whatever is sent next.
+                if futures::poll!(&mut send).is_pending() {
+                    tokio::spawn(send);
                 }
             }
         }

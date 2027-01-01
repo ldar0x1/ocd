@@ -15,6 +15,8 @@
 //! Binary media crosses the bridge as `{"$bytes": "<base64>"}` (a `Uint8Array`) and URL media as
 //! `{"$url": "..."}` (a `URL`); base64 sources stay plain strings, as upstream passes them.
 
+use crate::catalog::inherit::foreign_connection_keys;
+use crate::catalog::resolve::CREDENTIAL_KEYS;
 use crate::catalog::types::{merge_overlay, package_name, ModelInfo};
 use crate::client::LLMStream;
 use crate::error::{
@@ -110,18 +112,30 @@ pub fn provider_option_key(package: &str, provider_id: &str) -> String {
     }
 }
 
+/// The provider's connection settings that belong to another provider's package: neither the SDK's constructor nor a
+/// request takes them (2.7.0).
+fn foreign_keys(model: &ModelInfo) -> Vec<&'static str> {
+    foreign_connection_keys(model.canonical.as_deref().unwrap_or(&model.provider_id), model.package.as_deref().unwrap_or_default())
+}
+
+/// The key of the runtime info that names the settings the sidecar leaves out of the SDK's options. The sidecar takes it
+/// off again, so `aisdk` hooks see the model as it is.
+pub const OMITTED_SETTINGS: &str = "$omit";
+
 /// `requestSettings`: the provider options (`Provider.nativeSettings`) minus the keys that configure the SDK
 /// provider when it is created, not each request.
-fn request_settings(settings: Option<&Object>) -> Option<Object> {
-    const DROP: &[&str] = &["accessToken", "apiKey", "authToken", "baseURL", "fetch"];
-    let settings = crate::catalog::types::native_settings(settings?);
-    let out: Object = settings.into_iter().filter(|(k, _)| !DROP.contains(&k.as_str())).collect();
+fn request_settings(model: &ModelInfo) -> Option<Object> {
+    const DROP: &[&str] = &["baseURL", "fetch", "queryParams"];
+    let foreign = foreign_keys(model);
+    let dropped = |key: &str| DROP.contains(&key) || CREDENTIAL_KEYS.contains(&key) || foreign.contains(&key);
+    let settings = crate::catalog::types::native_settings(model.settings.as_ref()?);
+    let out: Object = settings.into_iter().filter(|(k, _)| !dropped(k)).collect();
     if out.is_empty() { None } else { Some(out) }
 }
 
 /// `mapBodyToProviderOptions`: (request provider options, extra body).
 fn map_body_to_provider_options(model: &ModelInfo, package: &str) -> (Option<Object>, Option<Object>) {
-    let settings = request_settings(model.settings.as_ref());
+    let settings = request_settings(model);
     let pro = model
         .body
         .as_ref()
@@ -171,7 +185,13 @@ pub fn language_model(info: &ModelInfo, bridge: Arc<dyn AiSdkBridge>) -> Languag
         .initial_provider(&provider_id, Some(&option_key));
     // The route literal's defaults are used as given (no header normalization).
     route.defaults = ModelDefaults { generation: None, provider_options: settings, http };
-    route.stream = Some(Arc::new(AiSdkStream { bridge, info: serde_json::to_value(info).unwrap_or(Value::Null) }));
+    let mut runtime = serde_json::to_value(info).unwrap_or(Value::Null);
+    let omitted: Vec<&str> =
+        foreign_keys(info).into_iter().filter(|key| info.settings.as_ref().is_some_and(|s| s.contains_key(*key))).collect();
+    if let (false, Some(runtime)) = (omitted.is_empty(), runtime.as_object_mut()) {
+        runtime.insert(OMITTED_SETTINGS.into(), json!(omitted));
+    }
+    route.stream = Some(Arc::new(AiSdkStream { bridge, info: runtime }));
     LanguageModel {
         id: model_id,
         provider: provider_id,
@@ -800,6 +820,8 @@ impl StreamState {
                 let result = serde_json::from_value::<ToolResultValue>(value.clone()).ok().filter(|_| is_tool_result_value(&value)).unwrap_or_else(|| {
                     if part.get("isError").and_then(Value::as_bool) == Some(true) {
                         ToolResultValue::Error(value)
+                    } else if value.is_string() {
+                        ToolResultValue::Text(value)
                     } else {
                         ToolResultValue::Json(value)
                     }
@@ -1103,6 +1125,42 @@ mod tests {
         assert_eq!((usage.output_tokens, usage.reasoning_tokens, usage.total_tokens), (Some(5), Some(1), Some(15)));
         let err = state.events(&json!({ "type": "error", "error": { "kind": "unknown", "message": "boom" } })).unwrap_err();
         assert_eq!(err.message, "boom");
+    }
+
+    // aisdk.test.ts "keeps provider-executed AI SDK string results as text" (2.7.0).
+    #[test]
+    fn string_results_of_provider_tools_are_text() {
+        let mut state = StreamState::default();
+        let mut result = |value: Value, error: bool| {
+            let part = json!({ "type": "tool-result", "toolCallId": "c", "toolName": "web_search", "result": value, "isError": error });
+            match state.events(&part).unwrap().remove(0) {
+                LLMEvent::ToolResult { result, .. } => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(result(json!("a\nb"), false), ToolResultValue::text("a\nb"));
+        assert_eq!(result(json!({ "hits": 1 }), false), ToolResultValue::Json(json!({ "hits": 1 })));
+        assert_eq!(result(json!("no"), true), ToolResultValue::error("no"));
+    }
+
+    // 2.7.0: neither the gateway's key, `queryParams` nor another provider's connection settings go out as provider
+    // options, and the sidecar learns which settings to keep from the SDK's constructor.
+    #[test]
+    fn connection_settings_are_not_request_options() {
+        let mut model = info("aisdk:@ai-sdk/anthropic");
+        model.provider_id = "azure".into();
+        model.settings = json!({ "baseURL": "http://x", "gatewayApiKey": "g", "queryParams": { "a": "b" }, "resourceName": "r", "effort": "high" })
+            .as_object()
+            .cloned();
+        let built = language_model(&model, Arc::new(NoBridge));
+        assert_eq!(built.route.defaults.provider_options.clone().map(Value::Object), Some(json!({ "effort": "high" })));
+        let (_, runtime) = bridge_of(&built).unwrap();
+        assert_eq!(runtime[OMITTED_SETTINGS], json!(["resourceName"]));
+        assert_eq!(runtime["settings"]["resourceName"], "r");
+        model.package = Some("aisdk:@ai-sdk/azure".into());
+        let built = language_model(&model, Arc::new(NoBridge));
+        assert_eq!(built.route.defaults.provider_options.clone().unwrap()["resourceName"], "r");
+        assert!(bridge_of(&built).unwrap().1.get(OMITTED_SETTINGS).is_none());
     }
 
     #[test]

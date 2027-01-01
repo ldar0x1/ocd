@@ -406,10 +406,10 @@ fn registers_the_context_caps_plugin_after_the_openai_plugin() {
     let question = ids.iter().position(|id| *id == "opencode.tool.question").unwrap();
     assert_eq!(ids[question + 1], "opencode.tool.handoff");
     let openai = ids.iter().position(|id| *id == "opencode.provider.openai").unwrap();
-    // 2.6.4: Persistent mode's reminders come between them.
-    assert_eq!(ids[openai + 1], "opencode.provider.openai.persistent-reminders");
-    assert_eq!(ids[openai + 2], "opencode.provider.openai-context-caps");
-    assert!(ids.iter().position(|id| *id == "opencode.provider.chatgpt").unwrap() < openai);
+    // 2.7.0: Sign in with ChatGPT is listed below the Codex sign-ins. 2.6.4: Persistent mode's reminders.
+    assert_eq!(ids[openai + 1], "opencode.provider.chatgpt");
+    assert_eq!(ids[openai + 2], "opencode.provider.openai.persistent-reminders");
+    assert_eq!(ids[openai + 3], "opencode.provider.openai-context-caps");
     // 2.6.4: the Claude caps run after every other provider plugin but the local agent CLI group's.
     let claude_caps = ids.iter().position(|id| *id == "opencode.provider.claude-context-caps").unwrap();
     assert_eq!(ids[claude_caps - 1], "opencode.provider.zenmux");

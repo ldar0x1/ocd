@@ -238,7 +238,7 @@ impl Setup {
 
     /// The Copilot catalog once the `/models` sync after connecting has landed.
     async fn synced(&self) -> Vec<Value> {
-        for _ in 0..100 {
+        for _ in 0..1200 {
             let models = self.models().await;
             if models.iter().any(|m| m["id"] == "remote-only") {
                 return models;

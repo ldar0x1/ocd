@@ -96,14 +96,14 @@ pub fn decode_remote(body: &Value) -> Result<Info, String> {
 }
 
 fn without_credentials(rest: &mut crate::schema::JsonRecord) {
-    for key in ["apiKey", "authToken", "accessToken"] {
+    for key in ["apiKey", "authToken", "accessToken", "gatewayApiKey"] {
         rest.shift_remove(key);
     }
 }
 
 /// `ConfigIntegration.make`: an integration document from a decoded remote config. Providers lose `env` (the
 /// connection supplies credentials; `env` would read local variables as their key) and every `apiKey`,
-/// `authToken` and `accessToken` setting; only remote MCP servers are kept (local ones would run a command on this
+/// `authToken`, `accessToken` and (2.7.0) `gatewayApiKey` setting; only remote MCP servers are kept (local ones would run a command on this
 /// machine). The default model and agents' models are kept only when they name one of the document's own providers,
 /// and agents lose `request` and their `allow` rules (2.6.4). A remote source can never load plugins, run commands,
 /// loosen permissions, or change other local behavior through config.
@@ -218,7 +218,7 @@ mod tests {
         let remote = decode_remote(&json!({
             "providers": {"acme": {
                 "env": ["ACME_KEY"],
-                "settings": {"apiKey": "k", "authToken": "t", "accessToken": "a", "baseURL": "https://acme.test"},
+                "settings": {"apiKey": "k", "authToken": "t", "accessToken": "a", "gatewayApiKey": "g", "baseURL": "https://acme.test"},
                 "models": {"m": {"settings": {"apiKey": "k", "x": 1}, "variants": [{"id": "high", "settings": {"accessToken": "a", "y": 2}}]}}
             }},
             "mcp": {"timeout": {"startup": 5000}, "servers": {

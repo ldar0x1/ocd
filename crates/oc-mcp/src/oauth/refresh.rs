@@ -27,8 +27,29 @@ use super::{
 use crate::config::RemoteConfig;
 use crate::error::McpError;
 
-/// `Effect.timeout("30 seconds")` around the refresh, reading the body included.
-pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a refresh may take: a caller waits `wait` for it, while the refresh itself runs on for up to `run` and
+/// saves its result (2.7.0), since its request may already have reached a server that rotates refresh tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub wait: Duration,
+    pub run: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { wait: Duration::from_secs(30), run: Duration::from_secs(5 * 60) }
+    }
+}
+
+/// `Effect.timeout`'s error.
+fn timed_out(after: Duration) -> RefreshError {
+    let text = match after.as_millis() {
+        ms if ms % 60_000 == 0 => format!("{}m", ms / 60_000),
+        ms if ms % 1_000 == 0 => format!("{}s", ms / 1_000),
+        ms => format!("{ms}ms"),
+    };
+    RefreshError::Failed(format!("Operation timed out after '{text}'"))
+}
 
 /// Why a refresh produced no credential.
 #[derive(Debug, Clone)]
@@ -87,8 +108,24 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 /// `Credential.refresh(id, {stale, refresh})`: refreshes a stored OAuth credential and saves the result. The row is
 /// read again under the lock: when `stale` says it no longer needs a refresh, another caller already refreshed it
 /// and that row is returned. When the row changes while `refresh` runs, the stored row wins. `Ok(None)` when the
-/// credential is gone. The operation runs in its own task, so it finishes even when every caller goes away.
+/// credential is gone. The operation runs in its own task, so it finishes even when every caller goes away or stops
+/// waiting ([`Limits`]).
 pub async fn refresh_credential<S, R>(
+    store: Arc<dyn McpCredentialStore>,
+    id: &str,
+    stale: S,
+    refresh: R,
+) -> Result<Option<Value>, RefreshError>
+where
+    S: FnOnce(&Value) -> bool + Send + 'static,
+    R: FnOnce(Value) -> BoxFuture<'static, Result<Value, RefreshError>> + Send + 'static,
+{
+    refresh_credential_within(Limits::default(), store, id, stale, refresh).await
+}
+
+/// [`refresh_credential`] with other time limits (tests).
+pub async fn refresh_credential_within<S, R>(
+    limits: Limits,
     store: Arc<dyn McpCredentialStore>,
     id: &str,
     stale: S,
@@ -122,7 +159,7 @@ where
                         },
                         None => None,
                     };
-                    let result = locked(&*store, &key, stale, refresh).await;
+                    let result = locked(&*store, &key, stale, refresh, limits.run).await;
                     if let Some(lease) = lease {
                         let _ = lease.release();
                     }
@@ -137,10 +174,10 @@ where
             }
         }
     };
-    pending.await
+    tokio::time::timeout(limits.wait, pending).await.unwrap_or_else(|_| Err(timed_out(limits.wait)))
 }
 
-async fn locked<S, R>(store: &dyn McpCredentialStore, id: &str, stale: S, refresh: R) -> Result<Option<Value>, RefreshError>
+async fn locked<S, R>(store: &dyn McpCredentialStore, id: &str, stale: S, refresh: R, run: Duration) -> Result<Option<Value>, RefreshError>
 where
     S: FnOnce(&Value) -> bool,
     R: FnOnce(Value) -> BoxFuture<'static, Result<Value, RefreshError>>,
@@ -154,9 +191,9 @@ where
         tracing::info!(credentialID = %id, reason = "already_refreshed", "credential refresh skipped");
         return Ok(Some(current));
     }
-    let value = match tokio::time::timeout(REFRESH_TIMEOUT, refresh(current.clone())).await {
+    let value = match tokio::time::timeout(run, refresh(current.clone())).await {
         Ok(result) => result?,
-        Err(_) => return Err(RefreshError::Failed("Operation timed out after '30s'".into())),
+        Err(_) => return Err(timed_out(run)),
     };
     let Some(latest) = read().await? else { return Ok(None) };
     if text(&latest, "access") != text(&current, "access") || text(&latest, "refresh") != text(&current, "refresh") {

@@ -817,24 +817,19 @@ async fn gitlab_pkce_flow() {
     );
 }
 
+// Sharing a refresh and spending a rotated token once are the credential store's work (`Credential.refresh`); the
+// sign-in's own 60 s single flight went with 2.7.0.
 #[tokio::test]
-async fn gitlab_refresh_is_single_flight() {
-    let server = mock(|_, _| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        json_response(200, json!({"access_token":"new","refresh_token":"rotated"}))
-    })
-    .await;
-    let flow = Arc::new(GitLabPkce::new(ctx(), map_env::<[(&str, &str); 0], &str, &str>([])));
+async fn gitlab_refreshes_with_the_issuing_application() {
+    let server = mock(|_, _| json_response(200, json!({"access_token":"new","refresh_token":"rotated"}))).await;
+    let flow = GitLabPkce::new(ctx(), map_env::<[(&str, &str); 0], &str, &str>([]));
     let mut metadata = serde_json::Map::new();
     metadata.insert("instanceUrl".into(), json!(server.base));
-    let value = OAuthValue { method_id: "pkce".into(), refresh: format!("rt-{}", now_ms()), access: "old".into(), expires: 0, metadata: Some(metadata) };
-    let (a, b) = tokio::join!(flow.refresh(value.clone()), flow.refresh(value.clone()));
-    assert_eq!(a.unwrap().refresh, "rotated");
-    assert_eq!(b.unwrap().access, "new");
-    // A caller still holding the old token within 60 s reuses the result.
+    let value = OAuthValue { method_id: "pkce".into(), refresh: "rt".into(), access: "old".into(), expires: 0, metadata: Some(metadata) };
+    assert_eq!(flow.refresh(value.clone()).await.unwrap().refresh, "rotated");
     assert_eq!(flow.refresh(value).await.unwrap().access, "new");
     let requests = server.requests_to("/oauth/token");
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let body = body_pairs(&requests[0]);
     assert_eq!(body.last().unwrap(), &("client_id".to_string(), flows::gitlab::LEGACY_CLIENT_ID.to_string()));
 }
@@ -1092,6 +1087,39 @@ async fn codex_browser_sign_in_accepts_a_pasted_redirect_url() {
     scope.cancel();
 }
 
+// 2.7.0: an empty `error_description` doesn't hide the error, in the browser's redirect or a pasted one.
+#[tokio::test]
+async fn openai_sign_ins_report_the_error_behind_an_empty_description() {
+    for codex in [true, false] {
+        for paste in [true, false] {
+            let scope = CancellationToken::new();
+            let result = if codex {
+                let mut flow = CodexBrowser::new(ctx());
+                flow.port = free_port();
+                flow.fallback_port = free_port();
+                flow.authorize(FormAnswer::new(), scope.clone()).await.unwrap()
+            } else {
+                ChatGptTokenSharing::new(ctx(), Arc::new(MemoryKv::new()), oc_ai::credentials::flows::chatgpt::no_saved_client_id())
+                    .authorize(FormAnswer::new(), scope.clone())
+                    .await
+                    .unwrap()
+            };
+            let (redirect, state) = (param(&result.url, "redirect_uri"), param(&result.url, "state"));
+            let submit = result.submit.clone().unwrap();
+            let finish = tokio::spawn(result.finish(None));
+            let url = format!("{redirect}?error=access_denied&error_description=&state={state}");
+            if paste {
+                submit(url).await.unwrap();
+            } else {
+                let response = client().get(url.replace("localhost", "127.0.0.1")).send().await.unwrap();
+                assert!(response.text().await.unwrap().contains("Authorization cancelled"));
+            }
+            assert_eq!(finish.await.unwrap().unwrap_err().message, "access_denied", "codex {codex} paste {paste}");
+            scope.cancel();
+        }
+    }
+}
+
 #[tokio::test]
 async fn gitlab_sign_in_accepts_a_pasted_redirect_url() {
     let server = mock(|_, _| json_response(200, json!({"access_token":"glat","refresh_token":"glrt","expires_in":7200}))).await;
@@ -1308,11 +1336,13 @@ async fn digitalocean_revokes_the_access_token_when_the_login_is_removed() {
 async fn a_declined_sign_in_shows_the_cancelled_page() {
     /// The callback's query, the failure it reports, and the provider the cancelled page names (when it shows).
     type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, Option<&'a str>);
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (&[("state", ""), ("error", "access_denied")], "Invalid OAuth state", None),
         (&[("error", "server_error")], "server_error", None),
         (&[("error", "access_denied"), ("error_description", "User declined access")], "User declined access", Some("Authorization cancelled")),
         (&[("error", "access_denied")], "access_denied", Some("Authorization cancelled")),
+        // 2.7.0: an empty description doesn't hide the error.
+        (&[("error", "access_denied"), ("error_description", "")], "access_denied", Some("Authorization cancelled")),
     ];
     for provider in ["poe", "gitlab"] {
         for (params, message, page) in cases {

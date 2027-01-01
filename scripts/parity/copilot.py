@@ -203,7 +203,7 @@ def plugin_copilot_auto(ctx):
         {"text": "Fallback answer."},
     ])
     connect(ctx)
-    ctx.rec("models", copilot_models(ctx, lambda rows: any(m["id"] == "auto" for m in rows)))
+    ctx.rec("models", copilot_models(ctx, lambda rows: [m["id"] for m in rows] == ["auto"]))
     sid = ctx.create_session()
     ctx.call("session.model.auto", "POST", f"/api/session/{sid}/model", {"model": {"providerID": "github-copilot", "id": "auto"}})
     ctx.prompt(sid, "read hello", timeout=90)

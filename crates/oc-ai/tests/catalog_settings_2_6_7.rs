@@ -111,6 +111,61 @@ async fn keeps_inherited_aws_settings_out_of_other_packages_on_a_bedrock_alias()
     assert!(body.get("profile").is_none(), "{body}");
 }
 
+// 2.7.0's rules (`model/inherit.ts` `CONNECTION_SETTINGS`): whose packages take a provider's connection settings.
+#[test]
+fn connection_settings_stay_with_their_own_providers_packages() {
+    use oc_ai::catalog::inherit::{foreign_connection_keys, inherited_settings};
+    let none: Vec<&str> = vec![];
+    let compatible = "@opencode/ai/providers/openai-compatible";
+    let keys = |provider: &str, package: &str| foreign_connection_keys(provider, package);
+    assert_eq!(keys("azure", compatible), ["resourceName", "apiVersion", "useDeploymentBasedUrls"]);
+    // The AI SDK's own Azure package is Azure's, whichever way it is named.
+    for package in ["@opencode/ai/providers/azure/chat", "aisdk:@ai-sdk/azure", "@ai-sdk/azure"] {
+        assert_eq!(keys("azure", package), none, "{package}");
+    }
+    assert_eq!(keys("cloudflare-ai-gateway", compatible), ["accountId", "gatewayId"]);
+    assert_eq!(keys("cloudflare-workers-ai", "@opencode/ai/providers/cloudflare-ai-gateway"), none);
+    assert_eq!(keys("gitlab", compatible), ["instanceUrl"]);
+    assert_eq!(keys("gitlab", "aisdk:gitlab-ai-provider"), none);
+    assert_eq!(keys("google-vertex", "aisdk:@ai-sdk/anthropic"), ["location", "project"]);
+    assert_eq!(keys("google-vertex", "@opencode/ai/providers/openai"), ["location"]);
+    assert_eq!(keys("google-vertex", "@opencode/ai/providers/google-vertex/messages"), none);
+    assert_eq!(keys("openai", compatible), ["organization", "project"]);
+    assert_eq!(keys("openai", "@opencode/ai/providers/google-vertex"), ["organization"]);
+    assert_eq!(keys("snowflake-cortex", compatible), ["account", "token"]);
+    assert_eq!(keys("alibaba", compatible), ["workspaceID"]);
+    assert_eq!(keys("sap-ai-core", "aisdk:@jerome-benoit/sap-ai-provider-v2"), none);
+    // `region` is withheld only when it is inherited: a model that sets it keeps it.
+    assert!(!keys("amazon-bedrock", compatible).contains(&"region"));
+    // A custom package owns its settings, and other providers have no such rules.
+    assert_eq!(keys("azure", "custom-provider"), none);
+    assert_eq!(keys("acme", compatible), none);
+
+    // A provider on another one's package is held to both providers' rules.
+    let mut provider = ProviderInfo::empty("openai");
+    provider.package = "@opencode/ai/providers/azure".into();
+    provider.settings = Some(obj(json!({"resourceName": "r", "organization": "o", "project": "p", "store": true})));
+    assert_eq!(inherited_settings(Some(&provider), Some(compatible)), Some(obj(json!({"store": true}))));
+    assert_eq!(inherited_settings(Some(&provider), Some("@opencode/ai/providers/openai")), Some(obj(json!({"organization": "o", "project": "p", "store": true}))));
+    assert_eq!(inherited_settings(Some(&provider), Some("custom-provider")), provider.settings);
+}
+
+// 2.7.0: every OpenAI-compatible entrypoint runs without a key; AI SDK packages keep reading their own environment.
+#[test]
+fn keyless_packages() {
+    use oc_ai::catalog::resolve::uses_api_key_auth;
+    for path in ["", "/responses", "/decisions", "/embeddings", "/images", "/speech", "/transcriptions", "-responses"] {
+        assert!(uses_api_key_auth(Some(&format!("@opencode/ai/providers/openai-compatible{path}"))), "{path}");
+    }
+    for package in ["openai/images", "azure/chat", "anthropic", "google/interactions", "xai"] {
+        assert!(uses_api_key_auth(Some(&format!("@opencode/ai/providers/{package}"))), "{package}");
+    }
+    for package in ["@opencode/ai/providers/google/images", "@opencode/ai/providers/amazon-bedrock", "aisdk:@ai-sdk/openai", "custom-provider"] {
+        assert!(!uses_api_key_auth(Some(package)), "{package}");
+    }
+    assert!(!uses_api_key_auth(None));
+}
+
 // A provider that isn't on Bedrock passes every setting on, and a Bedrock provider's own models keep theirs.
 #[test]
 fn other_providers_and_bedrock_packages_keep_their_settings() {

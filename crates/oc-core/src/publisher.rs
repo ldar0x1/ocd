@@ -891,7 +891,10 @@ impl Publisher {
                     crate::live_tool_metadata::clear(&self.assistant_message_id, Some(id));
                     (*provider_executed == Some(true) || t.provider_executed, t.progress.clone())
                 };
-                let native = self.native(provider_metadata);
+                let mut native = self.native(provider_metadata);
+                if executed && matches!(result, ToolResultValue::Json(_)) {
+                    native.get_or_insert_with(Metadata::new).insert(crate::lower::HOSTED_JSON_RESULT_KEY.into(), Value::Bool(true));
+                }
                 match result {
                     ToolResultValue::Error(v) => self.commit(SessionEvent::ToolFailed {
                         session_id: self.session_id.clone(),
@@ -907,7 +910,9 @@ impl Publisher {
                         let content = match other {
                             ToolResultValue::Content(c) if !c.is_empty() => serde_json::from_value(serde_json::to_value(c)?)
                                 .unwrap_or_else(|_| vec![ToolContent::Text { text: stringify(&serde_json::to_value(c).unwrap()) }]),
-                            ToolResultValue::Json(v) | ToolResultValue::Text(v) => vec![ToolContent::Text { text: stringify(v) }],
+                            // JSON stays JSON, a string in quotes, so the marker above can bring it back.
+                            ToolResultValue::Json(v) => vec![ToolContent::Text { text: v.to_string() }],
+                            ToolResultValue::Text(v) => vec![ToolContent::Text { text: stringify(v) }],
                             ToolResultValue::Content(c) => vec![ToolContent::Text { text: stringify(&serde_json::to_value(c)?) }],
                             ToolResultValue::Error(_) => unreachable!(),
                         };

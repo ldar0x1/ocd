@@ -83,8 +83,15 @@ impl Settings {
     pub fn body(&mut self) -> Option<Object> {
         self.take("body").and_then(|v| v.as_object().cloned())
     }
-    pub fn options(self) -> Object {
-        self.rest
+    /// The provider options: what is left, without the credentials the providers that take them read before this.
+    pub fn options(mut self) -> Object {
+        self.take_options()
+    }
+    fn take_options(&mut self) -> Object {
+        for key in ["accessToken", "gatewayApiKey"] {
+            self.rest.shift_remove(key);
+        }
+        std::mem::take(&mut self.rest)
     }
 }
 
@@ -265,7 +272,7 @@ fn simple_chat(
     let api_key = s.string("apiKey");
     let base_url = s.string("baseURL").unwrap_or_else(|| base.into());
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let route = d.apply(chat_route(route_id, provider, provider, Some(base), protocol)).base_url(Some(base_url)).auth(bearer(api_key, env));
     let m = model(route, model_id)?;
     Ok(if compatibility == Compatibility::default() { m } else { with_compat(m, compatibility) })
@@ -283,7 +290,7 @@ fn gateway_responses(model_id: &str, s: &mut Settings, route_id: &str, provider:
         None
     };
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let defaults = json!({"store": false, "include": ["reasoning.encrypted_content"]});
     // OpenRouter's Responses route adds its shared options to the Open Responses body.
     let protocol: Arc<dyn Protocol> = if provider == "openrouter" { Arc::new(wrappers::OpenRouterResponses) } else { orp::protocol() };
@@ -315,7 +322,7 @@ fn anthropic(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
     let base = s.string("baseURL");
     let auth = anthropic_auth("anthropic", api_key, auth_token, &["ANTHROPIC_API_KEY"], "Anthropic")?;
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let route = d.apply(am::route().provider("anthropic")).base_url(Some(base.unwrap_or_else(|| am::DEFAULT_BASE_URL.into()))).auth(auth);
     model(route, model_id)
 }
@@ -330,7 +337,7 @@ fn anthropic_compatible(model_id: &str, s: &mut Settings) -> Result<LanguageMode
         return Err(ProviderConfigurationError::new(&provider, "Anthropic-compatible providers require a baseURL"));
     };
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let base_route = if provider == "anthropic" { am::route() } else { am::route().id("anthropic-compatible-messages").provider("anthropic-compatible") };
     let route = d.apply(base_route.provider(&provider)).base_url(Some(base)).auth(auth);
     let mut m = model(route, model_id)?;
@@ -356,7 +363,7 @@ fn openai(model_id: &str, s: &mut Settings, chat: bool) -> Result<LanguageModel>
         headers.insert(k, v);
     }
     d.headers = if headers.is_empty() { None } else { Some(headers) };
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let base_route = if chat { oc::route() } else { oai::route() };
     let mut route = base_route.base_url(base).auth(bearer(api_key, &["OPENAI_API_KEY"]));
     if let Some(q) = query {
@@ -377,7 +384,7 @@ fn openai_compatible(model_id: &str, s: &mut Settings, responses: bool) -> Resul
         return Err(compatible_needs_base_url(&provider));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let base_route = if responses { orp::compatible_route() } else { oc::compatible_route() };
     let route = d.apply(base_route.provider(&provider)).base_url(base).auth(bearer(api_key, &[]));
     model(route, model_id)
@@ -395,7 +402,7 @@ fn azure(model_id: &str, s: &mut Settings, chat: bool) -> Result<LanguageModel> 
         return Err(ProviderConfigurationError::new("azure", "Azure requires resourceName or baseURL"));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let root = base.clone().unwrap_or_else(|| format!("https://{}.openai.azure.com/openai", resource.clone().unwrap_or_default().trim())).trim_end_matches('/').to_string();
     let mut query = IndexMap::new();
     query.insert("api-version".to_string(), api_version.unwrap_or_else(|| "v1".into()));
@@ -437,7 +444,7 @@ fn azure_messages(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
         return Err(ProviderConfigurationError::new("azure", "Azure requires resourceName or baseURL"));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let root = base
         .unwrap_or_else(|| format!("https://{}.services.ai.azure.com/anthropic/v1", resource.unwrap_or_default().trim()))
         .trim_end_matches('/')
@@ -510,7 +517,7 @@ fn amazon_bedrock(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
     let headers = s.headers();
     let body = s.body();
     // Every other setting is a provider option (thinking, effort, serviceTier, guardrail, ...).
-    let po = std::mem::take(&mut s.rest);
+    let po = s.take_options();
     if keyless && mode.is_some() {
         return Err(ProviderConfigurationError::new("amazon-bedrock", "Amazon Bedrock auth cannot be combined with apiKey: false"));
     }
@@ -571,7 +578,7 @@ fn mantle(model_id: &str, s: &mut Settings, kind: &str) -> Result<LanguageModel>
             &resolved_region,
         )
     };
-    let d = Defaults { headers, body, provider_options: std::mem::take(&mut s.rest), generation: top_p.map(|p| GenerationOptions { top_p: Some(p), ..Default::default() }) };
+    let d = Defaults { headers, body, provider_options: s.take_options(), generation: top_p.map(|p| GenerationOptions { top_p: Some(p), ..Default::default() }) };
     let v1 = format!("https://bedrock-mantle.{resolved_region}.api.aws/v1");
     match kind {
         "chat" => {
@@ -606,7 +613,7 @@ fn google(model_id: &str, s: &mut Settings, interactions: bool) -> Result<Langua
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let credential = google_credential(api_key);
     let base_route = if interactions { gi::route() } else { gemini::route() };
     let route = d.apply(base_route).base_url(base).auth(auth::header("x-goog-api-key", credential));
@@ -637,7 +644,7 @@ fn vertex_gemini(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
         return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex apiKey cannot be combined with accessToken or auth"));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let api_key = gemini::vertex_api_key(v.api_key.as_deref(), v.access_token.as_deref(), false, v.project.as_deref(), v.location.as_deref())?;
     if api_key.is_some() && model_id.starts_with("endpoints/") {
         return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex tuned models do not support Express Mode API keys"));
@@ -658,7 +665,7 @@ fn vertex_interactions(model_id: &str, s: &mut Settings) -> Result<LanguageModel
         return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex apiKey cannot be combined with accessToken or auth"));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let api_key = gemini::vertex_api_key(v.api_key.as_deref(), v.access_token.as_deref(), false, v.project.as_deref(), v.location.as_deref())?;
     let location = gemini::vertex_location(v.location.as_deref());
     let project = gemini::vertex_project(v.project.as_deref());
@@ -679,7 +686,7 @@ fn vertex_messages(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
         return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex Messages does not support API keys"));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let location = gemini::vertex_location(v.location.as_deref());
     let project = gemini::vertex_project(v.project.as_deref());
     let base = match v.base {
@@ -704,7 +711,7 @@ fn vertex_openapi(model_id: &str, s: &mut Settings, responses: bool) -> Result<L
         return Err(ProviderConfigurationError::new("google-vertex", format!("Google Vertex {label} does not support API keys")));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let location = gemini::vertex_location(v.location.as_deref());
     let project = gemini::vertex_project(v.project.as_deref());
     let base = match v.base {
@@ -726,7 +733,7 @@ fn vertex_mistral(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
         return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex Mistral does not support API keys"));
     }
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let location = gemini::vertex_location(v.location.as_deref());
     let project = gemini::vertex_project(v.project.as_deref());
     let base = match v.base {
@@ -752,7 +759,7 @@ fn cohere(model_id: &str, s: &mut Settings, chat: bool) -> Result<LanguageModel>
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let auth = bearer(api_key, &["COHERE_API_KEY"]);
     if chat {
         let route = chat_route("cohere-chat-completions", "cohere", "cohere", Some("https://api.cohere.ai/compatibility/v1"), oc::protocol());
@@ -770,7 +777,7 @@ fn xai(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
     let api_key = s.string("apiKey");
     let base = s.string("baseURL").unwrap_or_else(|| "https://api.x.ai/v1".into());
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let channel = crate::protocols::open_responses_channel::ChannelOptions::new("xai-responses", "xAI Responses", Some(24 * 60 * 1000))
         .continuation(crate::protocols::open_responses_channel::xai_continuation);
     let route = responses_route("xai-responses", "xai", "xai", Some("https://api.x.ai/v1"), rv::xai_protocol())
@@ -796,7 +803,7 @@ fn venice(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
     let query: Option<IndexMap<String, String>> =
         s.take("queryParams").and_then(|q| q.as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()));
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let mut route = d
         .apply(chat_route("venice-chat", "venice", "venice", Some("https://api.venice.ai/api/v1"), ocv::venice_protocol()))
         .base_url(base)
@@ -811,7 +818,7 @@ fn zai_coding(model_id: &str, s: &mut Settings, name: &str) -> Result<LanguageMo
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let auth = bearer(api_key, &["ZAI_API_KEY"]);
     match name {
         "zai-coding-plan/messages" => {
@@ -835,7 +842,7 @@ fn moonshot(model_id: &str, s: &mut Settings, name: &str) -> Result<LanguageMode
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let auth = bearer(api_key, &["MOONSHOT_API_KEY", "MOONSHOTAI_API_KEY"]);
     match name {
         "moonshot/messages" => {
@@ -861,7 +868,7 @@ fn minimax(model_id: &str, s: &mut Settings, name: &str) -> Result<LanguageModel
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let auth = bearer(api_key, &["MINIMAX_API_KEY"]);
     match name {
         "minimax/chat" => {
@@ -885,7 +892,7 @@ fn meta(model_id: &str, s: &mut Settings, name: &str) -> Result<LanguageModel> {
     let api_key = s.string("apiKey");
     let base = s.string("baseURL").unwrap_or_else(|| "https://api.meta.ai/v1".into());
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let auth = bearer(api_key, &["META_API_KEY"]);
     match name {
         "meta/chat" => {
@@ -942,7 +949,7 @@ fn alibaba(model_id: &str, s: &mut Settings, name: &str) -> Result<LanguageModel
             return Err(ProviderConfigurationError::new("alibaba", format!("Alibaba region {r} requires workspaceID or baseURL")));
         }
     }
-    let d = Defaults { headers, body: None, provider_options: std::mem::take(&mut s.rest), generation: None };
+    let d = Defaults { headers, body: None, provider_options: s.take_options(), generation: None };
     let auth = bearer(api_key, &["DASHSCOPE_API_KEY", "ALIBABA_API_KEY"]);
     let host = host.unwrap_or_default();
     match name {
@@ -969,7 +976,7 @@ fn vercel(model_id: &str, s: &mut Settings, name: &str) -> Result<LanguageModel>
     let api_key = s.string("apiKey");
     let base = s.string("baseURL").unwrap_or_else(|| "https://ai-gateway.vercel.sh/v1".into());
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let auth = bearer(api_key, &["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"]);
     let kind = match name {
         "vercel-ai-gateway/messages" => "messages",
@@ -1036,7 +1043,7 @@ fn cloudflare_gateway(model_id: &str, s: &mut Settings) -> Result<LanguageModel>
     let skip_cache = s.take("skipCache");
     let user_headers = s.headers();
     let body = s.body();
-    let po = std::mem::take(&mut s.rest);
+    let po = s.take_options();
     let provider = "cloudflare-ai-gateway";
     let account_id = || -> Result<String> {
         account.clone().filter(|a| !a.is_empty()).ok_or_else(|| ProviderConfigurationError::new(provider, "CloudflareAIGateway.configure requires accountId unless baseURL is supplied"))
@@ -1128,7 +1135,7 @@ fn cloudflare_workers(model_id: &str, s: &mut Settings) -> Result<LanguageModel>
         },
     };
     let mut d = Defaults::from(s);
-    d.provider_options = std::mem::take(&mut s.rest);
+    d.provider_options = s.take_options();
     let route = chat_route("cloudflare-workers-ai", "cloudflare-workers-ai", "cloudflare-workers-ai", None, oc::protocol());
     let route = d
         .apply(route)

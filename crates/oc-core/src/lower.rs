@@ -250,6 +250,18 @@ fn provider_metadata(key: &str, state: &Option<Metadata>) -> Option<Map<String, 
     })
 }
 
+/// Marks a hosted tool's stored text as encoded JSON, for a verbatim replay; never sent to a provider.
+pub(crate) const HOSTED_JSON_RESULT_KEY: &str = "$opencodeJsonResult";
+
+/// `stripHostedJsonMarker`.
+fn strip_hosted_json_marker(native: &Option<Metadata>) -> Option<Metadata> {
+    let mut native = native.clone()?;
+    if native.shift_remove(HOSTED_JSON_RESULT_KEY).is_some() && native.is_empty() {
+        return None;
+    }
+    Some(native)
+}
+
 fn tool_input(state: &ToolState) -> Value {
     match state {
         ToolState::Streaming { input } => serde_json::from_str(input).unwrap_or_else(|_| Value::String(input.clone())),
@@ -279,10 +291,13 @@ fn tool_call(t: &ToolItem, pm: Option<Map<String, Value>>) -> ContentPart {
     })
 }
 
-fn tool_result(t: &ToolItem, pm: Option<Map<String, Value>>) -> Option<ToolResultPart> {
+fn tool_result(t: &ToolItem, pm: Option<Map<String, Value>>, json_result: bool) -> Option<ToolResultPart> {
     let result = match t.state {
         ToolState::Completed { content, .. } => match content.as_slice() {
-            [oc_schema::types::ToolContent::Text { text }] => ToolResultValue::Text(Value::String(text.clone())),
+            [oc_schema::types::ToolContent::Text { text }] => match serde_json::from_str(text).ok().filter(|_| json_result) {
+                Some(value) => ToolResultValue::Json(value),
+                None => ToolResultValue::Text(Value::String(text.clone())),
+            },
             _ => ToolResultValue::Content(serde_json::from_value(serde_json::to_value(content).ok()?).ok()?),
         },
         ToolState::Error { error, content, .. } => ToolResultValue::Error(json!({
@@ -386,6 +401,9 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str, credential: Option<&str
             }
             AssistantContent::Tool { id, name, executed, native, state, .. } => {
                 let t = ToolItem { id, name, executed: *executed, state };
+                let json = *executed == Some(true)
+                    && native.as_ref().and_then(|n| n.get(HOSTED_JSON_RESULT_KEY)) == Some(&Value::Bool(true));
+                let native = &strip_hosted_json_marker(native);
                 // Call-side metadata is model-scoped proof of generation (Gemini thought signatures, OpenAI
                 // encrypted reasoning): only the producing model may replay it.
                 content.push(tool_call(&t, if can_replay { provider_metadata(key, native) } else { None }));
@@ -396,7 +414,7 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str, credential: Option<&str
                 // provider-format result data rather than model-scoped proof: it stays replayable across
                 // models of the same provider.
                 let pm = if same_provider { provider_metadata(key, native) } else { None };
-                if let Some(r) = tool_result(&t, pm) {
+                if let Some(r) = tool_result(&t, pm, json) {
                     content.push(ContentPart::ToolResult(r));
                 }
             }
@@ -421,7 +439,7 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str, credential: Option<&str
         .filter_map(|(_, c)| match c {
             AssistantContent::Tool { id, name, executed, native, state, .. } if *executed != Some(true) => {
                 let t = ToolItem { id, name, executed: *executed, state };
-                tool_result(&t, if can_replay { provider_metadata(key, native) } else { None }).map(Message::tool)
+                tool_result(&t, if can_replay { provider_metadata(key, native) } else { None }, false).map(Message::tool)
             }
             _ => None,
         })

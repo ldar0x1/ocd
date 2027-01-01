@@ -654,7 +654,7 @@ async fn refresh_stored(
     }
     let value = tokio::time::timeout(timeout, implementation.refresh(oauth.clone()))
         .await
-        .map_err(|_| format!("Operation timed out after '{}'", format_duration(timeout)))?
+        .map_err(|_| timed_out(timeout))?
         .map_err(|e| e.message)?
         .into_value();
     let Some(latest) = store.get(id).await.map_err(|e| e.to_string())? else { return Ok(None) };
@@ -671,6 +671,11 @@ async fn refresh_stored(
         store.announce(super::store::CredentialEvent::Updated { integration_id: current.integration_id.clone(), credential_id: id.to_string() }).await;
     }
     Ok(Some(value))
+}
+
+/// `Effect.timeout`'s error message.
+fn timed_out(after: std::time::Duration) -> String {
+    format!("Operation timed out after '{}'", format_duration(after))
 }
 
 /// `stale(value)` of `Credential.refresh`: whether the stored credential still needs the refresh (epoch ms `now`).
@@ -715,8 +720,9 @@ pub struct Integrations {
     /// Root of the cross-process file locks around OAuth refreshes (`<state>/locks`); unset, refreshes are
     /// coordinated within this process only.
     lock_root: Mutex<Option<std::path::PathBuf>>,
-    /// How long one OAuth refresh may take ([`REFRESH_TIMEOUT`]).
-    refresh_timeout: Mutex<std::time::Duration>,
+    /// How long a caller waits for an OAuth refresh, and how long the refresh may run ([`REFRESH_TIMEOUT`],
+    /// [`REFRESH_RUN_TIMEOUT`]).
+    refresh_timeouts: Mutex<(std::time::Duration, std::time::Duration)>,
 }
 
 /// A credential refresh in flight, shared by every caller for the same credential (`Credential.lock`).
@@ -727,8 +733,12 @@ type PendingRefresh = futures::future::Shared<futures::future::BoxFuture<'static
 static PENDING_REFRESHES: once_cell::sync::Lazy<Mutex<HashMap<String, PendingRefresh>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// How long one OAuth refresh may take.
+/// How long a caller waits for an OAuth refresh. The refresh itself runs on and its result is saved (2.7.0).
 pub const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the refresh itself may run (2.7.0): its request may already have reached a server that rotates refresh
+/// tokens, so a late result must still be saved. This only frees the lock when the token endpoint never answers.
+pub const REFRESH_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Options for [`Integrations::connect_oauth`].
 #[derive(Debug, Clone, Default)]
@@ -758,13 +768,13 @@ impl Integrations {
             identities: RwLock::new(std::collections::HashSet::new()),
             events: broadcast::channel(64).0,
             lock_root: Mutex::new(None),
-            refresh_timeout: Mutex::new(REFRESH_TIMEOUT),
+            refresh_timeouts: Mutex::new((REFRESH_TIMEOUT, REFRESH_RUN_TIMEOUT)),
         })
     }
 
-    /// Change the refresh time limit (tests).
-    pub fn set_refresh_timeout(&self, timeout: std::time::Duration) {
-        *self.refresh_timeout.lock() = timeout;
+    /// Change how long a caller waits for a refresh, and how long a refresh may run (tests).
+    pub fn set_refresh_timeouts(&self, wait: std::time::Duration, run: std::time::Duration) {
+        *self.refresh_timeouts.lock() = (wait, run);
     }
 
     /// Coordinate OAuth refreshes with other processes sharing the database through file locks under `root`
@@ -1144,16 +1154,17 @@ impl Integrations {
     /// `Credential.refresh(id, {stale: expiring, refresh})`: concurrent callers for the same credential share the
     /// running refresh and its result, including failures. The refresh runs in its own task under the cross-process
     /// file lock `credential-refresh:<id>`, re-reads the stored credential (another location or process may have
-    /// refreshed it meanwhile), takes at most 30 s and is discarded if the row changed while it ran.
+    /// refreshed it meanwhile) and is discarded if the row changed while it ran. Each caller waits at most 30 s; the
+    /// refresh runs on for up to 5 minutes and saves its result, which the next caller gets (2.7.0).
     async fn refresh_locked(&self, id: &str, implementation: Arc<dyn OAuthMethod>, stale: Stale) -> Result<Option<CredentialValue>, String> {
         use futures::FutureExt;
+        let (wait, run) = *self.refresh_timeouts.lock();
         let pending = {
             let mut pending = PENDING_REFRESHES.lock();
             match pending.get(id) {
                 Some(running) => running.clone(),
                 None => {
                     let (key, store, clock, root) = (id.to_string(), self.store.clone(), self.clock.clone(), self.lock_root.lock().clone());
-                    let timeout = *self.refresh_timeout.lock();
                     let task = tokio::spawn(async move {
                         let lease = match &root {
                             Some(root) => Some(
@@ -1165,7 +1176,7 @@ impl Integrations {
                         };
                         let result = match lease {
                             Some(Err(ref error)) => Err(error.clone()),
-                            _ => refresh_stored(&store, &clock, &key, implementation, timeout, stale).await,
+                            _ => refresh_stored(&store, &clock, &key, implementation, run, stale).await,
                         };
                         if let Some(Ok(lease)) = lease {
                             let _ = lease.release();
@@ -1179,7 +1190,7 @@ impl Integrations {
                 }
             }
         };
-        pending.await
+        tokio::time::timeout(wait, pending).await.unwrap_or_else(|_| Err(timed_out(wait)))
     }
 
     /// `createCredential`: an explicit label wins, otherwise a unique `"<name>"`, `"<name> 2"`, ... label.

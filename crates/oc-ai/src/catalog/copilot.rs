@@ -1028,7 +1028,7 @@ mod tests {
         assert_eq!(auto.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
         assert_eq!(serde_json::to_value(&auto.settings).unwrap(), json!({"baseURL": "https://login.test"}));
         assert_eq!(auto.variants.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), STANDARD_TIERS);
-        assert_eq!(auto.limit, Limit { context: 0, input: None, output: 0 });
+        assert_eq!(auto.limit, Limit { context: 200_000, input: None, output: 32_000 });
     }
 
     #[test]

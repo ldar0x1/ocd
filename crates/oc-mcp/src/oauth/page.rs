@@ -48,6 +48,19 @@ pub fn error(detail: &str, options: &CallbackPageOptions) -> String {
     )
 }
 
+/// `cancelled`: the neutral page for a sign-in the user declined (`error=access_denied` with the attempt's state).
+pub fn cancelled(options: &CallbackPageOptions) -> String {
+    let message = match &options.provider {
+        Some(provider) => format!("You didn't connect OpenCode to {}.", escape_html(provider)),
+        None => "OpenCode wasn't connected.".to_string(),
+    };
+    render_document(
+        "Authorization cancelled",
+        &render_card("cancelled", "Authorization cancelled", &message, None, "You can close this window."),
+        None,
+    )
+}
+
 fn render_card(status: &str, headline: &str, message: &str, detail: Option<&str>, footnote: &str) -> String {
     let detail = detail.map(str::trim).filter(|d| !d.is_empty());
     format!(
@@ -57,6 +70,7 @@ fn render_card(status: &str, headline: &str, message: &str, detail: Option<&str>
         <span class="icon icon-pending">{ICON_SPINNER}</span>
         <span class="icon icon-success">{ICON_CHECK}</span>
         <span class="icon icon-error">{ICON_CROSS}</span>
+        <span class="icon icon-cancelled">{ICON_DASH}</span>
       </div>
       <h1 class="headline" id="oc-headline">{headline}</h1>
       <p class="message" id="oc-message">{message}</p>
@@ -161,9 +175,11 @@ fn styles() -> String {
   .icon svg {{ display: block; }}
   .card[data-status="pending"] .icon-pending,
   .card[data-status="success"] .icon-success,
-  .card[data-status="error"] .icon-error {{ display: block; }}
+  .card[data-status="error"] .icon-error,
+  .card[data-status="cancelled"] .icon-cancelled {{ display: block; }}
   .icon-success {{ color: var(--oc-success); }}
   .icon-error {{ color: var(--oc-error); }}
+  .icon-cancelled {{ color: var(--oc-icon-base); }}
   .icon-pending {{ color: var(--oc-text-weak); }}
   .headline {{ margin: 0; font-size: 1.1875rem; font-weight: 500; line-height: 1.3; letter-spacing: -0.012em; color: var(--oc-text-strong); }}
   .message {{ margin: 0.5rem 0 0; font-size: 0.9375rem; color: var(--oc-text-base); }}
@@ -213,6 +229,8 @@ const WORDMARK: &str = r#"<svg class="wordmark" xmlns="http://www.w3.org/2000/sv
 const ICON_CHECK: &str = r#"<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="m8.5 12.5 2.4 2.4 4.6-5.4" /></svg>"#;
 
 const ICON_CROSS: &str = r#"<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="m9 9 6 6m0-6-6 6" /></svg>"#;
+
+const ICON_DASH: &str = r#"<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 12h7" /></svg>"#;
 
 const ICON_SPINNER: &str = r#"<svg class="spinner" viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9" opacity="0.2" /><path d="M21 12a9 9 0 0 0-9-9" /></svg>"#;
 

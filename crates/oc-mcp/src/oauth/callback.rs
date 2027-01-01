@@ -161,7 +161,10 @@ async fn handle_callback(State(state): State<Arc<CallbackState>>, uri: Uri, head
         html_response(400, page::error(&reason, &options))
     };
     if let Some(error) = redirect_error(param) {
-        return fail(error, "authorization_error");
+        let failed = fail(error, "authorization_error");
+        // A sign-in the user declined gets the neutral page.
+        let declined = param("state").as_deref() == Some(state.state.as_str()) && param("error").as_deref() == Some("access_denied");
+        return if declined { html_response(400, page::cancelled(&options)) } else { failed };
     }
     let returned = param("state");
     // Browsers can reach the callback without any OAuth parameters (preflights, prefetches, reloads). Only a

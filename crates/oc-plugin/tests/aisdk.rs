@@ -377,3 +377,23 @@ async fn sends_an_identity_token_as_an_ai_sdk_package_bearer_auth_not_where_the_
         assert!(!raw.contains("opencode-identity-bearer"), "{raw}");
     }
 }
+
+/// 2.7.0's `foreignConnectionKeys`: another provider's connection settings stay out of the SDK's constructor. The
+/// resolver names them in `$omit`; the rest of the settings still arrive.
+#[tokio::test]
+async fn leaves_another_providers_connection_settings_out_of_the_sdk() {
+    require_bun!();
+    let s = setup();
+    for omit in [json!([]), json!(["marker"])] {
+        let (url, server) = sse_server("one").await;
+        let mut m = model("fx", &provider_url(), json!({ "baseURL": url, "apiKey": "k", "marker": "azure-resource" }));
+        m["$omit"] = omit.clone();
+        let (_, error) = collect(&s.host, stream_request(&s, m)).await;
+        assert_eq!(error, None);
+        let raw = server.await.unwrap();
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let marker = if omit == json!([]) { json!("azure-resource") } else { Value::Null };
+        assert_eq!(body["fixture"]["sdk"]["marker"], marker, "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("authorization: bearer k"), "{raw}");
+    }
+}

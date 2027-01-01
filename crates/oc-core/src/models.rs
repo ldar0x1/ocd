@@ -1472,7 +1472,7 @@ impl Models {
         kind: crate::plugin_request::Kind,
         agent: &str,
     ) -> anyhow::Result<ResolvedModel> {
-        self.resolve_with(key, catalog, session_id, session_model, config_model, &Fallbacks::of(&self.db, session_id), kind, agent).await
+        self.resolve_with(key, entries, catalog, session_id, session_model, config_model, &Fallbacks::of(&self.db, session_id), kind, agent).await
     }
 
     /// [`Models::resolve_for_session`] with what a session without a model of its own falls back on.
@@ -1480,6 +1480,7 @@ impl Models {
     pub async fn resolve_with(
         &self,
         key: Option<&str>,
+        entries: &[Entry],
         catalog: &Catalog,
         session_id: &str,
         session_model: Option<&ModelRef>,
