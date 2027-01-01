@@ -305,6 +305,14 @@ impl Conn {
         }
     }
 
+    /// Like `start`, and re-lists catalogs when joining an already open shared connection (2.7.0 #76647).
+    fn reconnect(&self) -> BoxFuture<'_, ()> {
+        match self {
+            Conn::Pooled(pooled) => pooled.reconnect(),
+            Conn::Direct(_) | Conn::Invalid { .. } => self.start(),
+        }
+    }
+
     fn stop(&self) -> BoxFuture<'_, ()> {
         match self {
             Conn::Direct(link) => link.stop(),
@@ -382,6 +390,13 @@ impl Entry {
 
     fn conn(&self) -> &Conn {
         self.conn.get().expect("entry connection")
+    }
+
+    /// `restart`: a manual reconnect keeps the last tools until the new connection lists its own.
+    async fn restart(&self) {
+        self.advance(Transition::Reset(self.snapshot(None)));
+        self.conn().stop().await;
+        self.conn().reconnect().await;
     }
 
     /// `advance`: every phase change goes through here. Returns whether retained tools appeared or vanished, so the
@@ -746,6 +761,22 @@ struct AttachedEntry {
     id: u64,
     connection: Arc<Connection>,
     tools: Mutex<Vec<Tool>>,
+    /// The skills it lists through MCP Skills (2.7.0 #77016).
+    skills: Mutex<Vec<crate::skills::SkillEntry>>,
+}
+
+impl AttachedEntry {
+    fn lists_skill(&self, uri: &str) -> bool {
+        self.skills.lock().iter().any(|skill| crate::skills::entry_uri(skill) == uri)
+    }
+
+    /// Lists the skills again, waiting at most [`FALLBACK_LIST_TIMEOUT`].
+    async fn list_skills(&self) -> Result<Vec<crate::skills::SkillEntry>, String> {
+        match tokio::time::timeout(FALLBACK_LIST_TIMEOUT, self.connection.skills()).await {
+            Ok(listed) => listed.map_err(|error| error.to_string()),
+            Err(_) => Err("Operation timed out after '5s'".into()),
+        }
+    }
 }
 
 /// Bounds re-listing the tools of an attached connection that takes over the top of its stack
@@ -1007,9 +1038,7 @@ impl McpManager {
         *entry.integration_id.lock() = next.clone();
         *entry.definition.lock() = entry.identity.as_deref().and_then(|id| identities.and_then(|i| i.definition(id)));
         if entry.needs_auth() {
-            entry.advance(Transition::Reset(entry.snapshot(None)));
-            entry.conn().stop().await;
-            entry.conn().start().await;
+            entry.restart().await;
             return;
         }
         if next != previous {
@@ -1432,10 +1461,7 @@ impl McpManager {
         self.transition(move |this| async move {
             let _guard = this.inner.locks.lock(&server).await;
             let entry = this.require(&server)?;
-            // `restart`: a manual reconnect keeps the last tools until the new connection lists its own.
-            entry.advance(Transition::Reset(entry.snapshot(None)));
-            entry.conn().stop().await;
-            entry.conn().start().await;
+            entry.restart().await;
             Ok(())
         })
         .await
@@ -1700,7 +1726,7 @@ impl McpManager {
             .map(|part| {
                 // MCP Apps keep a view's CSP and permissions in its `_meta`.
                 let meta = part.get("_meta").and_then(Value::as_object).cloned();
-                if part.get("text").is_some() {
+                if part.get("text").is_some_and(Value::is_string) {
                     ResourceContentPart::Text {
                         uri: s(part, "uri").unwrap_or_default(),
                         text: s(part, "text").unwrap_or_default(),
@@ -1729,23 +1755,50 @@ impl McpManager {
     }
 
     /// `skills()`: the skill entries servers list through MCP Skills, or, for a server that is down, the ones it kept.
-    /// None without `mcp_skills`. Experimental: MCP Skills is a beta extension.
+    /// An attached client's skill shadows a configured server's skill of the same URI, as in [`McpManager::get_skill`]
+    /// and [`McpManager::read_skill`]. None without `mcp_skills`. Experimental: MCP Skills is a beta extension.
     pub fn skills(&self) -> Vec<(String, crate::skills::SkillEntry)> {
         if !self.inner.options.skills {
             return vec![];
         }
+        let clients: Vec<(String, crate::skills::SkillEntry)> = self
+            .inner
+            .attached
+            .lock()
+            .iter()
+            .filter_map(|(name, stack)| stack.last().map(|top| (name, top.skills.lock().clone())))
+            .flat_map(|(name, skills)| skills.into_iter().map(move |skill| (name.clone(), skill)))
+            .collect();
+        let shadowed: std::collections::HashSet<(&str, &str)> =
+            clients.iter().map(|(server, skill)| (server.as_str(), crate::skills::entry_uri(skill))).collect();
         let entries: Vec<(String, Arc<Entry>)> = self.inner.entries.lock().iter().map(|(n, e)| (n.clone(), e.clone())).collect();
-        entries
+        let configured: Vec<(String, crate::skills::SkillEntry)> = entries
             .into_iter()
             .flat_map(|(name, entry)| {
                 let listed = entry.conn.get().and_then(Conn::skills).or_else(|| entry.retained().map(|r| r.skills)).unwrap_or_default();
                 listed.iter().map(|skill| (name.clone(), skill.clone())).collect::<Vec<_>>()
             })
-            .collect()
+            .filter(|(server, skill)| !shadowed.contains(&(server.as_str(), crate::skills::entry_uri(skill))))
+            .collect();
+        configured.into_iter().chain(clients.iter().cloned()).collect()
+    }
+
+    /// The attached client that answers for a skill of `server`: the newest one under the name, when it lists the skill
+    /// or no configured server has the name. Fails when that client offers no skills.
+    fn skill_client(&self, server: &str, uri: &str) -> Result<Option<Arc<Connection>>, McpError> {
+        let top = self.inner.attached.lock().get(server).and_then(|stack| stack.last().cloned());
+        let Some(top) = top.filter(|top| top.lists_skill(uri) || self.entry(server).is_none()) else { return Ok(None) };
+        if !top.connection.offers_skills() {
+            return Err(no_skills(server));
+        }
+        Ok(Some(top.connection.clone()))
     }
 
     /// `getSkill`: one skill of a server by its `SKILL.md` URI, listed or not (`skills/get`). No file is read.
     pub async fn get_skill(&self, server: &str, uri: &str) -> Result<crate::skills::SkillEntry, McpError> {
+        if let Some(client) = self.skill_client(server, uri)? {
+            return client.get_skill(uri).await;
+        }
         let (entry, connection) = self.connected(server).await.map_err(|e| McpError::other(e.to_string()))?;
         let Some(connection) = connection else { return Err(McpError::other(entry.unavailable(server))) };
         let name = server.to_string();
@@ -1755,7 +1808,7 @@ impl McpManager {
                 let name = name.clone();
                 async move {
                     if !c.offers_skills() {
-                        return Err(McpError::other(format!("MCP server \"{name}\" does not offer skills")));
+                        return Err(no_skills(&name));
                     }
                     c.get_skill(uri).await
                 }
@@ -1771,6 +1824,9 @@ impl McpManager {
         skill: &crate::skills::SkillEntry,
         reference: Option<&str>,
     ) -> Result<crate::skills::SkillFile, McpError> {
+        if let Some(client) = self.skill_client(server, crate::skills::entry_uri(skill))? {
+            return client.read_skill(skill, reference).await;
+        }
         let (entry, connection) = self.connected(server).await.map_err(|e| McpError::other(e.to_string()))?;
         let Some(connection) = connection else { return Err(McpError::other(entry.unavailable(server))) };
         let name = server.to_string();
@@ -1780,7 +1836,7 @@ impl McpManager {
                 let name = name.clone();
                 async move {
                     if !c.offers_skills() {
-                        return Err(McpError::other(format!("MCP server \"{name}\" does not offer skills")));
+                        return Err(no_skills(&name));
                     }
                     c.read_skill(skill, reference).await
                 }
@@ -2236,7 +2292,7 @@ impl McpManager {
         }
         let options = &self.inner.options;
         let connection = Arc::new(
-            Connection::attach(name, transport, events, &options.directory, options.elicitation.clone(), &options.client_info)
+            Connection::attach(name, transport, events, &options.directory, options.elicitation.clone(), &options.client_info, options.skills)
                 .await?,
         );
         // Set before the first tool list, so a connection closing meanwhile is never added to the stack; once added,
@@ -2262,13 +2318,29 @@ impl McpManager {
                 return Err(ConnectError::connect(name, error.to_string()));
             }
         };
+        // A failed list keeps the client attached without skills, matching configured connections.
+        let skills = if connection.offers_skills() {
+            connection.skills().await.unwrap_or_else(|error| {
+                tracing::warn!(server = %name, error = %error, "mcp skills list failed");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
         let _guard = self.inner.attached_locks.lock(name).await;
         if state.closed.load(Ordering::SeqCst) || self.closing() {
             connection.close().await;
             return Err(ConnectError::connect(name, "Connection closed"));
         }
         let id = self.inner.next_attached.fetch_add(1, Ordering::SeqCst);
-        let entry = Arc::new(AttachedEntry { id, connection: connection.clone(), tools: Mutex::new(attached_tools(name, listed)) });
+        let previous = self.inner.attached.lock().get(name).and_then(|stack| stack.last().map(|top| top.skills.lock().clone()));
+        let skills_changed = previous.unwrap_or_default() != skills;
+        let entry = Arc::new(AttachedEntry {
+            id,
+            connection: connection.clone(),
+            tools: Mutex::new(attached_tools(name, listed)),
+            skills: Mutex::new(skills),
+        });
         self.inner.attached.lock().entry(name.to_string()).or_default().push(entry.clone());
         *state.id.lock() = Some(id);
         {
@@ -2281,9 +2353,23 @@ impl McpManager {
                 }));
             });
         }
+        if connection.offers_skills() {
+            // MCP Skills announces a changed skill list as a resource list change.
+            let (weak, name, entry) = (Arc::downgrade(&self.inner), name.to_string(), Arc::downgrade(&entry));
+            connection.on_resources_changed(move || {
+                let (weak_inner, name, entry) = (weak.clone(), name.clone(), entry.clone());
+                Callbacks(weak.clone()).run(Box::pin(async move {
+                    let (Some(inner), Some(entry)) = (weak_inner.upgrade(), entry.upgrade()) else { return };
+                    McpManager { inner }.refresh_attached_skills(&name, &entry).await;
+                }));
+            });
+        }
         let count = entry.tools.lock().len();
         tracing::info!(server = %name, tools = count, "mcp client attached");
         self.publish(McpEvent::ToolsChanged { server: name.to_string() });
+        if skills_changed {
+            self.publish(McpEvent::SkillsChanged { server: name.to_string() });
+        }
         Ok(Attachment { manager: Arc::downgrade(&self.inner), name: name.to_string(), id, done: false })
     }
 
@@ -2291,13 +2377,35 @@ impl McpManager {
     /// that stalls after announcing a change cannot hold the lock; a failed list publishes nothing.
     async fn refresh_attached(&self, name: &str, entry: &Arc<AttachedEntry>) {
         let _guard = self.inner.attached_locks.lock(name).await;
-        let top = self.inner.attached.lock().get(name).and_then(|stack| stack.last().cloned());
-        if !top.is_some_and(|top| Arc::ptr_eq(&top, entry)) {
+        if !self.serves(name, entry) {
             return;
         }
         let Ok(Ok(listed)) = tokio::time::timeout(FALLBACK_LIST_TIMEOUT, entry.connection.tools()).await else { return };
         *entry.tools.lock() = attached_tools(name, listed);
         self.publish(McpEvent::ToolsChanged { server: name.to_string() });
+    }
+
+    /// Whether `entry` is the connection that serves its name now.
+    fn serves(&self, name: &str, entry: &Arc<AttachedEntry>) -> bool {
+        self.inner.attached.lock().get(name).and_then(|stack| stack.last()).is_some_and(|top| Arc::ptr_eq(top, entry))
+    }
+
+    /// Lists the skills of the top connection again after it reported a resource list change; an equal list publishes
+    /// nothing.
+    async fn refresh_attached_skills(&self, name: &str, entry: &Arc<AttachedEntry>) {
+        let _guard = self.inner.attached_locks.lock(name).await;
+        if !self.serves(name, entry) {
+            return;
+        }
+        match entry.list_skills().await {
+            Ok(listed) => {
+                let previous = std::mem::replace(&mut *entry.skills.lock(), listed.clone());
+                if previous != listed {
+                    self.publish(McpEvent::SkillsChanged { server: name.to_string() });
+                }
+            }
+            Err(error) => tracing::warn!(server = %name, error = %error, "mcp skills list failed"),
+        }
     }
 
     async fn detach_locked(&self, name: &str, id: u64) {
@@ -2322,6 +2430,9 @@ impl McpManager {
         entry.connection.close().await;
         let Some(next) = next else {
             self.publish(McpEvent::ToolsChanged { server: name.to_string() });
+            if entry.connection.offers_skills() {
+                self.publish(McpEvent::SkillsChanged { server: name.to_string() });
+            }
             return;
         };
         // Closing an idle connection changes nothing visible.
@@ -2338,6 +2449,16 @@ impl McpManager {
         let current = next.tools.lock().clone();
         if *entry.tools.lock() != current || previous != current {
             self.publish(McpEvent::ToolsChanged { server: name.to_string() });
+        }
+        let previous = next.skills.lock().clone();
+        if next.connection.offers_skills()
+            && let Ok(listed) = next.list_skills().await
+        {
+            *next.skills.lock() = listed;
+        }
+        let current = next.skills.lock().clone();
+        if *entry.skills.lock() != current || previous != current {
+            self.publish(McpEvent::SkillsChanged { server: name.to_string() });
         }
     }
 
@@ -2364,6 +2485,10 @@ fn tool_call_error(server: &str, tool: &str, owner: &str, error: &McpError) -> M
         error => format!("MCP tool \"{tool}\" on {owner} \"{server}\" failed: {error}"),
     };
     ManagerError::ToolCall { server: server.to_string(), tool: tool.to_string(), message }
+}
+
+fn no_skills(server: &str) -> McpError {
+    McpError::other(format!("MCP server \"{server}\" does not offer skills"))
 }
 
 fn attached_tools(name: &str, listed: Vec<serde_json::Map<String, Value>>) -> Vec<Tool> {

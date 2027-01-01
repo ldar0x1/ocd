@@ -92,7 +92,7 @@ async fn connect() -> Connected {
     let _ = fake.transport.set(Arc::downgrade(&transport));
     let transport: Arc<dyn Transport> = transport;
     let dir = tempfile::tempdir().unwrap();
-    let connection = Connection::attach("fixture", transport, rx, dir.path(), None, &ClientInfo::default()).await.unwrap();
+    let connection = Connection::attach("fixture", transport, rx, dir.path(), None, &ClientInfo::default(), false).await.unwrap();
     let connection = Arc::new(connection);
     let closed: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen = closed.clone();

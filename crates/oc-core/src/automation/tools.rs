@@ -61,7 +61,7 @@ pub fn confine(mut registry: oc_tools::registry::Registry, location: &oc_schema:
 pub fn namespace() -> Namespace {
     Namespace {
         name: NAMESPACE.into(),
-        description: "Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP server pushes an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.".into(),
+        description: "Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP server sends an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.".into(),
     }
 }
 

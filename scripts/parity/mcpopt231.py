@@ -175,16 +175,17 @@ def mcpopt231_automation_event_fires(ctx):
     """An automation with an `event` trigger (`automations: true`), created by the model with
     `automation_create`: the watch's stream opens with the trigger's arguments, the server's event fires the
     prompt into the session with the event quoted as untrusted data, a heartbeat and the event move `event_position`,
-    and an event the payload schema refuses is dropped by the MCP client, so the watch stays active (2.4.1)."""
+    and an event the payload schema refuses is dropped by the MCP client, so the watch stays active (2.4.1). A type delivered by webhook alone and arguments its schema refuses are turned
+    down first (a polled type is watched too since 2.7.0, `mcp270`)."""
     files = os.path.join(ctx.state, "mcp")
     emit, wire = os.path.join(files, "emit"), os.path.join(files, "wire")
     servers = {"jobs": {"type": "local", "protocol": "2026-07-28",
-                        "command": [sys.executable, SERVER, "--events", f"--emit={emit}", f"--wire-log={wire}"]}}
+                        "command": [sys.executable, SERVER, "--events", "--poll", f"--emit={emit}", f"--wire-log={wire}"]}}
     create = {"name": "On job", "trigger": {"type": "event", "server": "jobs", "event": "job.finished", "args": {"job": "j1"}},
               "action": {"type": "prompt", "prompt": "Report the finished job."}}
     _boot_events(ctx, [
         {"tools": [{"name": "automation_create", "id": "call_1",
-                    "args": {**create, "trigger": {**create["trigger"], "event": "poll.only"}}}]},
+                    "args": {**create, "trigger": {**create["trigger"], "event": "hook.only"}}}]},
         {"tools": [{"name": "automation_create", "id": "call_2",
                     "args": {**create, "trigger": {**create["trigger"], "args": {"job": 1}}}}]},
         {"tools": [{"name": "automation_create", "id": "call_3", "args": create}]},

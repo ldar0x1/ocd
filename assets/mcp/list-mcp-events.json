@@ -27,6 +27,16 @@
       "event": {
        "type": "string"
       },
+      "title": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
       "description": {
        "anyOf": [
         {

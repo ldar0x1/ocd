@@ -63,7 +63,8 @@ async fn harness() -> H {
         events: true,
         event_pages: Some(vec![vec![
             json!({"name": "job.finished", "description": "A job ended", "delivery": ["push"], "inputSchema": {}, "payloadSchema": {"type": "object"}}),
-            json!({"name": "job.polled", "delivery": ["poll"], "inputSchema": {}, "payloadSchema": {}}),
+            json!({"name": "job.polled", "title": "Job polled", "description": "A job was polled", "delivery": ["poll"], "inputSchema": {}, "payloadSchema": {"type": "object"}}),
+            json!({"name": "job.webhook", "delivery": ["webhook"], "inputSchema": {}, "payloadSchema": {}}),
         ]]),
         ..Default::default()
     })
@@ -154,7 +155,7 @@ impl H {
 }
 
 #[tokio::test]
-async fn lists_one_servers_push_events_after_asking_permission() {
+async fn lists_one_servers_push_and_poll_events_after_asking_permission() {
     let h = harness().await;
     let ids = h.ids().await;
     assert!(ids.contains(&"opencode_list_mcp_events".to_string()), "{ids:?}");
@@ -163,7 +164,7 @@ async fn lists_one_servers_push_events_after_asking_permission() {
     let result = h.list(&session, json!({"server": "jobs"})).await.unwrap();
     assert_eq!(
         serde_json::to_string(&result.output.unwrap()).unwrap(),
-        r#"{"events":[{"server":"jobs","event":"job.finished","description":"A job ended","args":{},"data":{"type":"object"}}]}"#
+        r#"{"events":[{"server":"jobs","event":"job.finished","description":"A job ended","args":{},"data":{"type":"object"}},{"server":"jobs","event":"job.polled","title":"Job polled","description":"A job was polled","args":{},"data":{"type":"object"}}]}"#
     );
     // The permission is asked per server, and denying it refuses the listing.
     let denied = h.session(vec![rule("*", "*", "allow"), rule("opencode_list_mcp_events", "jobs", "deny")]).await;

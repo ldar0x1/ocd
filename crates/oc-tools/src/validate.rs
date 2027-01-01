@@ -98,6 +98,57 @@ pub fn validate(schema: &Value, value: &Value, flavor: Flavor) -> Vec<Issue> {
     issues
 }
 
+/// A valid `value` with its keys in the order decoding through the schema's codec leaves them: an object's declared
+/// properties in schema order, then its other keys as sent, at every level. A schema without a codec (one with a
+/// `pattern`) leaves the value as it is.
+pub fn in_schema_order(schema: &Value, value: Value) -> Value {
+    if has_key(schema, "pattern") {
+        return value;
+    }
+    ordered(schema, schema, value)
+}
+
+fn ordered(root: &Value, schema: &Value, value: Value) -> Value {
+    if let Some((target, _)) = schema.get("$ref").and_then(Value::as_str).and_then(|reference| resolve_ref(root, reference)) {
+        return ordered(root, target, value);
+    }
+    if let Some(members) = schema.get("anyOf").or_else(|| schema.get("oneOf")).and_then(Value::as_array) {
+        let matching = members.iter().find(|member| {
+            let mut issues = Vec::new();
+            check(root, member, &value, &mut Vec::new(), Flavor::Json, &mut issues);
+            issues.is_empty()
+        });
+        return match matching {
+            Some(member) => ordered(root, member, value),
+            None => value,
+        };
+    }
+    match value {
+        Value::Object(mut object) => {
+            let mut out = Map::new();
+            for (key, property) in schema.get("properties").and_then(Value::as_object).into_iter().flatten() {
+                if let Some(item) = object.shift_remove(key) {
+                    out.insert(key.clone(), ordered(root, property, item));
+                }
+            }
+            let rest = schema.get("additionalProperties").filter(|additional| additional.is_object());
+            for (key, item) in object {
+                let item = match rest {
+                    Some(additional) => ordered(root, additional, item),
+                    None => item,
+                };
+                out.insert(key, item);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => match schema.get("items").filter(|items| items.is_object()) {
+            Some(each) => Value::Array(items.into_iter().map(|item| ordered(root, each, item)).collect()),
+            None => Value::Array(items),
+        },
+        other => other,
+    }
+}
+
 fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Option<(&'a Value, String)> {
     let rest = reference.strip_prefix("#/")?;
     let mut parts = rest.split('/');
@@ -429,6 +480,28 @@ fn check_multiple(schema: &Map<String, Value>, value: f64, path: &mut [PathSegme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn puts_arguments_in_schema_order_at_every_level() {
+        let schema = json!({
+            "type": "object",
+            "$defs": {"point": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}}},
+            "properties": {
+                "a": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/point"}]},
+                "b": {"type": "array", "items": {"$ref": "#/$defs/point"}},
+                "c": {"type": "string"},
+            },
+        });
+        let value = json!({"z": 1, "c": "c", "more": {"q": 1, "p": 2}, "b": [{"y": 2, "x": 1}], "a": {"y": 2, "x": 1}});
+        assert_eq!(
+            in_schema_order(&schema, value.clone()).to_string(),
+            r#"{"a":{"x":1,"y":2},"b":[{"x":1,"y":2}],"c":"c","z":1,"more":{"q":1,"p":2}}"#
+        );
+        // A schema upstream can't make a codec of decodes nothing.
+        let mut pattern = schema;
+        pattern["properties"]["c"]["pattern"] = json!("^c$");
+        assert_eq!(in_schema_order(&pattern, value.clone()).to_string(), value.to_string());
+    }
     use serde_json::json;
 
     fn read_schema() -> Value {

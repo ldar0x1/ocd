@@ -449,6 +449,27 @@ impl Link {
         }
     }
 
+    /// Re-lists the live connection's catalogs and announces each change (`refresh`, 2.7.0 #76647). The caller holds the
+    /// lock. Returns the failure when the server refused the credential and the connection was closed.
+    pub async fn refresh(&self) -> Option<Status> {
+        let client = self.client()?;
+        match self.refresh_tools(&client).await {
+            Ok(()) => self.input.events.changed(Kind::Tools).await,
+            // The caller already holds the lock, so close directly instead of going through `refused`.
+            Err(McpError::NeedsAuth { message, .. }) => {
+                let status = Status::NeedsAuth { error: message };
+                self.input.events.closed(status.clone(), None).await;
+                return Some(status);
+            }
+            // A failed refresh keeps the last list, so other holders of a shared connection stay usable.
+            Err(error) => tracing::warn!(server = %self.input.name, error = %error, "mcp tools list failed"),
+        }
+        self.input.events.changed(Kind::Resources).await;
+        self.when_live(&client, |this, client| Box::pin(async move { this.refresh_prompts(&client).await }));
+        self.when_live(&client, |this, client| Box::pin(async move { this.refresh_skills(&client).await }));
+        None
+    }
+
     /// Closes the connection and empties every catalog. The caller holds the lock.
     pub fn stop(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {

@@ -334,17 +334,18 @@ impl McpPool {
         slot.link().stop().await;
     }
 
-    /// Registers `holder` on the key's slot, opening it if needed, and starts its attempt. `None` when the key can't
-    /// be shared.
-    fn acquire(&self, key: &str, input: Opening, holder: &Arc<Holder>) -> Option<Claim> {
+    /// Registers `holder` on the key's slot, opening it if needed, and starts its attempt. The flag says whether the
+    /// slot was already connected. `None` when the key can't be shared.
+    fn acquire(&self, key: &str, input: Opening, holder: &Arc<Holder>) -> Option<(Claim, bool)> {
         if self.unpoolable(key) {
             return None;
         }
         let existing = self.inner.slots.lock().get(key).cloned();
+        let reused = existing.as_ref().is_some_and(|slot| slot.connected.load(Ordering::SeqCst));
         let slot = existing.unwrap_or_else(|| self.open(key, input));
         slot.holders.lock().push(holder.clone());
         self.connect(&slot);
-        Some(Claim { slot, holder: holder.clone() })
+        Some((Claim { slot, holder: holder.clone() }, reused))
     }
 
     /// A Location's connection to a server that may be shared (`connection`).
@@ -623,7 +624,7 @@ impl Pooled {
     }
 
     /// Resolves false when the key can't be shared, leaving the start to the Location's own connection.
-    async fn join(&self, selected: &Selection) -> bool {
+    async fn join(&self, selected: &Selection, refresh: bool) -> bool {
         let events = self.input.events.clone();
         events.connecting().await;
         let holder = Arc::new_cyclic(|weak: &Weak<Holder>| {
@@ -654,7 +655,7 @@ impl Pooled {
             skills: self.input.skills,
             apps: self.input.apps,
         };
-        let Some(claim) = self.pool.acquire(&selected.key, opening, &holder) else { return false };
+        let Some((claim, reused)) = self.pool.acquire(&selected.key, opening, &holder) else { return false };
         let slot = claim.slot.clone();
         {
             let mut state = self.state.lock();
@@ -675,6 +676,20 @@ impl Pooled {
                 true
             }
             Outcome::Connected => {
+                if refresh && reused {
+                    // Re-list before announcing connected, so an explicit reconnect picks up the server's changes (even
+                    // without list_changed) and tells every holder without closing their in-flight requests.
+                    let failure = {
+                        let _guard = slot.lock.lock().await;
+                        slot.link().refresh().await
+                    };
+                    if let Some(failure) = failure {
+                        self.clear().await;
+                        events.failed(failure, None).await;
+                        events.settled().await;
+                        return true;
+                    }
+                }
                 {
                     let mut state = self.state.lock();
                     state.shared = Some(slot.link().clone());
@@ -689,6 +704,15 @@ impl Pooled {
 
     /// Joins the shared connection, or connects on its own. The caller holds the Location's lock.
     pub fn start(&self) -> BoxFuture<'_, ()> {
+        self.begin(false)
+    }
+
+    /// Like [`Pooled::start`], and re-lists catalogs when joining an already open shared connection.
+    pub fn reconnect(&self) -> BoxFuture<'_, ()> {
+        self.begin(true)
+    }
+
+    fn begin(&self, refresh: bool) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if let ServerConfig::Local(local) = &self.input.config
                 && local.cwd.is_none()
@@ -698,7 +722,7 @@ impl Pooled {
             }
             let selected = (self.select)().await;
             self.state.lock().selected = Some(selected.clone());
-            if !self.pool.unpoolable(&selected.key) && self.join(&selected).await {
+            if !self.pool.unpoolable(&selected.key) && self.join(&selected, refresh).await {
                 return;
             }
             let own = if self.pool.inner.legacy.lock().contains(&selected.key) { self.older.clone() } else { self.configured.clone() };

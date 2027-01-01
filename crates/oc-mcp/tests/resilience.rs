@@ -785,6 +785,44 @@ async fn retries_a_resource_read_after_a_transient_http_failure() {
     place.manager.shutdown().await;
 }
 
+/// 2.7.0 (#76605): a `resources/read` result that breaks the schema fails that read alone, without the schema's text.
+#[tokio::test]
+async fn a_resource_read_with_an_invalid_result_says_only_that_it_was_invalid() {
+    const INVALID: &str =
+        "The MCP server returned an invalid response to resources/read. Other tools on this server may still work.";
+    let server = Legacy::serve().await;
+    let served: Arc<Mutex<Value>> = Arc::default();
+    let answer = served.clone();
+    server.intercept(move |_, _, body| {
+        let body = body.filter(|body| body["method"] == "resources/read")?;
+        let message = json!({"jsonrpc": "2.0", "id": body["id"], "result": answer.lock().clone()});
+        Some(Box::pin(async move { reply(200, message, None) }) as Reply)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::one(Options::new(dir.path()), server.legacy()).await;
+    assert_eq!(place.settled().await, Status::Connected);
+    for invalid in [
+        json!({}),
+        json!({"contents": {}}),
+        json!({"contents": [{"uri": "file:///readme"}]}),
+        json!({"contents": [{"text": "no uri"}]}),
+        json!({"contents": [{"uri": "file:///readme", "text": "x", "mimeType": 1}]}),
+        json!({"contents": [{"uri": "file:///readme", "blob": "not base64!"}]}),
+    ] {
+        *served.lock() = invalid.clone();
+        let error = place.manager.read_resource("fixture", "file:///readme").await.unwrap_err();
+        assert_eq!(error.to_string(), INVALID, "{invalid}");
+    }
+    for valid in [json!([]), json!([{"uri": "u", "text": ""}]), json!([{"uri": "u", "blob": "aGk="}]), json!([{"uri": "u", "blob": "aGk"}])] {
+        *served.lock() = json!({"contents": valid});
+        let read = place.manager.read_resource("fixture", "file:///readme").await.unwrap().unwrap();
+        assert_eq!(read.contents.len(), valid.as_array().unwrap().len());
+    }
+    assert_eq!(place.status(), Status::Connected);
+    place.echo().await.unwrap();
+    place.manager.shutdown().await;
+}
+
 /// #67897 (#66073): a legacy server that refuses a forgotten session with a 400 "No valid session ID provided", as a
 /// JSON-RPC error or as plain text, reconnects.
 #[tokio::test]

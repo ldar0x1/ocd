@@ -12,6 +12,10 @@ Flags:
   --events          offer MCP Events: `events/list` lists `job.finished` (push, `{job: string}` arguments) and
                     `poll.only`; each `events/stream` is held open and gets `notifications/events/active` (with a
                     30 s heartbeat grant)
+  --poll            with --events: also list `job.polled` (poll, with a `title`, the same arguments and payload) and
+                    `hook.only` (webhook), and answer `events/poll`: cursor `p<n>` after n events, asking for the next
+                    poll at once
+  --poll-emit=PATH  with --poll: the events a poll returns, JSON lines `{"eventId", "data"}`
   --params-log=PATH with --events: append the params (without the `_meta` envelope) of every `events/*` request
   --emit=PATH       with --events: while PATH holds JSON lines `{"eventId", "data", "cursor"}`, send each line once as
                     `notifications/events/event` (name `job.finished`) on every open stream
@@ -44,6 +48,7 @@ EVENTS = "--events" in ARGS
 SKILLS = "--skills" in ARGS
 PID_FILE, WIRE_LOG, EMIT, PARAMS_LOG = opt("pid-file"), opt("wire-log"), opt("emit"), opt("params-log")
 TAMPER = opt("tamper")
+POLL, POLL_EMIT = "--poll" in ARGS, opt("poll-emit")
 SUBSCRIPTION = "io.modelcontextprotocol/subscriptionId"
 lock = threading.Lock()
 streams = []  # open events/stream request ids
@@ -81,6 +86,24 @@ EVENT_TYPES = [
      "payloadSchema": {"type": "object", "properties": {"status": {"type": "string"}}, "required": ["status"]}},
     {"name": "poll.only", "delivery": ["poll"], "inputSchema": {}, "payloadSchema": {}},
 ]
+if POLL:
+    EVENT_TYPES = [EVENT_TYPES[0],
+                   {"name": "job.polled", "title": "Job polled", "delivery": ["poll"],
+                    "inputSchema": EVENT_TYPES[0]["inputSchema"], "payloadSchema": EVENT_TYPES[0]["payloadSchema"]},
+                   {"name": "hook.only", "delivery": ["webhook"], "inputSchema": {}, "payloadSchema": {}}]
+
+
+def polled(cursor):
+    """The `events/poll` result after `cursor` (from now without one)."""
+    try:
+        with open(POLL_EMIT or "") as f:
+            lines = [json.loads(line) for line in f.read().splitlines() if line.strip()]
+    except OSError:
+        lines = []
+    seen = int(cursor[1:]) if cursor else len(lines)
+    return {"events": [{"eventId": e["eventId"], "name": "job.polled", "timestamp": "2026-11-10T00:00:00Z",
+                        "data": e.get("data", {})} for e in lines[seen:]],
+            "cursor": f"p{len(lines)}", "truncated": False, "hasMore": False, "nextPollMs": 0}
 
 
 SKILL_FILES = {
@@ -183,6 +206,8 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": wrap({"content": [{"type": "text", "text": "ok"}]})})
     elif method == "events/list" and EVENTS:
         send({"jsonrpc": "2.0", "id": mid, "result": wrap({"events": EVENT_TYPES})})
+    elif method == "events/poll" and POLL:
+        send({"jsonrpc": "2.0", "id": mid, "result": wrap(polled(params.get("cursor")))})
     elif method == "events/stream" and EVENTS:
         with lock:
             streams.append(mid)

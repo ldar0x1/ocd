@@ -84,6 +84,10 @@ static ISO_8601: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
     .expect("ISO 8601 pattern")
 });
 
+pub(crate) fn iso_8601(timestamp: &str) -> bool {
+    ISO_8601.is_match(timestamp)
+}
+
 /// `Schema.Int`: a JSON number that is a safe integer.
 pub(crate) fn int(value: &Value) -> Option<i64> {
     match value {
@@ -112,10 +116,19 @@ type Callback = Arc<dyn Fn() + Send + Sync>;
 struct Callbacks {
     on_error: Option<Arc<dyn Fn(&McpError) + Send + Sync>>,
     on_close: Option<Callback>,
-    tools: Option<Callback>,
-    prompts: Option<Callback>,
-    resources: Option<Callback>,
+    /// The consumers of the announced list changes, by [`Listing`].
+    lists: [Option<Callback>; 3],
+    /// Changes announced before their consumer registered, as during the first list (`missed`, 2.7.0 #76125).
+    missed: [bool; 3],
     events_list_changed: Option<Callback>,
+}
+
+/// A list a server announces changes of.
+#[derive(Debug, Clone, Copy)]
+enum Listing {
+    Tools,
+    Prompts,
+    Resources,
 }
 
 /// One `subscriptions/listen` stream's state machine (`_listenState`): opening until the server acknowledges it,
@@ -235,7 +248,8 @@ pub struct Client {
     instructions: RwLock<Option<String>>,
     negotiated: RwLock<Option<String>>,
     callbacks: RwLock<Callbacks>,
-    list_changed: RwLock<(bool, bool, bool)>,
+    /// The lists the server announces changes of: tools, prompts and resources.
+    announced: RwLock<(bool, bool, bool)>,
     /// Live `subscriptions/listen` streams, by their request id (`listen:N`).
     listens: Mutex<HashMap<String, ListenState>>,
     next_listen: AtomicI64,
@@ -292,7 +306,7 @@ impl Client {
             instructions: RwLock::new(None),
             negotiated: RwLock::new(None),
             callbacks: RwLock::new(Callbacks::default()),
-            list_changed: RwLock::new((false, false, false)),
+            announced: RwLock::new((false, false, false)),
             listens: Mutex::new(HashMap::new()),
             next_listen: AtomicI64::new(0),
             event_streams: Mutex::new(HashMap::new()),
@@ -351,14 +365,41 @@ impl Client {
         self.callbacks.write().on_close = Some(Arc::new(f));
     }
     pub fn set_on_tools_changed(&self, f: impl Fn() + Send + Sync + 'static) {
-        self.callbacks.write().tools = Some(Arc::new(f));
+        self.set_on_list_changed(Listing::Tools, Arc::new(f));
     }
     pub fn set_on_prompts_changed(&self, f: impl Fn() + Send + Sync + 'static) {
-        self.callbacks.write().prompts = Some(Arc::new(f));
+        self.set_on_list_changed(Listing::Prompts, Arc::new(f));
     }
     pub fn set_on_resources_changed(&self, f: impl Fn() + Send + Sync + 'static) {
-        self.callbacks.write().resources = Some(Arc::new(f));
+        self.set_on_list_changed(Listing::Resources, Arc::new(f));
     }
+
+    /// `onChanged`: a change announced before its consumer registered is replayed on registration, once.
+    fn set_on_list_changed(&self, listing: Listing, callback: Callback) {
+        let missed = {
+            let mut callbacks = self.callbacks.write();
+            callbacks.lists[listing as usize] = Some(callback.clone());
+            std::mem::take(&mut callbacks.missed[listing as usize])
+        };
+        if missed {
+            callback();
+        }
+    }
+
+    /// Tells the list's consumer, or remembers the change until there is one.
+    fn list_changed(&self, listing: Listing) {
+        let callback = {
+            let mut callbacks = self.callbacks.write();
+            if callbacks.lists[listing as usize].is_none() {
+                callbacks.missed[listing as usize] = true;
+            }
+            callbacks.lists[listing as usize].clone()
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
     /// `notifications/events/list_changed`, which a `subscriptions/listen` stream with `eventsListChanged` carries.
     pub fn set_on_events_list_changed(&self, f: impl Fn() + Send + Sync + 'static) {
         self.callbacks.write().events_list_changed = Some(Arc::new(f));
@@ -474,24 +515,18 @@ impl Client {
                 }
             }
             "notifications/tools/list_changed" => {
-                if self.list_changed.read().0 {
-                    if let Some(cb) = self.callbacks.read().tools.clone() {
-                        cb();
-                    }
+                if self.announced.read().0 {
+                    self.list_changed(Listing::Tools);
                 }
             }
             "notifications/prompts/list_changed" => {
-                if self.list_changed.read().1 {
-                    if let Some(cb) = self.callbacks.read().prompts.clone() {
-                        cb();
-                    }
+                if self.announced.read().1 {
+                    self.list_changed(Listing::Prompts);
                 }
             }
             "notifications/resources/list_changed" => {
-                if self.list_changed.read().2 {
-                    if let Some(cb) = self.callbacks.read().resources.clone() {
-                        cb();
-                    }
+                if self.announced.read().2 {
+                    self.list_changed(Listing::Resources);
                 }
             }
             "notifications/events/list_changed" if self.config.events => {
@@ -1010,13 +1045,13 @@ impl Client {
     fn setup_list_changed(&self) {
         let caps = self.server_capabilities.read().clone().unwrap_or(Value::Null);
         let flag = |key: &str| caps.get(key).and_then(|c| c.get("listChanged")).and_then(Value::as_bool) == Some(true);
-        *self.list_changed.write() = (flag("tools"), flag("prompts"), flag("resources"));
+        *self.announced.write() = (flag("tools"), flag("prompts"), flag("resources"));
     }
 
     /// The `subscriptions/listen` filter for the lists the server announces changes of, or `None` when it announces
     /// none.
     pub(crate) fn list_changed_filter(&self) -> Option<Value> {
-        let (tools, prompts, resources) = *self.list_changed.read();
+        let (tools, prompts, resources) = *self.announced.read();
         let mut filter = Map::new();
         if tools {
             filter.insert("toolsListChanged".into(), json!(true));
@@ -1037,13 +1072,10 @@ impl Client {
 
     /// Reports every announced list as changed, so the owner lists each again.
     pub(crate) fn relist_all(&self) {
-        let (tools, prompts, resources) = *self.list_changed.read();
-        let callbacks = self.callbacks.read();
-        let pick = [(tools, callbacks.tools.clone()), (prompts, callbacks.prompts.clone()), (resources, callbacks.resources.clone())];
-        drop(callbacks);
-        for (announced, callback) in pick {
-            if let (true, Some(callback)) = (announced, callback) {
-                callback();
+        let (tools, prompts, resources) = *self.announced.read();
+        for (announced, listing) in [(tools, Listing::Tools), (prompts, Listing::Prompts), (resources, Listing::Resources)] {
+            if announced {
+                self.list_changed(listing);
             }
         }
     }
@@ -1302,18 +1334,19 @@ impl Client {
     }
 
     pub async fn list_all(&self, method: &str, key: &str, options: &RequestOptions) -> Result<Vec<Value>, McpError> {
-        self.list_checked(method, key, options, |_| Ok(())).await
+        self.list_checked(method, key, None, options, |_| Ok(())).await
     }
 
-    /// [`Client::list_all`] with each page checked by `check` first.
+    /// [`Client::list_all`] with each page checked by `check` first. `first` is the first page's params.
     pub async fn list_checked(
         &self,
         method: &str,
         key: &str,
+        first: Option<Value>,
         options: &RequestOptions,
         check: impl Fn(&Value) -> Result<(), McpError>,
     ) -> Result<Vec<Value>, McpError> {
-        let first = self.request(method, None, options).await?;
+        let first = self.request(method, first, options).await?;
         check(&first)?;
         let mut items: Vec<Value> = first.get(key).and_then(Value::as_array).cloned().ok_or_else(|| {
             McpError::sdk(SdkErrorCode::InvalidResult, format!("Invalid result for {method}: {key} must be an array"))

@@ -79,8 +79,12 @@ struct Setup {
 /// A Location whose `charts` server (the legacy era, as upstream's test serves it) offers an MCP App, with
 /// `mcp_apps` as `apps` says and the server's tools through Code Mode as `codemode` says. `permission` is the config's.
 async fn setup(apps: bool, codemode: bool, permission: Value, turns: Vec<(&'static str, Value)>) -> Setup {
+    setup_with(Options { legacy: true, apps: true, ..Default::default() }, apps, codemode, permission, turns).await
+}
+
+async fn setup_with(server: Options, apps: bool, codemode: bool, permission: Value, turns: Vec<(&'static str, Value)>) -> Setup {
     let (port, bodies) = provider(turns).await;
-    let server = modern::serve_http(Options { legacy: true, apps: true, ..Default::default() }).await;
+    let server = modern::serve_http(server).await;
     // SAFETY: tests only ever set this to the same value.
     unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
     let root = tempfile::tempdir().unwrap();
@@ -210,6 +214,21 @@ fn mcp_app(content: Value) -> Value {
         "structuredContent": {"points": [1, 2, 3]},
         "meta": {"rendered": "chart"},
     })
+}
+
+/// 2.7.0 (#72689): "show no view for a server that offers no resources, as a gateway passing its tools through".
+#[tokio::test]
+async fn a_server_without_resources_shows_no_view() {
+    let server = Options { legacy: true, apps: true, apps_without_resources: true, ..Default::default() };
+    let s = setup_with(server, true, false, json!({"*": "allow"}), vec![("charts_chart", json!({}))]).await;
+    let session = s.run().await;
+    let offered = s.offered();
+    assert!(offered.contains(&"charts_chart".to_string()), "{offered:?}");
+    assert!(!offered.contains(&"charts_refresh".to_string()), "{offered:?}");
+    let tools = s.tools(&session).await;
+    assert_eq!(tools[0]["status"], "completed", "{:#}", tools[0]);
+    assert_eq!(tools[0]["content"], json!([{"type": "text", "text": "chart: 3 points"}]), "{:#}", tools[0]);
+    assert!(tools[0]["metadata"].get("mcpApp").is_none(), "{:#}", tools[0]);
 }
 
 /// "declare the extension, hide app-only tools from the model and record the view on calls".

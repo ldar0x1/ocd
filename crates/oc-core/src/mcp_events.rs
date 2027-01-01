@@ -1,6 +1,6 @@
 //! The MCP Events tool (`core/src/tool/plugin/mcp-events.ts`, plugin `opencode.tools.mcp-events`):
 //! `list_mcp_events` in the `opencode` namespace (Code Mode `opencode.list_mcp_events`) lists the event types a
-//! connected server pushes, shaped like the automation event trigger they feed (`{server, event, args}`).
+//! connected server sends, by push or poll, shaped like the automation event trigger they feed (`{server, event, args}`).
 //! Experimental: MCP Events is a beta extension.
 
 use std::sync::{Arc, LazyLock};
@@ -46,13 +46,15 @@ fn failure(message: impl Into<String>) -> ToolError {
     ToolError::with_cause(message.clone(), ErrorCause::Error(message))
 }
 
-/// One listed type as the tool shows it: `{server, event, description?, args, data}`.
+/// One listed type as the tool shows it: `{server, event, title?, description?, args, data}`.
 fn entry(server: &str, kind: &Value) -> Value {
     let mut out = Map::new();
     out.insert("server".into(), json!(server));
     out.insert("event".into(), kind.get("name").cloned().unwrap_or(Value::Null));
-    if let Some(description) = kind.get("description") {
-        out.insert("description".into(), description.clone());
+    for key in ["title", "description"] {
+        if let Some(text) = kind.get(key) {
+            out.insert(key.into(), text.clone());
+        }
     }
     out.insert("args".into(), kind.get("inputSchema").cloned().unwrap_or_else(|| json!({})));
     out.insert("data".into(), kind.get("payloadSchema").cloned().unwrap_or_else(|| json!({})));
@@ -90,10 +92,10 @@ impl Tool for ListMcpEvents {
             Err(error) => return Err(failure(error.to_string())),
         };
         let types = events.list().await.map_err(|error| failure(error.to_string()))?;
-        // Automations can only use events the server pushes.
+        // Automations prefer push and fall back to poll; webhook-only events need an external callback.
         let events: Vec<Value> = types
             .iter()
-            .filter(|kind| kind.get("delivery").and_then(Value::as_array).is_some_and(|d| d.iter().any(|v| v == "push")))
+            .filter(|kind| kind.get("delivery").and_then(Value::as_array).is_some_and(|d| d.iter().any(|v| v == "push" || v == "poll")))
             .map(|kind| entry(&server, kind))
             .collect();
         Ok(ToolResult { output: Some(json!({ "events": events })), content: Vec::new(), metadata: None })
@@ -110,6 +112,11 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&entry("jobs", &kind)).unwrap(),
             r#"{"server":"jobs","event":"job.finished","description":"A job ended","args":{},"data":{"type":"object"}}"#
+        );
+        let titled = json!({"name": "a", "title": "A", "description": "d", "delivery": ["poll"], "inputSchema": {}, "payloadSchema": {}});
+        assert_eq!(
+            serde_json::to_string(&entry("s", &titled)).unwrap(),
+            r#"{"server":"s","event":"a","title":"A","description":"d","args":{},"data":{}}"#
         );
         let bare = json!({"name": "a", "delivery": ["push"], "inputSchema": {}, "payloadSchema": {}});
         assert_eq!(entry("s", &bare), json!({"server": "s", "event": "a", "args": {}, "data": {}}));

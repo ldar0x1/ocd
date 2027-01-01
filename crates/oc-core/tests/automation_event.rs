@@ -111,7 +111,11 @@ fn types() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {"build": {"type": "integer"}}, "required": ["build"], "additionalProperties": false},
             "payloadSchema": {"type": "object", "properties": {"status": {"type": "string"}}, "required": ["status"]},
         }),
-        json!({"name": "poll.only", "delivery": ["poll"], "inputSchema": {}, "payloadSchema": {}}),
+        json!({
+            "name": "poll.only", "delivery": ["poll"], "inputSchema": {},
+            "payloadSchema": {"type": "object", "properties": {"status": {"type": "string"}}, "required": ["status"]},
+        }),
+        json!({"name": "webhook.only", "delivery": ["webhook"], "inputSchema": {}, "payloadSchema": {}}),
     ]
 }
 
@@ -320,6 +324,35 @@ async fn pushes_pending_then_a_terminal_status_through_one_automation_with_no_ti
     }
 }
 
+/// 2.7.0 (#75813).
+#[tokio::test]
+async fn runs_a_poll_only_watch_without_opening_a_push_stream() {
+    let h = harness().await;
+    h.server.fake.state.lock().poll = Some(Box::new(|params, _| {
+        let polled = |id: &str, status: &str| json!({"eventId": id, "name": "poll.only", "timestamp": TIMESTAMP, "data": {"status": status}});
+        Ok(match params["cursor"].as_str() {
+            None => json!({"events": [], "cursor": "c0", "truncated": false, "hasMore": false, "nextPollMs": 0}),
+            Some("c0") => json!({
+                "events": [polled("p1", "pending"), polled("t2", "success")],
+                "cursor": "c2", "truncated": false, "hasMore": false, "nextPollMs": 60_000,
+            }),
+            Some(_) => json!({"events": [], "cursor": "c2", "truncated": false, "hasMore": false, "nextPollMs": 60_000}),
+        })
+    }));
+    let mut poll = trigger();
+    poll["event"] = json!("poll.only");
+    let watch = h.create(json!({"trigger": poll})).await.unwrap();
+    h.start();
+    let row = h.settled(&id(&watch), |row| row["status"] == "done").await;
+    assert_eq!((&row["runCount"], &row["state"], &row["lastOutcome"]), (&json!(2), &json!("success"), &json!("fired")));
+    let polls: Vec<Value> = h.server.fake.state.lock().polls.iter().map(|(params, ..)| params.clone()).collect();
+    assert!(polls.len() >= 2, "{polls:?}");
+    assert_eq!((&polls[0]["name"], &polls[0]["cursor"]), (&json!("poll.only"), &Value::Null));
+    assert_eq!((&polls[1]["name"], &polls[1]["cursor"]), (&json!("poll.only"), &json!("c0")));
+    assert_eq!(h.streams(), 0);
+    h.stop();
+}
+
 #[tokio::test]
 async fn continues_on_the_same_stream_after_a_nonterminal_producer_error() {
     let h = harness().await;
@@ -417,9 +450,9 @@ async fn pause_restart_resume_update_and_delete_cancel_and_reacquire_exactly_one
     let fourth = h.server.next_stream().await;
     assert_eq!(fourth.params["arguments"], json!({"build": 8}));
     assert_eq!(fourth.params["cursor"], Value::Null);
-    let mut poll = trigger();
-    poll["event"] = json!("poll.only");
-    assert!(matches!(update(json!({"trigger": poll})).await, Err(AutomationError::Invalid(_))));
+    let mut webhook = trigger();
+    webhook["event"] = json!("webhook.only");
+    assert!(matches!(update(json!({"trigger": webhook})).await, Err(AutomationError::Invalid(_))));
     // Renaming an existing watch keeps its subscription and needs no tool call or reapproval.
     let streams = h.streams();
     let renamed = h.automations.update(UpdateInput::from_value(&id(&a), &json!({"name": "Watch build 8"})), None).await.unwrap();
@@ -523,7 +556,7 @@ async fn opens_a_watch_that_a_2_3_1_process_created_in_the_same_database() {
 }
 
 #[tokio::test]
-async fn validates_permission_push_capability_and_arguments_before_creating_a_watch() {
+async fn validates_permission_supported_delivery_and_arguments_before_creating_a_watch() {
     let h = harness().await;
     let invalid = |result: Result<Value, AutomationError>| match result {
         Err(AutomationError::Invalid(reason)) => reason,
@@ -540,8 +573,11 @@ async fn validates_permission_push_capability_and_arguments_before_creating_a_wa
         }
         json!({"trigger": t})
     };
-    assert!(invalid(h.create(with(json!({"event": "unknown"}))).await).contains("No push event"));
-    assert!(invalid(h.create(with(json!({"event": "poll.only"}))).await).contains("No push event"));
+    assert!(invalid(h.create(with(json!({"event": "unknown"}))).await).contains("No push or poll event"));
+    assert!(invalid(h.create(with(json!({"event": "webhook.only"}))).await).contains("No push or poll event"));
+    let polled = h.create(with(json!({"event": "poll.only"}))).await.unwrap();
+    assert_eq!(polled["status"], "active");
+    h.automations.remove(&id(&polled)).await.unwrap();
     assert!(invalid(h.create(with(json!({"args": {"build": "wrong"}}))).await).contains("inputSchema"));
     assert!(invalid(h.create(with(json!({"args": {"build": 7, "unexpected": true}}))).await).contains("inputSchema"));
     h.app.sessions.set_permissions(&h.session, vec![rule("opencode_watch_mcp_event", "ci", "deny")]).unwrap();
@@ -956,12 +992,13 @@ async fn refuses_to_run_a_watch_now_without_an_event() {
 #[tokio::test]
 async fn moves_an_open_watchs_expiry_when_it_is_updated_without_reopening_its_stream() {
     let h = harness().await;
-    let a = h.create(json!({"expires": "in 2 seconds"})).await.unwrap();
+    // Long enough for the stream to open on a busy machine.
+    let a = h.create(json!({"expires": "in 10 seconds"})).await.unwrap();
     h.start();
     let first = h.server.next_stream().await;
     // Another process removing the expiry keeps the watch open past the deadline it opened with.
     h.app.db.with(|c| c.execute("UPDATE automation SET expires_at = NULL WHERE id = ?", [id(&a)])).unwrap();
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
     let row = h.get(&id(&a));
     assert_eq!(row["status"], "active");
     assert!(row.get("expires").is_none(), "{row}");

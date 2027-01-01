@@ -4,9 +4,10 @@
 //! Every connection declares the extension. One that negotiated 2026-07-28 with a server that offers it
 //! (`capabilities.extensions["io.modelcontextprotocol/events"]`) lists the server's event types with `events/list`
 //! and opens push delivery with `events/stream`, a request that stays open while the server sends
-//! `notifications/events/*` naming it by its JSON-RPC id. Each listed type is checked on its own: a malformed one,
-//! one with an invalid `x-mcp-header` annotation or with a schema that can't be checked is left out. A stream's
-//! arguments are checked against its type's `inputSchema` before it opens, annotated arguments travel as
+//! `notifications/events/*` naming it by its JSON-RPC id. A type that offers no push delivery but polling is asked with
+//! `events/poll` instead, no more often than every three seconds (2.7.0 #75813). Each listed type is checked on its
+//! own: a malformed one, one with an invalid `x-mcp-header` annotation or with a schema that can't be checked is left
+//! out. A stream's arguments are checked against its type's `inputSchema` before it opens, annotated arguments travel as
 //! `Mcp-Param-*` headers too, and events whose name or data don't match the type are dropped. Heartbeats, not a
 //! request timeout, tell a quiet stream from a dead one. A server whose types change at runtime says so on a
 //! `subscriptions/listen` stream, and the types are listed again.
@@ -32,6 +33,8 @@ pub const UNGRANTED_SILENCE: Duration = Duration::from_secs(30 * MISSED_HEARTBEA
 const EVENT_LIST_PAGES: usize = 100;
 /// A watch that was down for long resumes with at most this much backlog, not everything since its cursor.
 pub const REPLAY_LIMIT_MS: u64 = 60 * 60 * 1_000;
+/// Client-side floor (above SEP-3415's 1s default) keeps a server from inducing a tight poll loop.
+pub const POLL_INTERVAL_FLOOR: Duration = Duration::from_millis(3_000);
 /// SEP-2243 HeaderMismatch; the SDK does not export the constant.
 const HEADER_MISMATCH: i64 = -32020;
 
@@ -118,6 +121,20 @@ pub struct StreamInput {
 }
 
 impl StreamInput {
+    /// The params of an `events/poll` from `cursor`; only the first one of a resumed stream limits how far it replays.
+    fn poll_params(&self, cursor: Option<&str>, initial: bool) -> Value {
+        let mut params = Map::new();
+        params.insert("name".into(), json!(self.name));
+        if let Some(arguments) = &self.arguments {
+            params.insert("arguments".into(), arguments.clone());
+        }
+        params.insert("cursor".into(), json!(cursor));
+        if initial && matches!(&self.cursor, Some(Some(_))) {
+            params.insert("maxAgeMs".into(), json!(self.max_age_ms.unwrap_or(REPLAY_LIMIT_MS)));
+        }
+        Value::Object(params)
+    }
+
     fn params(&self) -> Value {
         let mut params = Map::new();
         params.insert("name".into(), json!(self.name));
@@ -183,7 +200,7 @@ type Matcher = Box<dyn Fn(&Value) -> bool + Send + Sync>;
 
 /// A listed event type with its `x-mcp-header` annotations and the checks for its arguments and data.
 struct Known {
-    /// `{name, description?, delivery, inputSchema, payloadSchema}`.
+    /// `{name, title?, description?, delivery, inputSchema, payloadSchema}`.
     value: Value,
     headers: Vec<HeaderParam>,
     arguments: Matcher,
@@ -191,8 +208,16 @@ struct Known {
 }
 
 impl Known {
+    fn delivers(&self, mode: &str) -> bool {
+        self.value.get("delivery").and_then(Value::as_array).is_some_and(|d| d.iter().any(|v| v == mode))
+    }
+
     fn push(&self) -> bool {
-        self.value.get("delivery").and_then(Value::as_array).is_some_and(|d| d.iter().any(|v| v == "push"))
+        self.delivers("push")
+    }
+
+    fn poll(&self) -> bool {
+        self.delivers("poll")
     }
 }
 
@@ -354,16 +379,38 @@ impl EventsState {
         Ok(listed)
     }
 
-    /// `check`: fails with [`EventStreamError::Rejected`] when an event type is unknown, offers no push delivery, or
-    /// doesn't accept these arguments; with [`EventStreamError::Broken`] when the types could not be listed.
+    fn undelivered(&self, name: &str) -> EventStreamError {
+        EventStreamError::Rejected {
+            server: self.server.clone(),
+            code: -32023,
+            message: format!("No push or poll event type {name} on MCP server {}", self.server),
+        }
+    }
+
+    /// The `Mcp-Param-*` headers a request for an event type mirrors from its arguments.
+    fn headers(&self, input: &StreamInput) -> Vec<(String, String)> {
+        self.types().get(&input.name).map(|known| param_headers(&known.headers, input.arguments.as_ref())).unwrap_or_default()
+    }
+
+    /// Whether an event's name and data match the type it was asked for; one that doesn't is logged and dropped.
+    fn matches(&self, input: &StreamInput, name: &str, event_id: &str, data: &Value) -> bool {
+        let matches = name == input.name && self.types().get(&input.name).is_some_and(|known| (known.data)(data));
+        if !matches {
+            tracing::warn!(server = %self.server, event = %input.name, event_id = %event_id, "dropping an MCP event that doesn't match its event type");
+        }
+        matches
+    }
+
+    /// `check`: fails with [`EventStreamError::Rejected`] when an event type is unknown, offers neither push nor
+    /// poll delivery, or doesn't accept these arguments; with [`EventStreamError::Broken`] when the types could not be listed.
     async fn check(&self, name: &str, arguments: Option<&Value>) -> Result<(), EventStreamError> {
         if !self.types().contains_key(name) {
             self.list().await.map_err(|error| EventStreamError::Broken(error.to_string()))?;
         }
         let types = self.types();
         let reject = |code: i64, message: String| EventStreamError::Rejected { server: self.server.clone(), code, message };
-        let Some(known) = types.get(name).filter(|k| k.push()) else {
-            return Err(reject(-32023, format!("No push event type {name} on MCP server {}", self.server)));
+        let Some(known) = types.get(name).filter(|k| k.push() || k.poll()) else {
+            return Err(self.undelivered(name));
         };
         let empty = json!({});
         if !(known.arguments)(arguments.unwrap_or(&empty)) {
@@ -397,22 +444,23 @@ impl Events {
         &self.connection
     }
 
-    /// Every event type the server offers (`events/list`), each `{name, description?, delivery, inputSchema,
+    /// Every event type the server offers (`events/list`), each `{name, title?, description?, delivery, inputSchema,
     /// payloadSchema}`, reading at most 100 pages and leaving out those whose schemas can't be used.
     pub async fn list(&self) -> Result<Vec<Value>, McpError> {
         self.state.list().await
     }
 
-    /// Fails with [`EventStreamError::Rejected`] when an event type is unknown, offers no push delivery, or doesn't
-    /// accept these arguments. [`Events::stream`] runs the same check before opening.
+    /// Fails with [`EventStreamError::Rejected`] when an event type is unknown, offers neither push nor poll delivery,
+    /// or doesn't accept these arguments. [`Events::stream`] runs the same check before opening.
     pub async fn check(&self, name: &str, arguments: Option<&Value>) -> Result<(), EventStreamError> {
         self.state.check(name, arguments).await
     }
 
-    /// Push delivery (`events/stream`) from `cursor`, or from now. Ends when the server closes the stream; fails with
-    /// [`EventStreamError::Rejected`] when the type is refused, [`EventStreamError::Terminated`] when the server ends
-    /// it, and [`EventStreamError::Broken`] when the stream breaks or misses three heartbeats. Events whose name or
-    /// data don't match the event type are dropped.
+    /// Push delivery (`events/stream`), falling back to polling (`events/poll`) when only poll is offered, from
+    /// `cursor` or from now. Ends when the server closes a push stream; fails with [`EventStreamError::Rejected`] when
+    /// the type is refused, [`EventStreamError::Terminated`] when the server ends a push stream, and
+    /// [`EventStreamError::Broken`] when a poll fails or a push stream breaks or misses three heartbeats. Events whose
+    /// name or data don't match the event type are dropped.
     pub fn stream(&self, input: StreamInput) -> EventStream {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -442,13 +490,117 @@ enum Delivered {
     Terminated(EventStreamError),
 }
 
-async fn run_stream(
-    connection: Arc<Connection>,
-    state: Arc<EventsState>,
-    input: StreamInput,
-    tx: mpsc::UnboundedSender<Result<EventMessage, EventStreamError>>,
-    token: CancellationToken,
-) {
+type Messages = mpsc::UnboundedSender<Result<EventMessage, EventStreamError>>;
+
+/// Checks the event type, then streams it by push when the server offers that, else by polling.
+async fn run_stream(connection: Arc<Connection>, state: Arc<EventsState>, input: StreamInput, tx: Messages, token: CancellationToken) {
+    let checked = tokio::select! {
+        checked = state.check(&input.name, input.arguments.as_ref()) => checked,
+        _ = token.cancelled() => return,
+        _ = tx.closed() => return,
+    };
+    if let Err(error) = checked {
+        tracing::warn!(server = %connection.server(), error = %error, "failed to stream MCP events");
+        let _ = tx.send(Err(error));
+        return;
+    }
+    if state.types().get(&input.name).is_some_and(Known::push) {
+        return push_events(connection, state, input, tx, token).await;
+    }
+    let polled = tokio::select! {
+        polled = poll_events(&connection, &state, &input, &tx, &token) => polled,
+        _ = tx.closed() => return,
+    };
+    if let Err(error) = polled {
+        tracing::warn!(server = %connection.server(), error = %error, "failed to poll MCP events");
+        let _ = tx.send(Err(error));
+    }
+}
+
+/// `pollEvents`: asks for `input`'s events over and over, each time from the cursor of the last batch. Returns `Ok`
+/// once the caller went away, or when the type now offers push delivery instead, which reopening selects.
+async fn poll_events(
+    connection: &Arc<Connection>,
+    state: &EventsState,
+    input: &StreamInput,
+    tx: &Messages,
+    token: &CancellationToken,
+) -> Result<(), EventStreamError> {
+    let failed = |error: McpError| match error {
+        McpError::Protocol { code, message, .. } if EVENT_STREAM_REJECTED.contains(&code) => {
+            EventStreamError::Rejected { server: connection.server().to_string(), code, message }
+        }
+        error => EventStreamError::Broken(connection.failure_message(error)),
+    };
+    let poll = |params: Value| async move {
+        let options = RequestOptions {
+            timeout: Some(state.catalog),
+            cancel: Some(token.clone()),
+            headers: state.headers(input),
+            ..Default::default()
+        };
+        decode_poll(&connection.client().request("events/poll", Some(params), &options).await?)
+    };
+    let mut cursor = input.cursor.clone().flatten();
+    let mut initial = true;
+    loop {
+        let params = input.poll_params(cursor.as_deref(), initial);
+        let polled = match poll(params.clone()).await {
+            // The mirrored headers came from a stale event type: relist, then see how it is delivered now.
+            Err(McpError::Protocol { code: HEADER_MISMATCH, .. }) => {
+                state.list().await.map_err(&failed)?;
+                let types = state.types();
+                match types.get(&input.name) {
+                    Some(known) if known.poll() => poll(params).await,
+                    Some(known) if known.push() => return Ok(()),
+                    _ => return Err(state.undelivered(&input.name)),
+                }
+            }
+            polled => polled,
+        };
+        if token.is_cancelled() {
+            return Ok(());
+        }
+        let Poll { events, cursor: next, truncated, has_more, next_poll } = polled.map_err(&failed)?;
+        let progress = !events.is_empty() || next != cursor;
+        let mut messages = Vec::with_capacity(events.len() + 2);
+        if initial || truncated {
+            // A batch cursor is safe only after every event before it has been delivered.
+            let cursor = if events.is_empty() { next.clone() } else { cursor.clone() };
+            messages.push(EventMessage::Active { cursor, truncated });
+        }
+        let last = events.len().saturating_sub(1);
+        for (index, event) in events.into_iter().enumerate() {
+            if !state.matches(input, &event.name, &event.event_id, &event.data) {
+                continue;
+            }
+            messages.push(EventMessage::Event {
+                event_id: event.event_id,
+                name: event.name,
+                timestamp: event.timestamp,
+                data: event.data,
+                cursor: if index == last { next.clone() } else { cursor.clone() },
+            });
+        }
+        // The last event can be dropped, so always finish the batch with its checkpoint.
+        messages.push(EventMessage::Heartbeat { cursor: next.clone() });
+        initial = false;
+        cursor = next;
+        for message in messages {
+            if tx.send(Ok(message)).is_err() {
+                return Ok(());
+            }
+        }
+        if !has_more || !progress {
+            tokio::select! {
+                _ = tokio::time::sleep(next_poll.max(POLL_INTERVAL_FLOOR)) => {}
+                _ = token.cancelled() => return Ok(()),
+            }
+        }
+    }
+}
+
+async fn push_events(connection: Arc<Connection>, state: Arc<EventsState>, input: StreamInput, tx: Messages, token: CancellationToken) {
     let server = connection.server().to_string();
     let client = connection.client().clone();
     let (notes_tx, mut notes) = mpsc::unbounded_channel::<EventNotification>();
@@ -457,7 +609,6 @@ async fn run_stream(
         let (state, client, connection, opened, token, input) =
             (state.clone(), client.clone(), connection.clone(), opened.clone(), token.clone(), input.clone());
         async move {
-            state.check(&input.name, input.arguments.as_ref()).await?;
             let send = || {
                 let options = RequestOptions {
                     timeout: Some(Duration::MAX),
@@ -470,11 +621,7 @@ async fn run_stream(
                             client.open_event_stream(id, notes_tx.clone());
                         })
                     }),
-                    headers: state
-                        .types()
-                        .get(&input.name)
-                        .map(|known| param_headers(&known.headers, input.arguments.as_ref()))
-                        .unwrap_or_default(),
+                    headers: state.headers(&input),
                     ..Default::default()
                 };
                 let client = client.clone();
@@ -510,9 +657,7 @@ async fn run_stream(
                 Delivered::Message(EventMessage::Active { cursor, truncated })
             }
             EventNotification::Event { event_id, name, timestamp, data, cursor } => {
-                let matches = name == input.name && state.types().get(&input.name).is_some_and(|known| (known.data)(&data));
-                if !matches {
-                    tracing::warn!(server = %server, event = %input.name, event_id = %event_id, "dropping an MCP event that doesn't match its event type");
+                if !state.matches(&input, &name, &event_id, &data) {
                     return Delivered::Dropped;
                 }
                 Delivered::Message(EventMessage::Event { event_id, name, timestamp, data, cursor })
@@ -589,14 +734,62 @@ fn decode_event_list(result: &Value) -> Result<(Vec<Value>, Option<String>), Mcp
     Ok((events.clone(), next))
 }
 
-/// `EventType`: `{name, description?, delivery (non-empty, strings; modes added later pass through), inputSchema,
+/// One event of an `events/poll` batch.
+#[derive(Debug)]
+struct PolledEvent {
+    event_id: String,
+    name: String,
+    timestamp: String,
+    data: Value,
+}
+
+/// A decoded `events/poll` result.
+#[derive(Debug)]
+struct Poll {
+    events: Vec<PolledEvent>,
+    cursor: Option<String>,
+    truncated: bool,
+    has_more: bool,
+    next_poll: Duration,
+}
+
+/// `PollResult`: `{events: {eventId, name, timestamp, data}[], cursor?, truncated, hasMore, nextPollMs}`.
+fn decode_poll(result: &Value) -> Result<Poll, McpError> {
+    let decode = || {
+        let flag = |key: &str| result.get(key).and_then(Value::as_bool);
+        let events = result.get("events")?.as_array()?.iter().map(|event| {
+            let text = |key: &str| event.get(key).and_then(Value::as_str).map(String::from);
+            Some(PolledEvent {
+                event_id: text("eventId")?,
+                name: text("name")?,
+                timestamp: text("timestamp").filter(|t| crate::protocol::iso_8601(t))?,
+                data: event.get("data").filter(|d| d.is_object())?.clone(),
+            })
+        });
+        Some(Poll {
+            events: events.collect::<Option<Vec<_>>>()?,
+            cursor: match result.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(cursor) => Some(cursor.as_str()?.to_string()),
+            },
+            truncated: flag("truncated")?,
+            has_more: flag("hasMore")?,
+            next_poll: Duration::from_millis(u64::try_from(crate::protocol::int(result.get("nextPollMs")?)?).ok()?),
+        })
+    };
+    decode().ok_or_else(|| McpError::sdk(crate::error::SdkErrorCode::InvalidResult, "Invalid result for events/poll"))
+}
+
+/// `EventType`: `{name, title?, description?, delivery (non-empty, strings; modes added later pass through), inputSchema,
 /// payloadSchema}`, keeping only those fields; `None` when malformed.
 fn decode_event_type(raw: &Value) -> Option<Value> {
     let event = raw.as_object()?;
     let mut kept = Map::new();
     kept.insert("name".into(), json!(event.get("name")?.as_str()?));
-    if let Some(description) = event.get("description") {
-        kept.insert("description".into(), json!(description.as_str()?));
+    for key in ["title", "description"] {
+        if let Some(text) = event.get(key) {
+            kept.insert(key.into(), json!(text.as_str()?));
+        }
     }
     let delivery = event.get("delivery")?.as_array().filter(|d| !d.is_empty() && d.iter().all(Value::is_string))?;
     kept.insert("delivery".into(), Value::Array(delivery.clone()));

@@ -98,6 +98,14 @@ pub fn invalidated(credential: &Value) -> Value {
     value
 }
 
+/// A client the authorization server rejected is forgotten, so the next login registers a new one (`withoutClient`).
+fn without_client(mut credential: Value) -> Value {
+    if let Some(metadata) = credential.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.shift_remove("client");
+    }
+    credential
+}
+
 /// Whether a refused refresh left this credential unusable; see [`invalidated`].
 pub fn is_invalidated(credential: &Value) -> bool {
     is_oauth(credential) && credential.pointer("/metadata/rejected") == Some(&Value::Bool(true))
@@ -171,7 +179,7 @@ impl ConnectAuth {
             match credential.refresh(stale, None, false).await {
                 Ok(value) => value,
                 Err(error) => {
-                    if matches!(error, RefreshError::Rejected(_)) {
+                    if matches!(error, RefreshError::Rejected { .. }) {
                         *credential.spent.lock() = current.as_ref().map(|c| text(c, "refresh").to_string());
                     }
                     current
@@ -210,7 +218,7 @@ impl ConnectAuth {
         match credential.refresh(stale, resource_metadata_url, true).await {
             // A refused refresh leaves the credential invalidated, without tokens.
             Ok(Some(value)) if !text(&value, "access").is_empty() => Ok(()),
-            Ok(_) | Err(RefreshError::Rejected(_)) | Err(RefreshError::IssuerChanged(_)) => Err(refused()),
+            Ok(_) | Err(RefreshError::Rejected { .. }) | Err(RefreshError::IssuerChanged(_)) => Err(refused()),
             Err(RefreshError::Defect(message)) => Err(McpError::other(message)),
             // Not a lost login: keep the credential and fail this attempt so the next one tries again.
             Err(error) => Err(McpError::OAuth {
@@ -279,9 +287,10 @@ impl Credentialed {
         refresh::refresh_credential(self.credentials.clone(), &self.id, stale, move |current| {
             async move {
                 match refresh::exchange(&config, &fetch, &current, resource_metadata_url.as_ref()).await {
-                    Err(RefreshError::Rejected(reason)) if sign_out => {
+                    Err(RefreshError::Rejected { message: reason, client }) if sign_out => {
                         tracing::warn!(credentialID = %id, reason = %reason, "mcp oauth credential invalidated");
-                        Ok(invalidated(&current))
+                        let invalidated = invalidated(&current);
+                        Ok(if client { without_client(invalidated) } else { invalidated })
                     }
                     result => result,
                 }

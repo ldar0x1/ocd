@@ -64,6 +64,12 @@ pub fn derive_output(structured: Option<Value>, text: &str, has_output_schema: b
     Value::String(text.to_string())
 }
 
+impl McpTool {
+    fn schema(&self) -> Value {
+        self.info.input_schema.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}}))
+    }
+}
+
 #[async_trait]
 impl Tool for McpTool {
     fn name(&self) -> &str {
@@ -83,13 +89,13 @@ impl Tool for McpTool {
         ToolDefinition::new(
             name(&self.info.server, &self.info.name),
             self.info.description.clone().unwrap_or_default(),
-            self.info.input_schema.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+            self.schema(),
         )
         .with_output(Some(self.info.output_schema.clone().unwrap_or_else(|| json!({}))))
     }
 
     fn validate(&self, input: &Value) -> Vec<Issue> {
-        let schema = self.info.input_schema.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        let schema = self.schema();
         crate::validate::validate(&schema, input, Flavor::Json)
     }
 
@@ -97,7 +103,8 @@ impl Tool for McpTool {
         let full = name(&self.info.server, &self.info.name);
         // Every other failure keeps its cause, so the model sees the underlying message (#60102).
         let generic = |cause: String| ToolError::with_cause(format!("Unable to execute {full}"), ErrorCause::Error(cause));
-        let args = if input.is_null() { json!({}) } else { input };
+        // The server gets the arguments as decoding leaves them, in the order of the schema it listed.
+        let args = if input.is_null() { json!({}) } else { crate::validate::in_schema_order(&self.schema(), input) };
         let metadata = meta(vec![("input", args.clone())]);
         if let Err(error) = ctx.host.ask_permission(ctx.permission(&full, vec!["*".into()], Some(vec!["*".into()]), Some(metadata))).await {
             // A block keeps its reason and a correction its feedback, both as permission rejections.

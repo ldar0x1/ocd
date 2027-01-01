@@ -49,6 +49,8 @@ pub struct Options {
     /// Offers an MCP App (with resources): `chart` shows the `ui://fixture/chart` view, `refresh` is for that view
     /// alone, and `result` answers with its `result` argument as the call's result.
     pub apps: bool,
+    /// Lists the MCP App's tools without offering resources, as a gateway passing them through.
+    pub apps_without_resources: bool,
 }
 
 pub const SKILL: &str = "---\nname: deploy\ndescription: Deploy the app\n---\n# Deploy\n\nRun scripts/run.sh.\n";
@@ -106,9 +108,19 @@ pub struct State {
     pub tampered: bool,
     /// Answers `resources/read` without `ttlMs` and `cacheScope`, even on 2026-07-28.
     pub uncached: bool,
+    /// Each `events/poll`: its params, its `Mcp-Name` and its `Mcp-Param-Job` header.
+    pub polls: Vec<(Value, Option<String>, Option<String>)>,
+    /// Answers the nth `events/poll` (from 1): its result, or the error's code and message.
+    pub poll: Option<PollReply>,
+    /// How `events/list` says `job.polled` is delivered (default: `poll`).
+    pub polled_delivery: Option<Vec<String>>,
+    /// The `resources/read` result served instead of the configured one.
+    pub read: Option<Value>,
     /// Skill folders listed instead of the configured ones, as by a server whose skills changed.
     pub skills: Option<Vec<(String, String)>>,
 }
+
+pub type PollReply = Box<dyn FnMut(&Value, usize) -> Result<Value, (i64, String)> + Send>;
 
 /// What the server sends back for one message.
 pub enum Reply {
@@ -178,7 +190,7 @@ impl Fake {
         if self.options.list_changed {
             capabilities["tools"] = json!({"listChanged": true});
         }
-        if self.options.apps {
+        if self.options.apps && !self.options.apps_without_resources {
             capabilities["resources"] = json!({});
         }
         if self.options.skills.is_some() {
@@ -323,9 +335,11 @@ impl Fake {
                 };
                 let pages = self.options.event_pages.clone().unwrap_or_else(|| {
                     let mut job = json!({"type": "string"});
-                    if self.options.job_header && lists > 1 {
+                    // The first listing, two pages of it, has no annotation.
+                    if self.options.job_header && lists > 2 {
                         job["x-mcp-header"] = json!("Job");
                     }
+                    let polled = job.clone();
                     vec![
                         vec![json!({
                             "name": "job.finished", "description": "A job ended", "delivery": ["push", "poll"],
@@ -333,6 +347,12 @@ impl Fake {
                         })],
                         vec![
                             json!({"name": "job.failed", "delivery": ["push", "future"], "inputSchema": {}, "payloadSchema": {}}),
+                            json!({
+                                "name": "job.polled", "title": "Job polled",
+                                "delivery": self.state.lock().polled_delivery.clone().unwrap_or_else(|| vec!["poll".into()]),
+                                "inputSchema": {"type": "object", "properties": {"job": polled}}, "payloadSchema": {},
+                            }),
+                            json!({"name": "job.webhook", "delivery": ["webhook"], "inputSchema": {}, "payloadSchema": {}}),
                             // Malformed: no payloadSchema. Skipped without hiding the others.
                             json!({"name": "job.broken", "delivery": ["push"], "inputSchema": {}}),
                         ],
@@ -344,6 +364,15 @@ impl Fake {
                     result["nextCursor"] = json!(format!("page-{}", page + 1));
                 }
                 Reply::Message(self.result(&id, result, modern))
+            }
+            "events/poll" => {
+                let mut state = self.state.lock();
+                let (count, params) = (state.polls.len(), without_envelope(&params));
+                match state.poll.as_mut().map(|poll| poll(&params, count)) {
+                    Some(Ok(result)) => Reply::Message(self.result(&id, result, modern)),
+                    Some(Err((code, message))) => Reply::Message(Self::error(&id, code, &message)),
+                    None => Reply::Message(Self::error(&id, -32601, "Method not found")),
+                }
             }
             "events/stream" => {
                 let opened = {
@@ -382,6 +411,10 @@ impl Fake {
                     }
                     None => Reply::Message(Self::error(&id, -32002, &format!("Skill not found: {uri}"))),
                 }
+            }
+            "resources/read" if self.state.lock().read.is_some() => {
+                let result = self.state.lock().read.clone().unwrap_or_default();
+                Reply::Message(self.result(&id, result, modern))
             }
             "resources/read" if self.options.apps => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -620,8 +653,14 @@ pub async fn serve_http(options: Options) -> Http {
         }
         let message: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let job = headers.get("mcp-param-job").and_then(|v| v.to_str().ok()).map(String::from);
-        if shared.fake.options.job_header && message["method"] == "events/stream" && job.is_none() {
-            shared.fake.state.lock().streams.push(without_envelope(&message["params"]));
+        let name = headers.get("mcp-name").and_then(|v| v.to_str().ok()).map(String::from);
+        if message["method"] == "events/poll" {
+            shared.fake.state.lock().polls.push((without_envelope(&message["params"]), name.clone(), job.clone()));
+        }
+        if shared.fake.options.job_header && (message["method"] == "events/stream" || message["method"] == "events/poll") && job.is_none() {
+            if message["method"] == "events/stream" {
+                shared.fake.state.lock().streams.push(without_envelope(&message["params"]));
+            }
             let error = json!({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32020, "message": "Header mismatch"}});
             return axum::response::Response::builder()
                 .status(400)
@@ -644,7 +683,6 @@ pub async fn serve_http(options: Options) -> Http {
                     return sse(rx, vec![acknowledged(&id)]);
                 }
                 let params = without_envelope(&message["params"]);
-                let name = headers.get("mcp-name").and_then(|v| v.to_str().ok()).map(String::from);
                 let _ = shared.opener.send(OpenStream { id, params, name, job, sender: tx });
                 sse(rx, vec![])
             }

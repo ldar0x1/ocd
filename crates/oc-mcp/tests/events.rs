@@ -130,6 +130,11 @@ async fn declares_the_extension_and_lists_every_page_of_event_types() {
                 "inputSchema": {"type": "object", "properties": {"job": {"type": "string"}}}, "payloadSchema": {"type": "object"},
             }),
             json!({"name": "job.failed", "delivery": ["push", "future"], "inputSchema": {}, "payloadSchema": {}}),
+            json!({
+                "name": "job.polled", "title": "Job polled", "delivery": ["poll"],
+                "inputSchema": {"type": "object", "properties": {"job": {"type": "string"}}}, "payloadSchema": {},
+            }),
+            json!({"name": "job.webhook", "delivery": ["webhook"], "inputSchema": {}, "payloadSchema": {}}),
         ]
     );
     assert_eq!(server.fake.state.lock().lists[..2], [json!({}), json!({"cursor": "page-2"})]);
@@ -151,12 +156,204 @@ async fn declares_the_extension_and_lists_every_page_of_event_types() {
     .await;
 }
 
+/// A server answering `events/poll` with `reply`, and a connection to it.
+async fn polling(reply: impl FnMut(&Value, usize) -> Result<Value, (i64, String)> + Send + 'static) -> (Http, Location, Events) {
+    let server = modern::serve_http(Options { events: true, ..Default::default() }).await;
+    server.fake.state.lock().poll = Some(Box::new(reply));
+    let (location, events) = events_of(&server).await;
+    (server, location, events)
+}
+
+fn polls(server: &Http) -> Vec<Value> {
+    server.fake.state.lock().polls.iter().map(|(params, ..)| params.clone()).collect()
+}
+
+fn polled(id: &str, name: &str) -> Value {
+    json!({"eventId": id, "name": name, "timestamp": "2026-11-10T00:00:00Z", "data": {"eventId": id}})
+}
+
+/// The next `count` messages of a stream.
+async fn take(stream: &mut oc_mcp::events::EventStream, count: usize) -> Vec<Value> {
+    let mut taken = Vec::new();
+    for _ in 0..count {
+        taken.push(stream.next().await.unwrap().expect("a message").to_json());
+    }
+    taken
+}
+
+/// 2.7.0 (#75813).
+#[tokio::test]
+async fn polls_from_now_drains_a_backlog_immediately_and_observes_the_poll_interval_floor() {
+    let (server, _location, events) = polling(|_, count| {
+        Ok(match count {
+            1 => json!({"events": [], "cursor": "c0", "truncated": false, "hasMore": false, "nextPollMs": 0}),
+            2 => json!({
+                "events": [polled("e1", "job.polled"), polled("e2", "job.polled")],
+                "cursor": "c2", "truncated": true, "hasMore": true, "nextPollMs": 60_000,
+            }),
+            _ => json!({"events": [], "cursor": "c2", "truncated": false, "hasMore": false, "nextPollMs": 60_000}),
+        })
+    })
+    .await;
+    let mut stream = events.stream(input("job.polled", None, None));
+    let mut collected = take(&mut stream, 2).await;
+    let first = tokio::time::Instant::now();
+    assert_eq!(polls(&server), [json!({"name": "job.polled", "cursor": null})]);
+    collected.extend(take(&mut stream, 5).await);
+    // A server that asks for no delay still gets three seconds between polls, and a backlog none.
+    assert!(first.elapsed() >= Duration::from_millis(2_900), "{:?}", first.elapsed());
+    assert!(first.elapsed() < Duration::from_secs(30), "{:?}", first.elapsed());
+    assert_eq!(polls(&server)[1..], [json!({"name": "job.polled", "cursor": "c0"}), json!({"name": "job.polled", "cursor": "c2"})]);
+    let event = |id: &str, cursor: &str| {
+        json!({"type": "event", "eventId": id, "name": "job.polled", "timestamp": "2026-11-10T00:00:00Z", "data": {"eventId": id}, "cursor": cursor})
+    };
+    assert_eq!(
+        collected,
+        [
+            json!({"type": "active", "cursor": "c0", "truncated": false}),
+            json!({"type": "heartbeat", "cursor": "c0"}),
+            json!({"type": "active", "cursor": "c0", "truncated": true}),
+            event("e1", "c0"),
+            event("e2", "c2"),
+            json!({"type": "heartbeat", "cursor": "c2"}),
+            json!({"type": "heartbeat", "cursor": "c2"}),
+        ]
+    );
+    assert!(server.fake.state.lock().streams.is_empty());
+}
+
+#[tokio::test]
+async fn checkpoints_a_poll_batch_when_its_final_event_is_filtered_out() {
+    let (_server, _location, events) = polling(|_, _| {
+        Ok(json!({
+            "events": [polled("valid", "job.polled"), polled("invalid", "job.other")],
+            "cursor": "c2", "truncated": false, "hasMore": false, "nextPollMs": 60_000,
+        }))
+    })
+    .await;
+    let mut stream = events.stream(input("job.polled", None, Some("c0")));
+    assert_eq!(
+        take(&mut stream, 3).await,
+        [
+            json!({"type": "active", "cursor": "c0", "truncated": false}),
+            json!({"type": "event", "eventId": "valid", "name": "job.polled", "timestamp": "2026-11-10T00:00:00Z", "data": {"eventId": "valid"}, "cursor": "c0"}),
+            json!({"type": "heartbeat", "cursor": "c2"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rechecks_delivery_after_a_header_mismatch() {
+    for (delivery, ends) in [("push", true), ("webhook", false)] {
+        let (server, _location, events) = polling(|_, _| Err((-32020, "Header mismatch".into()))).await;
+        assert_eq!(events.check("job.polled", None).await, Ok(()));
+        // The type the server lists from now on is delivered another way.
+        server.fake.state.lock().polled_delivery = Some(vec![delivery.into()]);
+        let mut stream = events.stream(input("job.polled", None, None));
+        let outcome = collect(&mut stream).await;
+        if ends {
+            assert_eq!(outcome, Ok(vec![]));
+        } else {
+            let message = "No push or poll event type job.polled on MCP server resources".to_string();
+            assert_eq!(outcome, Err(EventStreamError::Rejected { server: "resources".into(), code: -32023, message }));
+        }
+        assert_eq!(polls(&server).len(), 1);
+        assert!(server.fake.state.lock().streams.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn waits_when_has_more_returns_no_events_and_does_not_advance_the_cursor() {
+    let (server, _location, events) = polling(|_, count| {
+        Ok(json!({
+            "events": [], "cursor": "c0", "truncated": false, "hasMore": count == 1,
+            "nextPollMs": if count == 1 { 0 } else { 60_000 },
+        }))
+    })
+    .await;
+    let mut stream = events.stream(input("job.polled", None, Some("c0")));
+    take(&mut stream, 2).await;
+    let first = tokio::time::Instant::now();
+    assert_eq!(polls(&server).len(), 1);
+    take(&mut stream, 1).await;
+    assert!(first.elapsed() >= Duration::from_millis(2_900), "{:?}", first.elapsed());
+    assert_eq!(polls(&server).len(), 2);
+}
+
+#[tokio::test]
+async fn limits_replay_age_only_on_the_initial_poll_resume() {
+    let reply = |_: &Value, count: usize| {
+        Ok(json!({"events": [], "cursor": "c1", "truncated": false, "hasMore": count == 1, "nextPollMs": 60_000}))
+    };
+    let (server, _location, events) = polling(reply).await;
+    let mut stream = events.stream(StreamInput { max_age_ms: Some(123), ..input("job.polled", None, Some("saved")) });
+    take(&mut stream, 3).await;
+    assert_eq!(
+        polls(&server),
+        [json!({"name": "job.polled", "cursor": "saved", "maxAgeMs": 123}), json!({"name": "job.polled", "cursor": "c1"})]
+    );
+    // An hour when the caller sets no limit.
+    let (server, _location, events) = polling(reply).await;
+    take(&mut events.stream(input("job.polled", None, Some("saved"))), 1).await;
+    assert_eq!(polls(&server)[0], json!({"name": "job.polled", "cursor": "saved", "maxAgeMs": 3_600_000}));
+}
+
+#[tokio::test]
+async fn rejects_webhook_only_events_and_maps_poll_refusals() {
+    let (server, _location, events) = polling(|_, _| Err((-32024, "Forbidden".into()))).await;
+    let rejected = |code: i64, message: &str| EventStreamError::Rejected { server: "resources".into(), code, message: message.into() };
+    assert_eq!(events.stream(input("job.polled", None, None)).next().await, Err(rejected(-32024, "Forbidden")));
+    assert_eq!(
+        events.check("job.webhook", None).await,
+        Err(rejected(-32023, "No push or poll event type job.webhook on MCP server resources"))
+    );
+    assert_eq!(polls(&server).len(), 1);
+}
+
+/// A result that breaks the extension's schema fails the poll, which can be reopened from the last cursor.
+#[tokio::test]
+async fn fails_a_poll_whose_result_is_malformed() {
+    let good = json!({"events": [], "cursor": "c", "truncated": false, "hasMore": false, "nextPollMs": 1});
+    for (key, value) in [
+        ("events", json!({})),
+        ("events", json!([{"eventId": "e", "name": "job.polled", "timestamp": "yesterday", "data": {}}])),
+        ("events", json!([{"eventId": "e", "name": "job.polled", "timestamp": "2026-11-10T00:00:00Z", "data": []}])),
+        ("cursor", json!(1)),
+        ("truncated", Value::Null),
+        ("hasMore", json!("no")),
+        ("nextPollMs", json!(-1)),
+        ("nextPollMs", json!(1.5)),
+    ] {
+        let mut result = good.clone();
+        result[key] = value.clone();
+        let (_server, _location, events) = polling(move |_, _| Ok(result.clone())).await;
+        let outcome = events.stream(input("job.polled", None, None)).next().await;
+        assert!(matches!(outcome, Err(EventStreamError::Broken(_))), "{key} {value}: {outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn mirrors_poll_headers_and_relists_once_after_a_header_mismatch() {
+    let server = modern::serve_http(Options { events: true, job_header: true, ..Default::default() }).await;
+    server.fake.state.lock().poll =
+        Some(Box::new(|_, _| Ok(json!({"events": [], "cursor": "c0", "truncated": false, "hasMore": false, "nextPollMs": 60_000}))));
+    let (_location, events) = events_of(&server).await;
+    let mut stream = events.stream(input("job.polled", Some(json!({"job": "j1"})), None));
+    assert_eq!(take(&mut stream, 1).await, [json!({"type": "active", "cursor": "c0", "truncated": false})]);
+    let polls = server.fake.state.lock().polls.clone();
+    let params = json!({"name": "job.polled", "arguments": {"job": "j1"}, "cursor": null});
+    let name = Some("job.polled".to_string());
+    assert_eq!(polls, [(params.clone(), name.clone(), None), (params, name, Some("j1".to_string()))]);
+}
+
 #[tokio::test]
 async fn delivers_every_message_of_a_stream_in_order_and_ends_when_the_server_closes_it() {
     let server = modern::serve_http(Options { events: true, ..Default::default() }).await;
     let (_location, events) = events_of(&server).await;
     let mut stream = events.stream(input("job.finished", Some(json!({"job": "j1"})), Some("c0")));
     let open = server.next_stream().await;
+    // A type that offers both is pushed.
+    assert!(server.fake.state.lock().polls.is_empty());
     // Resuming from a cursor replays at most an hour.
     assert_eq!(open.params, json!({"name": "job.finished", "arguments": {"job": "j1"}, "cursor": "c0", "maxAgeMs": 3_600_000}));
     open.notify("active", json!({"cursor": "c0", "truncated": true, "heartbeatMs": 30_000}));
@@ -301,9 +498,9 @@ async fn checks_the_type_and_arguments_before_opening_a_stream() {
         events.check("job.finished", Some(&json!({"job": 1}))).await,
         rejected(-32602, "Arguments for job.finished do not match its inputSchema")
     );
-    assert_eq!(events.check("missing", None).await, rejected(-32023, "No push event type missing on MCP server resources"));
+    assert_eq!(events.check("missing", None).await, rejected(-32023, "No push or poll event type missing on MCP server resources"));
     // Malformed types are left out.
-    assert_eq!(events.check("job.broken", None).await, rejected(-32023, "No push event type job.broken on MCP server resources"));
+    assert_eq!(events.check("job.broken", None).await, rejected(-32023, "No push or poll event type job.broken on MCP server resources"));
     // An unknown name relists every time; a known one doesn't.
     assert_eq!(server.fake.state.lock().lists.len(), 6);
     let mut stream = events.stream(input("job.finished", Some(json!({"job": 2})), None));
@@ -458,7 +655,7 @@ async fn ends_a_subscription_the_server_terminates_or_rejects_without_reopening_
         location.until(status(missing.id.clone()), ended).await,
         Some(SubscriptionStatus::Ended {
             reason: "rejected".into(),
-            error: Some(json!({"code": -32023, "message": "No push event type missing on MCP server resources"})),
+            error: Some(json!({"code": -32023, "message": "No push or poll event type missing on MCP server resources"})),
         })
     );
     tokio::time::sleep(Duration::from_millis(1500)).await;

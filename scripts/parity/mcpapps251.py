@@ -98,13 +98,14 @@ class FakeHttp:
                     if method == "tools/call":
                         fake.calls.append(f"{server} {params.get('name')}")
                 legacy = server.startswith("legacy")
+                # A `toolsonly` server passes the tools through without offering resources (`mcp270`).
+                capabilities = {"tools": {}} if "toolsonly" in server else {"tools": {}, "resources": {}}
                 if legacy and method == "initialize":
                     with fake.lock:
                         fake.declared.append({"server": server, "capabilities": params.get("capabilities")})
                         fake.sessions += 1
                         session = f"sess-{fake.sessions}"
-                    result = {"protocolVersion": params["protocolVersion"],
-                              "capabilities": {"tools": {}, "resources": {}},
+                    result = {"protocolVersion": params["protocolVersion"], "capabilities": capabilities,
                               "serverInfo": {"name": "fake-legacy", "version": "1.0.0"}}
                     return self.send(200, {"jsonrpc": "2.0", "id": mid, "result": result}, {"mcp-session-id": session})
                 if legacy and not (self.headers.get("mcp-session-id") or "").startswith("sess-"):
@@ -130,8 +131,7 @@ class FakeHttp:
                     with fake.lock:
                         fake.declared.append({"server": server,
                                               "capabilities": (params.get("_meta") or {}).get(CAPABILITIES)})
-                    return ok({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}, "resources": {}},
-                               **HINTS})
+                    return ok({"supportedVersions": ["2026-07-28"], "capabilities": capabilities, **HINTS})
                 if method == "tools/list":
                     return ok({"tools": TOOLS, **hints})
                 if method == "tools/call":

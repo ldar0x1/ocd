@@ -256,6 +256,8 @@ async fn guarded() -> (Server, Arc<Mutex<Guard>>) {
             ("POST", "/token") => match state.token {
                 "unavailable" => Some(Response::builder().status(503).body(Body::from("upstream unavailable")).unwrap()),
                 "invalid_grant" => json(400, json!({"error": "invalid_grant"})),
+                "invalid_client" => json(401, json!({"error": "invalid_client"})),
+                "unauthorized_client" => json(400, json!({"error": "unauthorized_client"})),
                 "invalid_grant_as_code" => json(
                     400,
                     json!({"code": "invalid_grant", "description": "The specified refresh token is no longer valid."}),
@@ -700,6 +702,28 @@ async fn signs_out_when_the_token_endpoint_answers_invalid_grant() {
         other => panic!("{:?}", other.err()),
     }
     assert_eq!(refresh_tokens(&server), ["r1"]);
+}
+
+/// 2.7.0 (#76199): a registered client the token endpoint rejects is forgotten, so the next login registers anew; a
+/// rejected refresh token alone keeps it.
+#[tokio::test]
+async fn forgets_a_registered_client_only_when_the_token_endpoint_rejects_the_client() {
+    for (error, kept) in [("invalid_client", false), ("unauthorized_client", false), ("invalid_grant", true)] {
+        let (server, state) = guarded().await;
+        state.lock().token = error;
+        let url = server.url("/mcp");
+        let client = json!({"client_id": "dcr-1", "redirect_uris": ["http://127.0.0.1:1/callback"]});
+        let setup = Setup::new(&url, None, json!({"client": client}), Some(remote_with(&url, None))).await;
+        match connect(setup.provider().await, &setup.config).await {
+            Err(ConnectError::NeedsAuth { .. }) => {}
+            other => panic!("{error}: {:?}", other.err()),
+        }
+        let sent: Vec<Option<String>> = token_requests(&server).iter().map(|form| form.get("client_id").cloned()).collect();
+        assert_eq!(sent, [Some("dcr-1".to_string())], "{error}");
+        assert!(setup.invalidated().await, "{error}");
+        let stored = setup.value().await["metadata"].get("client").cloned();
+        assert_eq!(stored, kept.then_some(client), "{error}");
+    }
 }
 
 /// `signs out when the token endpoint names invalid_grant in \`code\` instead of \`error\`` (2.6.7 #71723).

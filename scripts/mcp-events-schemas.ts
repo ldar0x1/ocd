@@ -11,6 +11,7 @@ const { Schema } = await import(`${root}/packages/core/node_modules/effect/dist/
 const EventType = Schema.Struct({
   server: Schema.String,
   event: Schema.String,
+  title: Schema.optional(Schema.String),
   description: Schema.optional(Schema.String),
   args: Schema.optional(
     Schema.Record(Schema.String, Schema.Unknown).annotate({ description: "JSON Schema of the trigger's args" }),

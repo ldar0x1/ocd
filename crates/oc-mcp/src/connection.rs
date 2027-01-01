@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -22,8 +23,10 @@ use crate::transport::{Transport, TransportKind};
 use crate::types::{CallToolResult, ClientInfo, to_call_tool_result};
 
 const TERMINATE_TIMEOUT: Duration = Duration::from_millis(1_000);
-/// The longest an `auto` probe waits for an answer (`PROBE_TIMEOUT`), when the startup timeout is longer.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// The longest an `auto` probe waits for an answer in milliseconds (`ProbeTimeout`), when the startup timeout is
+/// longer. Only tests change it, before they connect.
+#[doc(hidden)]
+pub static PROBE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
 /// SEP-2243 HeaderMismatch; the SDK does not export the constant.
 const HEADER_MISMATCH: i64 = -32020;
 
@@ -150,6 +153,11 @@ fn hold_list_changes(server: &str, client: &Arc<Client>, timeout: Duration) -> O
     }))
 }
 
+/// Whether the server offers MCP Skills, with the resources that serve their files.
+fn offers_skills(client: &Client) -> bool {
+    client.has_resources() && crate::skills::declared(client.server_capabilities().as_ref())
+}
+
 /// MCP Skills results on 2026-07-28 extend `CacheableResult`, so a page without `ttlMs` and `cacheScope` is invalid;
 /// the 2025-11-25 backport has neither.
 fn cache_fields(result: &Value, modern: bool) -> Result<(), McpError> {
@@ -162,6 +170,63 @@ fn cache_fields(result: &Value, modern: bool) -> Result<(), McpError> {
         return Ok(());
     }
     Err(McpError::sdk(crate::error::SdkErrorCode::InvalidResult, "Invalid result: ttlMs and cacheScope are required"))
+}
+
+/// What a `resources/read` whose result can't be used fails with.
+const INVALID_READ: &str =
+    "The MCP server returned an invalid response to resources/read. Other tools on this server may still work.";
+
+/// The protocol to start a stdio server's fresh process with after its handshake failed, `None` to give up (2.7.0
+/// #70483).
+fn respawn_as(protocol: Protocol, error: &McpError) -> Option<Protocol> {
+    let code = error.sdk_code();
+    match (protocol, error) {
+        (Protocol::Legacy, _) => None,
+        // A slow server can miss every auto probe. Pin its advertised version for the full startup timeout.
+        (Protocol::Auto, McpError::UnsupportedProtocolVersion { supported, .. }) => {
+            let pinned = supported.iter().any(|version| version == crate::protocol::MODERN_PROTOCOL_VERSION);
+            Some(if pinned { Protocol::V2026_07_28 } else { Protocol::Legacy })
+        }
+        // A server that took the late probe for its handshake (Go SDK) rejects initialize as a duplicate.
+        (Protocol::Auto, McpError::Protocol { .. }) => Some(Protocol::Legacy),
+        // Some legacy servers exit on the auto probe's unknown request (Python SDK 1.3 does).
+        (Protocol::Auto, _) => {
+            matches!(code, Some(SdkErrorCode::ConnectionClosed | SdkErrorCode::EraNegotiationFailed)).then_some(Protocol::Legacy)
+        }
+        (pinned, _) => (code == Some(SdkErrorCode::EraNegotiationFailed)).then_some(pinned),
+    }
+}
+
+/// `ReadResourceResultSchema`: `{contents: ({uri, mimeType?, _meta?} & ({text} | {blob}))[]}`, a `blob` being Base64,
+/// with the cache fields on 2026-07-28.
+fn check_read_result(result: &Value, modern: bool) -> Result<(), McpError> {
+    let invalid = |reason: String| McpError::sdk(SdkErrorCode::InvalidResult, format!("Invalid result for resources/read: {reason}"));
+    if cache_fields(result, modern).is_err() {
+        return Err(invalid("ttlMs and cacheScope are required".into()));
+    }
+    let Some(contents) = result.get("contents").and_then(Value::as_array) else {
+        return Err(invalid("contents must be an array".into()));
+    };
+    for (index, part) in contents.iter().enumerate() {
+        let valid = part.get("uri").is_some_and(Value::is_string)
+            && part.get("mimeType").is_none_or(Value::is_string)
+            && part.get("_meta").is_none_or(Value::is_object)
+            && (part.get("text").is_some_and(Value::is_string) || part.get("blob").and_then(Value::as_str).is_some_and(is_base64));
+        if !valid {
+            return Err(invalid(format!("contents[{index}] is neither a text nor a blob resource")));
+        }
+    }
+    Ok(())
+}
+
+/// Whether JS `atob` decodes `text` (forgiving Base64: ASCII whitespace is skipped and padding may be left out).
+fn is_base64(text: &str) -> bool {
+    let data: Vec<u8> = text.bytes().filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0c | b'\r')).collect();
+    let data = match data.len() % 4 {
+        0 => data.strip_suffix(b"==").or_else(|| data.strip_suffix(b"=")).unwrap_or(&data),
+        _ => &data[..],
+    };
+    data.len() % 4 != 1 && data.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 
 /// `file://` URL for a directory (`pathToFileURL(directory).href`).
@@ -272,7 +337,7 @@ async fn initialize(
             skills: options.skills,
             apps: options.apps,
             negotiation: Some(protocol),
-            probe: (protocol == Protocol::Auto).then(|| PROBE_TIMEOUT.min(configured)),
+            probe: (protocol == Protocol::Auto).then(|| Duration::from_millis(PROBE_TIMEOUT_MS.load(Ordering::Relaxed)).min(configured)),
             startup,
         },
         transport,
@@ -436,13 +501,14 @@ fn connect_error(server: &str, error: &McpError, last_error: &Mutex<Option<Strin
         _ => {}
     }
     if let McpError::UnsupportedProtocolVersion { message, supported, .. } = error {
-        return ConnectError::connect(
-            server,
-            format!(
+        return ConnectError::Connect {
+            server: server.to_string(),
+            message: format!(
                 "{message}; the server supports {}. Set \"protocol\" for this server to one of those or to \"legacy\".",
                 supported.join(", ")
             ),
-        );
+            refusal: Some(Refusal::Answered),
+        };
     }
     let refusal = if cause.missing() {
         Some(Refusal::Missing)
@@ -506,21 +572,13 @@ impl Connection {
                     );
                     initialize(&options, transport, rx, last_error.clone(), protocol, startup)
                 };
-                // Some legacy servers exit on the auto probe's unknown request (Python SDK 1.3 does), so respawn for
-                // initialize. A shared connection (no roots) can't be legacy, so the pool opens its own private one
-                // instead.
                 match spawn(protocol).await {
-                    Err(error)
-                        if protocol == Protocol::Auto
-                            && options.roots
-                            && matches!(
-                                error.sdk_code(),
-                                Some(SdkErrorCode::ConnectionClosed | SdkErrorCode::EraNegotiationFailed)
-                            ) =>
-                    {
-                        spawn(Protocol::Legacy).await
-                    }
-                    other => other,
+                    // The pool leaves a failed shared handshake to the Location's private connection.
+                    Err(error) => match respawn_as(protocol, &error).filter(|_| options.roots) {
+                        Some(next) => spawn(next).await,
+                        None => Err(error),
+                    },
+                    opened => opened,
                 }
             }
             ServerConfig::Remote(remote) => {
@@ -602,9 +660,7 @@ impl Connection {
         });
         let listener = hold_list_changes(server, &opened.client, catalog);
         // MCP Skills (SEP-2640), a beta extension, serves skill files as resources.
-        let skills = options.skills
-            && opened.client.has_resources()
-            && crate::skills::declared(opened.client.server_capabilities().as_ref());
+        let skills = options.skills && offers_skills(&opened.client);
         Ok(Connection {
             server: server.to_string(),
             client: opened.client,
@@ -623,7 +679,7 @@ impl Connection {
     /// `McpClient.connect` with an `attached` config: an MCP server a client hosts over a transport the client already
     /// opened, such as a socket (`mcp/socket-client.ts`). Attached clients run ordinary SDK servers over the legacy
     /// `initialize` handshake, with the default startup and catalog timeouts and a 10-minute execution timeout. The
-    /// connection answers `roots/list` and does not declare MCP Events.
+    /// connection answers `roots/list` and does not declare MCP Events; `skills` declares MCP Skills (2.7.0 #77016).
     pub async fn attach(
         server: &str,
         transport: Arc<dyn Transport>,
@@ -631,6 +687,7 @@ impl Connection {
         directory: &Path,
         elicitation: Option<Arc<dyn ElicitationHandler>>,
         client_info: &ClientInfo,
+        skills: bool,
     ) -> Result<Connection, ConnectError> {
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let opened = handshake(
@@ -641,7 +698,7 @@ impl Connection {
                 client_info,
                 roots: true,
                 events: false,
-                skills: false,
+                skills,
                 apps: false,
                 negotiation: Some(crate::config::Protocol::Legacy),
                 probe: None,
@@ -653,6 +710,7 @@ impl Connection {
         )
         .await
         .map_err(|error| connect_error(server, &error, &last_error))?;
+        let offered = skills && offers_skills(&opened.client);
         Ok(Connection {
             server: server.to_string(),
             client: opened.client,
@@ -663,7 +721,7 @@ impl Connection {
             closed: Mutex::new(false),
             events: None,
             listener: Mutex::new(None),
-            skills: false,
+            skills: offered,
             auth: None,
         })
     }
@@ -738,7 +796,11 @@ impl Connection {
     pub async fn tools(&self) -> Result<Vec<Map<String, Value>>, McpError> {
         let options = self.catalog_options();
         let items = self.list("list MCP tools", || self.client.list_tools(&options)).await?;
-        Ok(crate::tool_check::check_tools(&self.server, items))
+        let mut tools = crate::tool_check::check_tools(&self.server, items);
+        if !self.client.has_resources() {
+            tools.iter_mut().for_each(crate::tool_check::without_view);
+        }
+        Ok(tools)
     }
 
     pub async fn prompts(&self) -> Result<Vec<Map<String, Value>>, McpError> {
@@ -805,13 +867,25 @@ impl Connection {
         let what = "read MCP resource";
         let options = RequestOptions { timeout: Some(self.execution), elicitation, ..Default::default() };
         let params = json!({"uri": uri});
-        let result = retrying(&self.server, what, None, || self.client.request("resources/read", Some(params.clone()), &options))
-            .await
-            .map_err(|e| self.failure(e));
-        if let Err(error) = &result {
-            tracing::warn!(server = %self.server, error = %error, "failed to {what}");
+        let result = retrying(&self.server, what, None, || async {
+            let result = self.client.request("resources/read", Some(params.clone()), &options).await?;
+            check_read_result(&result, self.modern())?;
+            Ok(result)
+        })
+        .await;
+        match result {
+            Ok(result) => Ok(Some(result)),
+            // The log keeps what was wrong with it; the model hears that only this request failed (2.7.0 #76605).
+            Err(error) if error.sdk_code() == Some(SdkErrorCode::InvalidResult) => {
+                tracing::warn!(server = %self.server, error = %error.describe(), "failed to {what}");
+                Err(McpError::other(INVALID_READ))
+            }
+            Err(error) => {
+                let error = self.failure(error);
+                tracing::warn!(server = %self.server, error = %error, "failed to {what}");
+                Err(error)
+            }
         }
-        result.map(Some)
     }
 
     /// `prompts/get` with `arguments: args ?? {}`.
@@ -844,7 +918,8 @@ impl Connection {
         let modern = self.modern();
         let items = self
             .list_value("list MCP skills", || {
-                self.client.list_checked(crate::skills::SKILLS_LIST_METHOD, "skills", &options, |page| cache_fields(page, modern))
+                let params = Some(json!({}));
+                self.client.list_checked(crate::skills::SKILLS_LIST_METHOD, "skills", params, &options, |page| cache_fields(page, modern))
             })
             .await?;
         let (skills, invalid) = crate::skills::partition_entries(&items);

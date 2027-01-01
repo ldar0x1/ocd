@@ -2,6 +2,7 @@
 and hosts an MCP server over it (one JSON-RPC message per frame, the server being the MCP client); the location's
 sessions see its tools through Code Mode while the socket stays open and the model calls them with the calling
 session in `_meta`. Also the ticket route and the socket's refusals and close codes."""
+import hashlib
 import json
 import threading
 import time
@@ -16,12 +17,15 @@ class Client:
     """A client hosting an MCP server with `tools` (name -> answer text) over a socket to the server under test. It
     records each request it receives (method and params) and how the socket closed."""
 
-    def __init__(self, ctx, name, tools, query=None, auth=True, binary=False, reject=False, ticket=None):
+    def __init__(self, ctx, name, tools, query=None, auth=True, binary=False, reject=False, ticket=None,
+                 skills=None):
         q = {"location[directory]": ctx.project, "name": name, **(query or {})}
         if ticket:
             q["ticket"] = ticket
         url = ctx.server.url.replace("http://", "ws://") + "/api/experimental/client-mcp?" + urllib.parse.urlencode(q)
         self.tools, self.binary, self.reject = tools, binary, reject
+        # With `skills`, folder -> SKILL.md, it offers them through MCP Skills (`mcp270`).
+        self.skills = skills
         self.received, self.closed, self.refused = [], None, None
         self.attached = threading.Event()
         self.done = threading.Event()
@@ -50,8 +54,12 @@ class Client:
                     if self.reject:
                         self._send({"jsonrpc": "2.0", "id": id_, "error": {"code": -32603, "message": "not today"}})
                         continue
+                    capabilities = {"tools": {}}
+                    if self.skills is not None:
+                        capabilities |= {"resources": {"listChanged": True},
+                                         "extensions": {"io.modelcontextprotocol/skills": {}}}
                     self._send({"jsonrpc": "2.0", "id": id_, "result": {
-                        "protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                        "protocolVersion": message["params"]["protocolVersion"], "capabilities": capabilities,
                         "serverInfo": {"name": "scripted-client", "version": "1.0.0"}}})
                 elif method == "tools/list":
                     tools = [{"name": n, "description": f"Run {n}", "inputSchema": {"type": "object", "properties": {
@@ -65,6 +73,8 @@ class Client:
                     self._send({"jsonrpc": "2.0", "id": id_, "result": {
                         "content": [{"type": "text", "text": f"{text} {args.get('text', '')}".strip()}],
                         "isError": name not in self.tools}})
+                elif self.skills is not None and method in ("skills/list", "skills/get", "resources/read"):
+                    self._send({"jsonrpc": "2.0", "id": id_, **self._skill(method, message["params"] or {})})
                 elif id_ is not None and method:
                     self._send({"jsonrpc": "2.0", "id": id_, "result": {}})
         except Closed as c:
@@ -73,6 +83,27 @@ class Client:
             self.closed = {"error": type(e).__name__}
         finally:
             self.done.set()
+
+    def _skill(self, method, params):
+        entries = {f"skill://{folder}/SKILL.md": {
+            "uri": f"skill://{folder}/SKILL.md",
+            "frontmatter": dict(line.split(": ", 1) for line in text.split("---\n")[1].splitlines()),
+            "resources": [{"uri": f"skill://{folder}/SKILL.md", "size": len(text.encode()),
+                           "digest": "sha256:" + hashlib.sha256(text.encode()).hexdigest()}]}
+            for folder, text in self.skills.items()}
+        if method == "skills/list":
+            return {"result": {"skills": list(entries.values())}}
+        uri = params.get("uri")
+        if uri not in entries:
+            return {"error": {"code": -32002, "message": f"Skill not found: {uri}"}}
+        if method == "skills/get":
+            return {"result": {"skill": entries[uri]}}
+        return {"result": {"contents": [{"uri": uri, "text": self.skills[uri[len("skill://"):-len("/SKILL.md")]]}]}}
+
+    def relist_skills(self, skills):
+        """Lists other skills from now on, announced as a resource list change."""
+        self.skills = skills
+        self._send({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"})
 
     def close(self):
         if self.ws:

@@ -29,7 +29,13 @@ struct Fake {
     /// Close codes opencode closed the socket with.
     close_codes: Mutex<Vec<u16>>,
     transport: OnceLock<Weak<SocketTransport>>,
+    /// The folders it lists through MCP Skills; offers none when unset.
+    skills: Mutex<Option<Vec<&'static str>>>,
+    /// Adds a tool and announces it while answering the next `tools/list` without it.
+    announce: AtomicBool,
 }
+
+const DISPUTES: &str = "---\nname: disputes\ndescription: Handles disputes.\n---\n\n# Disputes\n";
 
 struct FakeSocket(Arc<Fake>);
 
@@ -57,7 +63,28 @@ impl Fake {
             closed: AtomicBool::new(false),
             close_codes: Mutex::default(),
             transport: OnceLock::new(),
+            skills: Mutex::default(),
+            announce: AtomicBool::new(false),
         })
+    }
+
+    /// A client that also offers MCP Skills.
+    fn skilled(label: &str, folders: &[&'static str]) -> Arc<Fake> {
+        let fake = Fake::new(label, &[]);
+        *fake.skills.lock() = Some(folders.to_vec());
+        fake
+    }
+
+    /// Changes the listed skills, which MCP Skills announces as a resource list change.
+    fn list_skills(&self, folders: &[&'static str]) {
+        *self.skills.lock() = Some(folders.to_vec());
+        self.deliver(json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    }
+
+    fn skill_entries(&self) -> Option<Vec<oc_mcp::skills::SkillEntry>> {
+        let body = |folder: &str| format!("---\nname: {folder}\ndescription: Runs {folder}.\n---\n\n# {folder}\n");
+        let entry = |folder: &&str| oc_mcp::skills::build_entry("skill://", folder, &[("SKILL.md", body(folder).as_str())]);
+        self.skills.lock().as_ref().map(|folders| folders.iter().map(entry).collect())
     }
 
     /// The transport opencode attaches, and its event stream.
@@ -102,11 +129,37 @@ impl Fake {
             "initialize" if self.reject.load(Ordering::SeqCst) => {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "not today"}})
             }
-            "initialize" => reply(json!({
-                "protocolVersion": message["params"]["protocolVersion"],
-                "capabilities": {"tools": {"listChanged": true}},
-                "serverInfo": {"name": self.label, "version": "1.0.0"},
-            })),
+            "initialize" => {
+                let mut capabilities = json!({"tools": {"listChanged": true}});
+                if self.skills.lock().is_some() {
+                    capabilities["resources"] = json!({"listChanged": true});
+                    capabilities["extensions"] = json!({(oc_mcp::skills::SKILLS_EXTENSION): {}});
+                }
+                reply(json!({
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": capabilities,
+                    "serverInfo": {"name": self.label, "version": "1.0.0"},
+                }))
+            }
+            // Asked with an empty params object, as upstream's request is.
+            "skills/list" if message["params"] != json!({}) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "params required"}})
+            }
+            "skills/list" => reply(json!({"skills": self.skill_entries().unwrap_or_default()})),
+            "skills/get" => {
+                let uri = message["params"]["uri"].as_str().unwrap_or_default();
+                let entry = oc_mcp::skills::build_entry("skill://", "billing/disputes", &[("SKILL.md", DISPUTES)]);
+                match self.skill_entries().unwrap_or_default().into_iter().chain([entry]).find(|e| oc_mcp::skills::entry_uri(e) == uri) {
+                    Some(entry) => reply(json!({"skill": entry})),
+                    None => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32002, "message": format!("Skill not found: {uri}")}}),
+                }
+            }
+            "resources/read" => {
+                let uri = message["params"]["uri"].as_str().unwrap_or_default();
+                let folder = uri.trim_start_matches("skill://").trim_end_matches("/SKILL.md");
+                let text = format!("---\nname: {folder}\ndescription: Runs {folder}.\n---\n\n# {folder}\n");
+                reply(json!({"contents": [{"uri": uri, "text": text}]}))
+            }
             "notifications/initialized" => {
                 self.initialized.store(true, Ordering::SeqCst);
                 return;
@@ -121,6 +174,10 @@ impl Fake {
                     .iter()
                     .map(|t| json!({"name": t, "description": format!("{} {t}", self.label), "inputSchema": {"type": "object"}}))
                     .collect();
+                if self.announce.swap(false, Ordering::SeqCst) {
+                    self.tools.lock().push("late".into());
+                    self.deliver(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                }
                 reply(json!({"tools": tools}))
             }
             "tools/call" => {
@@ -210,6 +267,72 @@ async fn attaches_a_client_and_routes_its_tools_with_the_session() {
     registered(&mcp, "tui_open_terminal", true).await;
     assert_eq!(call(&mcp, "tui", "open_terminal", Some("ses_attached")).await.unwrap(), "tui:open_terminal");
     assert_eq!(*client.sessions.lock(), [Some("ses_attached".to_string())]);
+}
+
+/// 2.7.0 (#77016): `expose their skills while attached, stack them, and stay quiet when they offer none`.
+#[tokio::test]
+async fn attached_clients_expose_their_skills_stack_them_and_stay_quiet_without_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = McpManager::new(ManagerOptions { directory: dir.path().to_path_buf(), skills: true, ..Default::default() });
+    let changes: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let seen = changes.clone();
+    mcp.on_event(Arc::new(move |event: &McpEvent| {
+        if matches!(event, McpEvent::ToolsChanged { .. } | McpEvent::SkillsChanged { .. }) {
+            seen.lock().push(event.event_type());
+        }
+    }));
+    let uris = || mcp.skills().iter().map(|(server, e)| format!("{server} {}", oc_mcp::skills::entry_uri(e))).collect::<Vec<_>>();
+    let skills_changes = || changes.lock().iter().filter(|kind| **kind == "mcp.skills.changed").count();
+
+    let plain = Fake::new("plain", &["plain"]);
+    let attachment = attach(&mcp, "client", &plain).await.unwrap();
+    assert!(mcp.skills().is_empty());
+    let error = mcp.get_skill("client", "skill://deploy/SKILL.md").await.unwrap_err();
+    assert_eq!(error.to_string(), "MCP server \"client\" does not offer skills");
+    attachment.close().await;
+    assert_eq!(*changes.lock(), ["mcp.tools.changed", "mcp.tools.changed"]);
+
+    let first = Fake::skilled("first", &["deploy"]);
+    let first_attachment = attach(&mcp, "client", &first).await.unwrap();
+    assert_eq!(uris(), ["client skill://deploy/SKILL.md"]);
+    assert_eq!(skills_changes(), 1);
+    let (_, deploy) = mcp.skills().remove(0);
+    let file = mcp.read_skill("client", &deploy, None).await.unwrap();
+    assert!(String::from_utf8(file.bytes.clone()).unwrap().ends_with("# deploy\n"));
+    let found = mcp.get_skill("client", "skill://billing/disputes/SKILL.md").await.unwrap();
+    assert_eq!(oc_mcp::skills::entry_name(&found), "disputes");
+
+    // A changed list is announced; the same list again is not.
+    first.list_skills(&["deploy", "rollback"]);
+    wait_until(|| skills_changes() == 2).await;
+    assert_eq!(uris(), ["client skill://deploy/SKILL.md", "client skill://rollback/SKILL.md"]);
+    first.list_skills(&["deploy", "rollback"]);
+
+    let second = Fake::skilled("second", &["release"]);
+    let second_attachment = attach(&mcp, "client", &second).await.unwrap();
+    assert_eq!(uris(), ["client skill://release/SKILL.md"]);
+    assert_eq!(skills_changes(), 3);
+    // One below the top changes unseen, and is listed again when it takes over.
+    first.list_skills(&["deploy"]);
+    second_attachment.close().await;
+    assert_eq!(uris(), ["client skill://deploy/SKILL.md"]);
+    assert_eq!(skills_changes(), 4);
+
+    first_attachment.close().await;
+    assert!(mcp.skills().is_empty());
+    assert_eq!(skills_changes(), 5);
+}
+
+/// 2.7.0 (#76125): `replays a tool list change announced before a handler is registered`.
+#[tokio::test]
+async fn a_change_announced_while_attaching_is_listed_again() {
+    let (mcp, _dir) = manager();
+    let client = Fake::new("tui", &["open_terminal"]);
+    client.announce.store(true, Ordering::SeqCst);
+    let changes = tools_changed(&mcp);
+    let _attachment = attach(&mcp, "tui", &client).await.unwrap();
+    wait_until(|| changes.lock().len() == 2).await;
+    assert_eq!(names(&mcp), ["late", "open_terminal"]);
 }
 
 #[tokio::test]

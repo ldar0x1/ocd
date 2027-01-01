@@ -243,11 +243,15 @@ async fn attaches_a_client_mcp_server_for_the_lifetime_of_its_socket() {
     let dir = enc(&s.h.dir());
     let (seen, close) = client(&s.url(&format!("location[directory]={dir}&name=tui")), "binary", false).await;
     s.tools_changed("tui").await;
-    // The handshake: legacy `initialize` with opencode's client info, roots and form/url elicitation.
+    // The handshake: legacy `initialize` with opencode's client info, roots and form/url elicitation, and the
+    // skills extension (2.7.0).
     let initialize = seen.lock().initialize.clone().unwrap();
     assert_eq!(initialize["protocolVersion"], "2025-11-25");
     assert_eq!(initialize["clientInfo"], json!({"name": "opencode", "version": "1.2.3"}));
-    assert_eq!(initialize["capabilities"], json!({"elicitation": {"form": {}, "url": {}}, "roots": {}}));
+    assert_eq!(
+        initialize["capabilities"],
+        json!({"elicitation": {"form": {}, "url": {}}, "roots": {}, "extensions": {"io.modelcontextprotocol/skills": {}}})
+    );
     // Attached clients are never listed.
     assert_eq!(s.h.get("/api/mcp").await.json()["data"], json!([]));
 

@@ -34,8 +34,9 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub enum RefreshError {
     /// `RefreshRejected`: the authorization server refused the refresh token or the client (`invalid_grant`,
-    /// `invalid_client`, `unauthorized_client`), or there is no client information. Only a new login helps.
-    Rejected(String),
+    /// `invalid_client`, `unauthorized_client`), or there is no client information. Only a new login helps. `client`
+    /// says it refused the client itself, so the next login must not reuse it (2.7.0 #76199).
+    Rejected { message: String, client: bool },
     /// `IssuerChanged`: discovery named another authorization server than the one that issued the credential. Its
     /// tokens are not sent there; the credential stays for its own server.
     IssuerChanged(String),
@@ -53,7 +54,7 @@ impl RefreshError {
     pub fn reason(&self) -> String {
         match self {
             Self::OAuth { code, .. } => code.clone(),
-            Self::Rejected(message) | Self::IssuerChanged(message) | Self::Failed(message) | Self::Defect(message) => {
+            Self::Rejected { message, .. } | Self::IssuerChanged(message) | Self::Failed(message) | Self::Defect(message) => {
                 message.clone()
             }
         }
@@ -167,10 +168,13 @@ where
 }
 
 const REJECTIONS: [&str; 3] = ["invalid_grant", "invalid_client", "unauthorized_client"];
+const CLIENT_REJECTIONS: [&str; 2] = ["invalid_client", "unauthorized_client"];
 
 fn classify(error: McpError) -> RefreshError {
     match error {
-        McpError::OAuth { code, message } if REJECTIONS.contains(&code.as_str()) => RefreshError::Rejected(message),
+        McpError::OAuth { code, message } if REJECTIONS.contains(&code.as_str()) => {
+            RefreshError::Rejected { message, client: CLIENT_REJECTIONS.contains(&code.as_str()) }
+        }
         McpError::OAuth { code, message } => RefreshError::OAuth { code, message },
         other => RefreshError::Failed(other.to_string()),
     }
@@ -198,7 +202,9 @@ pub async fn exchange(
         }
         None => client_from_credential(current),
     };
-    let Some(client) = client else { return Err(RefreshError::Rejected("no OAuth client information".into())) };
+    let Some(client) = client else {
+        return Err(RefreshError::Rejected { message: "no OAuth client information".into(), client: false });
+    };
     let saved = discovery_from_credential(current);
     let configured = configured_discovery(config, fetch).await.map_err(classify)?;
     let (authorization_server_url, metadata, resource_metadata): (

@@ -71,6 +71,8 @@ class Fakes:
         with self.lock:
             self.valid = set()
             self.token_mode = None
+            # Whether the authorization server registers clients (`mcp270`), and how many it did.
+            self.registers, self.registered = False, 0
             self.seen = {"mcp": [], "auth": []}
             self.token_requests = []
 
@@ -111,8 +113,14 @@ class Fakes:
     def _auth(self, handler, method, path, body):
         self._log("auth", handler, method, path)
         base = self.auth_base
+        if path == "/register" and method == "POST" and self.registers:
+            with self.lock:
+                self.registered += 1
+                client = f"dyn-{self.registered}"
+            return handler.send(201, {**json.loads(body), "client_id": client})
         if path == "/.well-known/oauth-authorization-server":
             return handler.send(200, {
+                **({"registration_endpoint": f"{base}/register"} if self.registers else {}),
                 "issuer": base, "authorization_endpoint": f"{base}/authorize", "token_endpoint": f"{base}/token",
                 "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"], "grant_types_supported": ["authorization_code", "refresh_token"]})
@@ -122,6 +130,8 @@ class Fakes:
         with self.lock:
             self.token_requests.append({k: form.get(k) for k in ("grant_type", "refresh_token", "scope") if k in form})
             mode = self.token_mode
+        if mode in ("invalid_client", "unauthorized_client"):
+            return handler.send(401 if mode == "invalid_client" else 400, {"error": mode, "error_description": "Unknown client"})
         if mode == "invalid_grant":
             return handler.send(400, {"error": "invalid_grant", "error_description": "Refresh token revoked"})
         if mode == "invalid_grant_as_code":

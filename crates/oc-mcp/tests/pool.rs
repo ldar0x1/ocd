@@ -172,6 +172,50 @@ async fn shares_one_connection_and_one_tool_list_between_locations() {
     b.manager.shutdown().await;
 }
 
+/// 2.7.0 (#76647): `refreshes a shared connection's tools for every holder when one Location reconnects`.
+#[tokio::test]
+async fn refreshes_a_shared_connections_tools_for_every_holder_when_one_location_reconnects() {
+    let server = modern::serve_http(Options::default()).await;
+    let pool = McpPool::new();
+    let (_root, d0, d1) = directories();
+    // OAuth is on and there is no credential, so a 401 can only end in a new login.
+    let config = remote(&server.url, json!({"oauth": {}}));
+    let a = open("resources", config.clone(), &pool, &d0).await;
+    let b = open("resources", config, &pool, &d1).await;
+    let discovers = || server.fake.state.lock().methods.iter().filter(|m| *m == "server/discover").count();
+    let add = |name: &str| server.fake.state.lock().extra_tools.push(json!({"name": name, "inputSchema": {"type": "object"}}));
+    let changes = |l: &Location| l.events.lock().iter().filter(|e| matches!(e, McpEvent::ToolsChanged { .. })).count();
+    assert_eq!((discovers(), server.fake.state.lock().tool_lists), (1, 1));
+
+    // The server adds a tool without announcing it.
+    let before = changes(&a);
+    add("extra");
+    b.manager.disconnect("resources").await.unwrap();
+    b.manager.connect("resources").await.unwrap();
+    assert_eq!((discovers(), server.fake.state.lock().tool_lists), (1, 2));
+    for location in [&a, &b] {
+        assert!(location.tool_names().contains(&"extra".to_string()));
+    }
+    until("the other holder's change", || changes(&a) > before).await;
+    a.manager.call_tool("resources", "echo", None, None).await.unwrap();
+
+    // Connecting while already connected also refreshes, without dropping the shared connection.
+    add("another");
+    b.manager.connect("resources").await.unwrap();
+    assert_eq!((discovers(), server.fake.state.lock().tool_lists), (1, 3));
+    for location in [&a, &b] {
+        assert!(location.tool_names().contains(&"another".to_string()));
+    }
+
+    // A credential the refresh finds refused signs every holder out.
+    *server.refuse.lock() = Some(401);
+    b.manager.connect("resources").await.unwrap();
+    assert!(matches!(b.status("resources"), Some(Status::NeedsAuth { .. })), "{:?}", b.status("resources"));
+    until("the other holder's sign-out", || matches!(a.status("resources"), Some(Status::NeedsAuth { .. }))).await;
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
+}
+
 /// `reports needs_auth in every Location when a shared connection's credential is refused` (#66923).
 #[tokio::test]
 async fn reports_needs_auth_in_every_location_when_a_shared_connections_credential_is_refused() {
@@ -461,8 +505,8 @@ async fn closes_the_shared_connection_when_its_last_location_lets_go() {
     assert_eq!(server.fake.state.lock().tool_lists, 2);
 }
 
-/// `registers a server's prompt commands again after reconnecting`: a shared reconnect joins the open connection
-/// instead of listing again, and announces every list.
+/// `registers a server's prompt commands again after reconnecting`: a shared reconnect joins the open connection,
+/// lists it again (2.7.0 #76647) and announces every list.
 #[tokio::test]
 async fn a_shared_reconnect_joins_the_open_connection_and_announces_its_lists() {
     for shared in [true, false] {
@@ -487,7 +531,9 @@ async fn a_shared_reconnect_joins_the_open_connection_and_announces_its_lists() 
         for kind in ["mcp.tools.changed", "mcp.resources.changed", "mcp.prompts.changed", "mcp.status.changed"] {
             assert!(kinds.contains(&kind), "{shared}: {kinds:?}");
         }
-        assert_eq!(server.fake.state.lock().tool_lists, if shared { 1 } else { 3 });
+        assert_eq!(server.fake.state.lock().tool_lists, if shared { 2 } else { 3 });
+        let discovers = server.fake.state.lock().methods.iter().filter(|m| *m == "server/discover").count();
+        assert_eq!(discovers, if shared { 1 } else { 3 });
     }
 }
 
