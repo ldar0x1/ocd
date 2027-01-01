@@ -378,7 +378,8 @@ impl App {
             v.push(cmd("session.sidebar.toggle", if open { "Hide sidebar" } else { "Show sidebar" }, "Session"));
             let right = self.terminal_visible().is_some() && self.active_panel().is_none();
             if right || self.active_panel().is_some() {
-                v.push(Cmd { id: "pane.focus.left".into(), title: "Focus session pane".into(), ..Default::default() });
+                let back = self.side_open().is_some() && self.panel_fullscreen();
+                v.push(Cmd { id: "pane.focus.left".into(), title: if back { "Back to main session" } else { "Focus session pane" }.into(), ..Default::default() });
                 v.push(Cmd { id: "pane.focus.right".into(), title: "Focus right pane".into(), ..Default::default() });
             }
             if self.terminals_available {
@@ -398,6 +399,13 @@ impl App {
                 description: Some("Ask about the session in a side thread, without adding to the conversation".into()),
                 ..cmd("session.aside", "Ask a side question", "Session").slash("btw").aliases(&["side"]).args()
             });
+        }
+        if self.side_open().is_some() {
+            v.push(cmd("btw.close", "Close /btw side thread", "Session"));
+            if self.panel_can_split() {
+                let docked = self.panel_presentation() == super::panel::Presentation::Panel;
+                v.push(cmd("btw.toggle_fullscreen", if docked { "Expand /btw side thread" } else { "Dock /btw side thread" }, "Session"));
+            }
         }
         v.push(cmd("plugins.list", "Plugins", "System").slash("plugins"));
         if self.builtin_active("opencode.diffs") {
@@ -423,7 +431,7 @@ impl App {
 
     pub fn sidebar_visible(&self) -> bool {
         let Some(s) = self.session() else { return false };
-        if s.parent_id.is_some() {
+        if s.parent_id.is_some() || self.in_side_scope() {
             return false;
         }
         if let Some(open) = self.views.get(&s.id).and_then(|v| v.sidebar_open) {
@@ -447,6 +455,9 @@ impl App {
 
     /// Run a command by id. Returns false when it did not handle the request.
     pub fn run_command(&mut self, id: &str, args: Option<String>) -> bool {
+        if self.in_side_scope() && App::frame_command(id) {
+            return self.in_main(|app| app.run_command(id, args));
+        }
         let sid = self.session_id().map(|s| s.to_string());
         match id {
             "command.palette.show" => self.open_palette(),
@@ -455,7 +466,7 @@ impl App {
                 if id == "session.clear"
                     && let Some(s) = &sid
                 {
-                    let root = self.store.root(s);
+                    let root = self.store.tab_root(s);
                     self.close_tab(&root);
                 }
                 self.dialogs.clear();
@@ -491,7 +502,9 @@ impl App {
                 let variants: Vec<String> = info.variants.iter().map(|v| v.id.clone()).collect();
                 let next = cycle_variant(self.current_variant().as_deref(), &variants);
                 if let Some(mut m) = self.current_model() {
-                    self.models.set_variant(&format!("{}/{}", m.provider_id, m.id), Some(next.as_deref().unwrap_or("default")));
+                    if !self.in_thread() {
+                        self.models.set_variant(&format!("{}/{}", m.provider_id, m.id), Some(next.as_deref().unwrap_or("default")));
+                    }
                     m.variant = next;
                     self.set_model(m, false);
                 }
@@ -617,7 +630,7 @@ impl App {
             }
             "session.tab.close" => {
                 if let Some(s) = sid {
-                    let root = self.store.root(&s);
+                    let root = self.store.tab_root(&s);
                     self.close_tab(&root);
                 }
             }
@@ -630,7 +643,7 @@ impl App {
                 if self.tabs.is_empty() {
                     return false;
                 }
-                let cur = sid.map(|s| self.store.root(&s));
+                let cur = sid.map(|s| self.store.tab_root(&s));
                 let i = cur.and_then(|c| self.tabs.iter().position(|t| *t == c));
                 let n = self.tabs.len() as isize;
                 let next = match i {
@@ -812,6 +825,14 @@ impl App {
                 self.navigate_message(id);
             }
             "session.interrupt" => return self.interrupt_key(),
+            "session.side.back" => return self.side_back(),
+            "btw.close" | "btw.toggle_fullscreen" => {
+                if self.side_open().is_none() || (id == "btw.toggle_fullscreen" && !self.panel_can_split()) {
+                    return false;
+                }
+                self.dialogs.clear();
+                if id == "btw.close" { self.close_panel() } else { self.toggle_panel_fullscreen() }
+            }
             "pane.focus.left" | "pane.focus.right" => {
                 let panel = self.active_panel().is_some();
                 if (self.terminal_visible().is_none() && !panel) || !self.dialogs.is_empty() {
@@ -819,6 +840,11 @@ impl App {
                 }
                 // A full-screen panel has no session pane beside it to focus.
                 if id == "pane.focus.left" && self.panel_fullscreen() {
+                    // A full-screen side thread goes back to its main session, also while it runs.
+                    if self.side_open().is_some() {
+                        self.close_panel();
+                        return true;
+                    }
                     return false;
                 }
                 self.right_focus = id == "pane.focus.right";
@@ -898,6 +924,11 @@ impl App {
                     self.toast(Toast::new("warning", "Open a session first"));
                     return true;
                 };
+                if self.side_threads_on() {
+                    self.aside(args);
+                    self.dirty = true;
+                    return true;
+                }
                 match args.filter(|a| !a.trim().is_empty()) {
                     Some(q) => self.side_question(&s, &q),
                     None => {

@@ -5,6 +5,7 @@ Each scenario seeds what it needs through a `serve` of the same binary and state
 and what reached the mock provider. Waits are for text on the screen, never fixed times; rows are recorded with their
 clock times and durations left out.
 """
+import codecs
 import fcntl
 import json
 import os
@@ -58,6 +59,7 @@ class Tui:
         self.reader.start()
 
     def _pump(self):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")  # a read can end inside a character
         while not self.done.is_set():
             ready, _, _ = select.select([self.master], [], [], 0.1)
             if not ready:
@@ -72,7 +74,7 @@ class Tui:
             for _ in range(data.count(b"\x1b[6n")):
                 os.write(self.master, b"\x1b[1;1R")
             with self.lock:
-                self.screen.feed(data.decode("utf-8", "replace"))
+                self.screen.feed(decoder.decode(data))
                 # Still means the same cells: a frame that redraws nothing new (a toast's timer) doesn't count.
                 text = self.screen.text()
                 if text != self.shown:
@@ -409,11 +411,14 @@ def tui270_connect_search(ctx):
         tui.send(ENTER)
         # The list is there once its last popular row is.
         tui.wait("Gemini API key")
-        typed = 0
+        typed = ""
         for query in ("agy", "antigravity", "anti", "gemini"):
-            tui.send("\x7f" * typed)
+            if typed:
+                # "anti" would be found in the query before it.
+                tui.send("\x7f" * len(typed))
+                tui.wait(typed, gone=True)
             tui.type(query)
-            typed = len(query)
+            typed = query
             ctx.rec(query, rows_after(tui.wait(query), query))
     finally:
         tui.close()

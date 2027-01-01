@@ -54,6 +54,8 @@ impl App {
         self.panel_requested = presentation;
         let target = PanelTarget { name: name.to_string(), session_id: session_id.to_string() };
         if self.panel.as_ref() != Some(&target) {
+            // Another panel takes a side thread's place.
+            self.drop_side();
             self.panel = Some(target);
         }
         self.terminal_open = false;
@@ -65,6 +67,7 @@ impl App {
     }
 
     pub fn close_panel(&mut self) {
+        self.drop_side();
         if self.panel.take().is_some_and(|p| p.name == "diff") {
             self.diff = None;
         }

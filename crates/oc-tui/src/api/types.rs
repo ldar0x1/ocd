@@ -137,6 +137,9 @@ pub struct SessionInfo {
     pub metadata: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<Revert>,
+    /// The session this one was forked from (`{sessionID, messageID?}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<Value>,
 }
 
 impl SessionInfo {

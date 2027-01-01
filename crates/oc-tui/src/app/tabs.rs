@@ -146,7 +146,7 @@ impl App {
             let idle = self.store.session(id).and_then(|s| s.time.idle);
             self.store.pending.get(id).is_some_and(|p| p.iter().any(|i| i.kind != "synthetic" && idle.is_none_or(|idle| i.time.created > idle)))
         });
-        let current = self.session_id().map(|s| self.store.root(s));
+        let current = self.session_id().map(|s| self.store.tab_root(s));
         let unread = self.store.session(root).and_then(|s| {
             let idle = s.time.idle?;
             if current.as_deref() == Some(root) || idle <= s.time.viewed.unwrap_or(0) {
@@ -244,7 +244,7 @@ impl App {
     }
 
     fn draw_strip(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, delta: f64) {
-        let current_root = self.session_id().map(|s| self.store.root(s));
+        let current_root = self.session_id().map(|s| self.store.tab_root(s));
         let mut items: Vec<(Option<String>, String)> = self.tabs.iter().map(|id| (Some(id.clone()), self.tab_title(id))).collect();
         let new_tab = current_root.is_none();
         if new_tab {
@@ -340,7 +340,7 @@ impl App {
         fill(buf, area, bg.tui());
         let w = area.width;
         let compact = w < SESSION_TABS_COMPACT_BREAKPOINT;
-        let current_root = self.session_id().map(|s| self.store.root(s));
+        let current_root = self.session_id().map(|s| self.store.tab_root(s));
         let new_tab = current_root.is_none();
         let n = self.tabs.len();
         let num_w = 2.max(n.to_string().len());

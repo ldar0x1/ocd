@@ -237,7 +237,8 @@ impl app::event_loop::Hooks for TermHooks<'_> {
         Ok(())
     }
     fn editor(&mut self, app: &mut App) -> anyhow::Result<()> {
-        external_editor(app, self.screen, self.term);
+        // The focused prompt's text: a side thread's while its panel has the keyboard.
+        app.in_focus(|app| external_editor(app, self.screen, self.term));
         self.cursor = Default::default();
         Ok(())
     }

@@ -142,7 +142,7 @@ impl App {
                 // Archived sessions stay out of the list (2.2.7).
                 .filter(|s| s.time.archived.is_none())
                 .filter(|s| all || info.as_ref().is_some_and(|i| s.project_id == i.project.id && s.location.directory == i.directory))
-                .filter(|s| needle.is_empty() || (s.parent_id.is_none() && (s.display_title().to_lowercase().contains(&needle) || s.id.to_lowercase().contains(&needle))))
+                .filter(|s| needle.is_empty() || (s.parent_id.is_none() && self.store.side_parent(&s.id).is_none() && (s.display_title().to_lowercase().contains(&needle) || s.id.to_lowercase().contains(&needle))))
                 .cloned()
                 .collect(),
         };
@@ -207,7 +207,7 @@ impl App {
         self.pins
             .pinned
             .iter()
-            .filter(|p| self.store.sessions.get(*p).is_some_and(|s| s.parent_id.is_none() && s.time.archived.is_none()))
+            .filter(|p| self.store.sessions.get(*p).is_some_and(|s| s.parent_id.is_none() && self.store.side_parent(&s.id).is_none() && s.time.archived.is_none()))
             .take(9)
             .cloned()
             .collect()
@@ -241,13 +241,13 @@ impl App {
         }
     }
 
-    /// The rows: root sessions, and the one an exact ID names even when it is a child (2.4.5).
+    /// The rows: root sessions (without `/btw` side threads), and the one an exact ID names even when it is a child (2.4.5).
     fn session_options(&self, sessions: &[SessionInfo], armed: Option<&str>, exact_id: Option<&str>, needle: &str) -> Vec<Opt> {
         let t = self.theme().dialog().clone();
         let tabs = self.config.tabs_enabled();
         let today = locale::date_string(locale::now_ms());
         let info = self.session_picker_info();
-        let mut roots: Vec<&SessionInfo> = sessions.iter().filter(|s| s.parent_id.is_none() || Some(s.id.as_str()) == exact_id).collect();
+        let mut roots: Vec<&SessionInfo> = sessions.iter().filter(|s| (s.parent_id.is_none() && self.store.side_parent(&s.id).is_none()) || Some(s.id.as_str()) == exact_id).collect();
         // Pins are global, even when the current directory or page excludes them.
         if !tabs {
             for id in &self.pins.pinned {
@@ -255,7 +255,7 @@ impl App {
                     continue;
                 }
                 let Some(s) = self.store.sessions.get(id) else { continue };
-                if s.parent_id.is_some() || s.time.archived.is_some() {
+                if s.parent_id.is_some() || self.store.side_parent(id).is_some() || s.time.archived.is_some() {
                     continue;
                 }
                 if !needle.is_empty() && !(s.display_title().to_lowercase().contains(needle) || s.id.to_lowercase().contains(needle)) {

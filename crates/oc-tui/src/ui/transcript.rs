@@ -364,6 +364,8 @@ pub struct RCtx<'a> {
     pub config: &'a Config,
     /// Content width (`ctx.width`).
     pub width: usize,
+    /// `ctx.raised` (2.7.0): the session sits on a docked panel's raised surface, so cards step one level off it.
+    pub raised: bool,
     pub term_width: usize,
     pub models: &'a [ModelInfo],
     pub messages: &'a [Message],
@@ -1944,7 +1946,8 @@ fn render_message(ctx: &RCtx, id: &str, light: bool) -> Vec<SLine> {
             }
             let delivery = ctx.pending_inputs.get(id);
             let bar_c = if delivery.is_some() { th.border } else { ctx.agent_color(ctx.session_agent.unwrap_or("build")) };
-            let bg = th.background.raised.base.tui();
+            let card = th.background.raised.base;
+            let bg = if ctx.raised { th.dec(card) } else { card }.tui();
             let bar = vec![Seg::new("┃", Style::default().fg(bar_c.tui()).bg(bg)), pad(2)];
             let click = if delivery.map(|d| d.as_str()) == Some("steer") { Click::PendingSteer(id.into()) } else { Click::OpenMessage(id.into()) };
             let mut out = vec![SLine::new(vec![bar[0].clone()])];

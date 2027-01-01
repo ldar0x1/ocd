@@ -198,6 +198,12 @@ pub fn permission_presentation(action_raw: &str, resources: &[String], metadata:
             format!("Publish \"{}\" to {} ({})", text(meta.get("title")), text(meta.get("destination")), text(meta.get("visibility"))),
             vec![],
         ),
+        // A side thread hands a message to its main session (2.7.0).
+        "handoff" => {
+            let message = or(text(meta.get("message")), text(input.get("message")));
+            let lines = if message.is_empty() { vec![] } else { message.split('\n').map(str::to_string).collect() };
+            p("→", "Send to main agent".into(), lines)
+        }
         "doom_loop" => p("⟳", "Continue after repeated failures".into(), vec!["This keeps the session running despite repeated failures.".into()]),
         _ => p("⚙", format!("Call tool {action_raw}"), vec![format!("Tool: {action_raw}")]),
     }
@@ -365,6 +371,18 @@ mod tests {
     }
 
     // 2.5.1 (#69153, `permission.test.ts`): the publish prompt says what goes where, and how visible.
+    // permission.test.ts: a side thread's hand-off (2.7.0).
+    #[test]
+    fn a_handoff_shows_its_message() {
+        let plain = |v: &str| v.to_string();
+        let asked = json!({ "message": "Add a 5-minute TTL.\nKeep the LRU cap.", "required": true });
+        let shown = permission_presentation("handoff", &["*".into()], Some(&asked), None, None, &plain);
+        assert_eq!((shown.icon.as_str(), shown.title.as_str()), ("→", "Send to main agent"));
+        assert_eq!(shown.lines, ["Add a 5-minute TTL.", "Keep the LRU cap."]);
+        let shown = permission_presentation("handoff", &["*".into()], None, Some(&json!({ "message": "Fallback from tool input" })), None, &plain);
+        assert_eq!(shown.lines, ["Fallback from tool input"]);
+    }
+
     #[test]
     fn artifact_publish_says_where_it_publishes() {
         let metadata = json!({ "title": "Report", "provider": "console", "destination": "console:opencode.ai:org_1", "visibility": "private" });

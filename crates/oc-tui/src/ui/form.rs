@@ -280,6 +280,12 @@ pub fn permission_presentation(action: &str, resources: &[String], metadata: Opt
             let value = |k: &str| meta.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
             ("↑".into(), format!("Publish \"{}\" to {} ({})", value("title"), value("destination"), value("visibility")), vec![], None)
         }
+        // A side thread hands a message to its main session (2.7.0).
+        "handoff" => {
+            let message = ["/message", "/input/message"].iter().find_map(|p| meta.pointer(p).and_then(|v| v.as_str()).filter(|m| !m.is_empty())).unwrap_or_default();
+            let lines = if message.is_empty() { vec![] } else { message.split('\n').map(str::to_string).collect() };
+            ("→".into(), "Send to main agent".into(), lines, None)
+        }
         "doom_loop" => ("⟳".into(), "Continue after repeated failures".into(), vec!["This keeps the session running despite repeated failures.".into()], None),
         _ => ("⚙".into(), format!("Call tool {action}"), vec![format!("Tool: {action}")], None),
     }
@@ -382,6 +388,18 @@ mod tests {
     }
 
     // 2.5.1 (#69153, `permission.test.ts`): the session dock's publish prompt says what goes where, and how visible.
+    // permission.test.ts: a side thread's hand-off (2.7.0).
+    #[test]
+    fn a_handoff_shows_its_message() {
+        let shown = |meta: serde_json::Value| permission_presentation("handoff", &["*".into()], Some(&meta), &|s| s.to_string());
+        let (icon, title, lines, diff) = shown(json!({ "message": "Add a 5-minute TTL.\nKeep the LRU cap." }));
+        assert_eq!((icon.as_str(), title.as_str()), ("→", "Send to main agent"));
+        assert_eq!(lines, ["Add a 5-minute TTL.", "Keep the LRU cap."]);
+        assert!(diff.is_none());
+        assert_eq!(shown(json!({ "input": { "message": "Fallback from tool input" } })).2, ["Fallback from tool input"]);
+        assert!(shown(json!({})).2.is_empty());
+    }
+
     #[test]
     fn artifact_publish_says_where_it_publishes() {
         let metadata = json!({ "title": "Report", "provider": "console", "destination": "console:opencode.ai:org_1", "visibility": "private" });

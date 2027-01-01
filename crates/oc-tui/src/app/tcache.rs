@@ -377,6 +377,7 @@ impl App {
             thinking_syntax: &self.thinking_syntax,
             config: &self.config,
             width,
+            raised: self.side_docked(),
             term_width: self.size.0 as usize,
             models: env.models,
             messages,
@@ -415,6 +416,7 @@ impl App {
         sid.hash(&mut h);
         width.hash(&mut h);
         self.size.0.hash(&mut h);
+        self.side_docked().hash(&mut h);
         // Transcript image strips are a quarter of the terminal height.
         self.session_image_height().hash(&mut h);
         self.themes.epoch.hash(&mut h);
@@ -695,13 +697,14 @@ impl TranscriptCache {
                 relabeled.insert(id.clone());
             }
         }
-        let all = app.store.messages(sid);
+        let all = app.store.shown_messages(sid);
         let pending = app.store.pending.get(sid).map(|p| p.as_slice()).unwrap_or(&[]);
         let queued: HashSet<&str> = pending.iter().filter(|i| i.kind == "user" && i.delivery == "queue").map(|i| i.id.as_str()).collect();
         let boundary = app.store.session(sid).and_then(|s| s.revert.as_ref().map(|r| r.message_id.clone()));
         let vis_cow = visible(all, &queued, boundary.as_deref());
         let vis: &[Message] = &vis_cow;
-        let legacy = transcript::is_legacy(vis);
+        // The whole transcript decides the turn rules, a side thread's copied context included.
+        let legacy = transcript::is_legacy(vis) && (all.len() == app.store.messages(sid).len() || transcript::is_legacy(app.store.messages(sid)));
         let turn_tokens = app.config.turn_tokens().is_some();
         let verbosity = app.config.verbosity().to_string();
         let tps = app.config.tps();

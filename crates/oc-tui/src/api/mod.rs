@@ -600,6 +600,39 @@ impl Client {
         Ok(env.data)
     }
 
+    /// `experimental.session.side.create({ sessionID, question })` (2.7.0): a `/btw` side thread of a session, asked
+    /// its first question.
+    pub async fn side_create(&self, session: &str, question: &str) -> anyhow::Result<SessionInfo> {
+        let env: DataEnvelope<SessionInfo> =
+            self.json(self.request(Method::POST, &format!("/api/experimental/session/{session}/side")).json(&json!({ "question": question }))).await?;
+        Ok(env.data)
+    }
+
+    /// `experimental.session.side.list({ sessionID })`: a session's side threads, newest first.
+    pub async fn side_list(&self, session: &str) -> anyhow::Result<Vec<SessionInfo>> {
+        let env: DataEnvelope<Vec<SessionInfo>> = self.json(self.request(Method::GET, &format!("/api/experimental/session/{session}/side"))).await?;
+        Ok(env.data)
+    }
+
+    /// `experimental.session.side.metadata({ sessionID })`: the main session of a side thread, `None` for any other
+    /// session.
+    pub async fn side_metadata(&self, session: &str) -> anyhow::Result<Option<String>> {
+        let env: DataEnvelope<Value> = self.json(self.request(Method::GET, &format!("/api/experimental/session/{session}/side/metadata"))).await?;
+        Ok(env.data.get("mainSessionID").and_then(|v| v.as_str()).map(str::to_string))
+    }
+
+    /// `experimental.flag.get({ location })`: the feature flags a location resolved. A server older than the endpoint
+    /// answers it with a 404: every flag is off there.
+    pub async fn flags(&self, dir: Option<&str>) -> anyhow::Result<std::collections::HashMap<String, bool>> {
+        let r: anyhow::Result<LocationEnvelope<std::collections::HashMap<String, Value>>> =
+            self.json(self.loc(self.request(Method::GET, "/api/experimental/flag"), dir)).await;
+        match r {
+            Ok(env) => Ok(env.data.into_iter().map(|(k, v)| (k, v == Value::Bool(true))).collect()),
+            Err(e) if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 404) => Ok(Default::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `experimental.job.cancel({ id })`.
     pub async fn job_cancel(&self, id: &str) -> anyhow::Result<()> {
         self.empty(self.request(Method::POST, &format!("/api/experimental/job/{}/cancel", urlencode(id)))).await

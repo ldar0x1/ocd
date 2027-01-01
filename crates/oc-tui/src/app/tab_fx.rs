@@ -326,7 +326,7 @@ impl App {
             self.view_retry.0 = None;
         }
         let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
-        let root = self.store.root(&sid);
+        let root = self.store.tab_root(&sid);
         let Some(idle) = self.store.session(&root).and_then(|s| s.time.idle) else { return };
         if !self.session_unread(&root) || self.view_acked.get(&root) == Some(&idle) {
             return;
@@ -363,7 +363,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn rail_tab_fx(&mut self, buf: &mut Buffer, t: &Theme, x: u16, y: u16, width: u16, id: &str, prev: Option<&str>, last: bool, selected: bool, tab_bg: Rgba, delta: f64, clip: (u16, u16)) -> RailLook {
         let animations = self.config.animations();
-        let active = self.session_id().map(|s| self.store.root(s));
+        let active = self.session_id().map(|s| self.store.tab_root(s));
         let st = self.fx_status(id, active.as_deref());
         let pst = prev.map(|p| self.fx_status(p, active.as_deref())).unwrap_or_default();
         let prev_selected = prev.is_some() && prev == active.as_deref();
@@ -465,7 +465,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn strip_tab_fx(&mut self, buf: &mut Buffer, t: &Theme, x: u16, y: u16, width: u16, id: &str, selected: bool, background: Rgba, delta: f64) -> StripLook {
         let animations = self.config.animations();
-        let active = self.session_id().map(|s| self.store.root(s));
+        let active = self.session_id().map(|s| self.store.tab_root(s));
         let st = self.fx_status(id, active.as_deref());
         let now = self.fx_now();
         let fresh = !self.strip_fx.contains_key(id);
@@ -504,7 +504,7 @@ impl App {
 
     /// The strip's glow color for title characters (`glowColor()`), when the tab glows.
     pub fn strip_glow_color(&self, t: &Theme, id: &str, selected: bool, background: Rgba) -> Option<Rgba> {
-        let active = self.session_id().map(|s| self.store.root(s));
+        let active = self.session_id().map(|s| self.store.tab_root(s));
         let st = self.fx_status(id, active.as_deref());
         let glows = st.attention || (!selected && !st.busy && st.unread.is_some());
         if !glows {

@@ -546,7 +546,8 @@ impl App {
 
     /// The visible terminal of the current session, if any.
     pub fn terminal_visible(&self) -> Option<String> {
-        if !self.terminal_open {
+        // (Terminals belong to the routed session's frame, not to a side thread.)
+        if !self.terminal_open || self.in_side_scope() {
             return None;
         }
         let sid = self.session_id()?;

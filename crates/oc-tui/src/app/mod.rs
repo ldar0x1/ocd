@@ -22,6 +22,7 @@ pub mod integration;
 pub mod location;
 pub mod media;
 pub mod session_list;
+pub mod side;
 pub mod sidebar_todo;
 pub mod panel;
 pub mod plugins;
@@ -376,6 +377,8 @@ pub struct App {
     /// The folded compaction line under the mouse (`compaction_fold`).
     pub compaction_hover: Option<String>,
     pub prompt_rect: Rect,
+    /// The columns of the session view's pane as last drawn (`paneWidth()`, 2.7.0); 0 before the first frame.
+    pub pane_cols: u16,
     pub transcript_rect: Rect,
     pub transcript_lines: usize,
     pub frame: u64,
@@ -398,6 +401,12 @@ pub struct App {
     /// The session side panel (`/diff` inside a session) and its requested presentation.
     pub panel: Option<panel::PanelTarget>,
     pub panel_requested: panel::Presentation,
+    /// The `/btw` side thread in the side panel: its view's state (`side`), and while that view is the one in place,
+    /// the routed session's.
+    pub side: Option<Box<side::SidePane>>,
+    pub side_scope: Option<side::SideScope>,
+    /// The `/btw` plugin's own state: unread threads and what was read from the server.
+    pub threads: side::SideState,
     pub diff_memory: Option<String>,
     pub stats: Option<stats::StatsState>,
     pub terminal_lists: HashMap<String, Vec<Value>>,
@@ -609,6 +618,10 @@ impl App {
             terminal_pending: HashMap::new(),
             client_mcp: None,
             right_focus: false,
+            pane_cols: 0,
+            side: None,
+            side_scope: None,
+            threads: Default::default(),
             pane_pref: None,
             terminal_rect: Rect::default(),
             composer: None,
@@ -681,9 +694,13 @@ impl App {
     ) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
         let tx = self.tx.clone();
+        // What a side thread's view asked for answers to that view, while it is open.
+        let side = self.side_token();
         handle.spawn(async move {
             let r = fut.await;
-            let _ = tx.send(AppMsg::Apply(Box::new(move |app| then(app, r))));
+            let _ = tx.send(AppMsg::Apply(Box::new(move |app| {
+                if side.is_some() && side.as_deref() == app.side_open() { app.in_side(|app| then(app, r)) } else { then(app, r) }
+            })));
         });
     }
 
@@ -869,7 +886,8 @@ impl App {
     }
 
     pub fn set_model(&mut self, m: ModelRef, recent: bool) {
-        if recent {
+        // A side thread's model is its own: it joins neither the recent list nor the saved variants.
+        if recent && !self.in_thread() {
             self.models.add_recent(&m.provider_id, &m.id);
         }
         let key = self.selection_key();
@@ -878,6 +896,10 @@ impl App {
     }
 
     pub fn set_agent(&mut self, id: &str) {
+        // A side thread keeps the agent it inherited from its main session.
+        if self.in_thread() {
+            return;
+        }
         if !self.agents().iter().any(|a| a.id == id) {
             self.toast(Toast::new("warning", format!("Agent not found: {id}")).duration(3000));
             return;
@@ -911,6 +933,8 @@ impl App {
     // ---- navigation --------------------------------------------------------
 
     pub fn navigate(&mut self, route: Route) {
+        // Navigation is the routed session's, also from a side thread's view.
+        self.leave_side();
         if self.route == route {
             return;
         }
@@ -953,6 +977,10 @@ impl App {
     }
 
     pub fn epilogue_update(&mut self) {
+        // An embedded session has no epilogue.
+        if self.in_side_scope() {
+            return;
+        }
         if let Some(s) = self.session() {
             let title = crate::util::locale::truncate(&s.display_title(), 50);
             self.epilogue = Some(crate::ui::view_helpers::session_epilogue(&title, &s.id));
@@ -1015,7 +1043,7 @@ impl App {
         if !self.config.tabs_enabled() {
             return;
         }
-        let root = self.store.root(id);
+        let root = self.store.tab_root(id);
         if !self.tabs.contains(&root) {
             self.tabs.push(root);
             self.save_tabs();
@@ -1028,7 +1056,7 @@ impl App {
         self.prompt_pulses.remove(&removed);
         self.closed_tabs.push(removed);
         self.save_tabs();
-        let current_root = self.session_id().map(|s| self.store.root(s));
+        let current_root = self.session_id().map(|s| self.store.tab_root(s));
         if current_root.as_deref() == Some(id) {
             let next = self.tabs.get(pos).or_else(|| pos.checked_sub(1).and_then(|p| self.tabs.get(p))).cloned();
             match next {
@@ -1181,6 +1209,10 @@ impl App {
     }
 
     pub fn fetch_older(&mut self, id: &str) {
+        // A side thread's view ends at its notice: what is older is the context copied from the main session.
+        if !self.store.has_more_history(id) {
+            return;
+        }
         let Some(cursor) = self.store.take_older_cursor(id) else { return };
         let c = self.client.clone();
         let sid = id.to_string();
@@ -1301,7 +1333,7 @@ impl App {
         let dir = self.location_dir();
         self.sync_location_info(dir);
         let dir = self.location_dir();
-        for cat in [Catalog::Agents, Catalog::Models, Catalog::Providers, Catalog::Commands, Catalog::Skills, Catalog::Mcp, Catalog::References, Catalog::Vcs, Catalog::Shells, Catalog::Integrations] {
+        for cat in [Catalog::Agents, Catalog::Models, Catalog::Providers, Catalog::Commands, Catalog::Skills, Catalog::Mcp, Catalog::References, Catalog::Vcs, Catalog::Shells, Catalog::Integrations, Catalog::Flags] {
             self.fetch_catalog(&dir, cat);
         }
         let c = self.client.clone();
@@ -1396,6 +1428,7 @@ impl App {
                 });
             }
             Catalog::Vcs => fetch!(vcs, vcs),
+            Catalog::Flags => fetch!(flags, flags),
             Catalog::UsageLimits => {
                 let d2 = d.clone();
                 self.spawn(async move { c.usage_limits(Some(&d2)).await }, move |app, r| {
@@ -1441,13 +1474,19 @@ impl App {
         let was_connected = ev.kind == "server.connected";
         let current_deleted = ev.kind == "session.deleted" && ev.session_id() == self.session_id();
         let deleted_title = if current_deleted { self.session().and_then(|s| s.title.clone()) } else { None };
+        let side = ev.session_id().is_some_and(|s| self.store.side_parent(s).is_some());
         let fx = self.store.apply(&ev);
         self.run_effects(fx);
         self.turn_event(&ev);
         // A single escape arms the interrupt for the run it was pressed in: once that run stops, the next one
         // starts unarmed (2.4.5, #68085).
-        if !self.running() {
-            self.disarm_interrupt();
+        self.in_each(|app| {
+            if !app.running() {
+                app.disarm_interrupt();
+            }
+        });
+        if let Some(sid) = ev.session_id() {
+            self.side_event(&ev.kind, sid, side);
         }
         self.dirty = true;
         if was_connected {
@@ -1468,7 +1507,7 @@ impl App {
             }
             "tui.command.execute" if matches_dir => {
                 if let Some(cmd) = ev.data.get("command").and_then(|v| v.as_str()) {
-                    self.run_command(cmd, None);
+                    self.in_focus(|app| app.run_command(cmd, None));
                 }
             }
             "tui.session.select" if matches_dir => {
@@ -1545,8 +1584,8 @@ impl App {
                     }
                 }
             }
-            "session.step.failed" => self.free_limit_hit(&ev),
-            goal::CHANGED => self.goal_event(&ev.data),
+            "session.step.failed" => self.in_each(|app| app.free_limit_hit(&ev)),
+            goal::CHANGED => self.in_each(|app| app.goal_event(&ev.data)),
             "credential.switched" => {
                 // The active credential moved to the front: an open account manager follows.
                 let dirs: Vec<String> = self.store.locations.keys().cloned().collect();
@@ -1557,8 +1596,8 @@ impl App {
             // `promptPulses`: a prompt queued into a tabbed session in the background flashes its tab.
             "session.inbox.enqueued" if self.config.tabs_enabled() && ev.data.pointer("/item/type").and_then(|t| t.as_str()) == Some("user") => {
                 if let Some(sid) = ev.session_id() {
-                    let root = self.store.root(sid);
-                    let current = self.session_id().map(|s| self.store.root(s));
+                    let root = self.store.tab_root(sid);
+                    let current = self.session_id().map(|s| self.store.tab_root(s));
                     if current.as_deref() != Some(root.as_str()) && self.tabs.contains(&root) {
                         *self.prompt_pulses.entry(root).or_default() += 1;
                     }
@@ -1581,6 +1620,7 @@ impl App {
     fn on_connected(&mut self) {
         self.sync_location();
         self.goal_reconnected();
+        self.side_reconnected();
         self.client_mcp_sync();
         let c = self.client.clone();
         self.terminal_check.send_replace(false);
@@ -1755,7 +1795,8 @@ impl App {
         self.timeline_load();
         self.client_mcp_sync();
         self.usage_tick();
-        self.goal_tick();
+        self.side_sync();
+        self.in_each(|app| app.goal_tick());
         self.startup_submit_tick();
         if let Some(t) = &self.toast
             && let Some(shown) = t.shown
@@ -1775,16 +1816,18 @@ impl App {
             self.pending_deadline = None;
             self.dirty = true;
         }
-        if self.interrupt_at.is_some() && !self.running() {
-            self.disarm_interrupt();
-        }
-        if let Some(at) = self.interrupt_at
-            && at.elapsed() >= Duration::from_millis(5000)
-        {
-            self.interrupt = 0;
-            self.interrupt_at = None;
-            self.dirty = true;
-        }
+        self.in_each(|app| {
+            if app.interrupt_at.is_some() && !app.running() {
+                app.disarm_interrupt();
+            }
+            if let Some(at) = app.interrupt_at
+                && at.elapsed() >= Duration::from_millis(5000)
+            {
+                app.interrupt = 0;
+                app.interrupt_at = None;
+                app.dirty = true;
+            }
+        });
         self.turn_tick();
         if self.theme_needs_reload() {
             self.reload_theme();
@@ -1877,6 +1920,7 @@ impl App {
             // The footer's `/btw` chip spins while a side question is out.
             || self.btw_pending > 0
             || self.transcript_pending()
+            || self.side_transcript_pending()
             || self.tab_fx_animating()
             || self.view_retry.0.is_some()
             || self.dialogs.last().is_some_and(|d| match &d.body {
@@ -1951,6 +1995,8 @@ mod catchup264_signin_tests;
 mod catchup267_tests;
 #[cfg(test)]
 mod catchup270_tests;
+#[cfg(test)]
+mod side_threads_tests;
 #[cfg(test)]
 mod prompt_selection_tests;
 #[cfg(test)]

@@ -38,6 +38,7 @@ impl App {
         // Integration dialogs that left the stack cancel their sign-in attempts.
         self.integration_reconcile();
         self.refresh_btw_links();
+        self.refresh_side_picker();
         let area = f.area();
         if self.dirty || (area.width, area.height) != self.size {
             self.render_rev += 1;
@@ -244,6 +245,10 @@ impl App {
         if self.prompt_muted() {
             return t.border;
         }
+        // A side thread's accent, except for shell mode's own.
+        if !self.editor.shell && self.in_thread() {
+            return self.side_color(t);
+        }
         if self.editor.shell {
             // The new designs' interactive color matches the first agent's, so shell takes the second categorical color.
             if self.new_designs() {
@@ -256,17 +261,17 @@ impl App {
 
     /// Prompt box lines (bar, textarea, metadata, cap, footer) and cursor offset.
     pub(super) fn prompt_lines(&self, t: &Theme, width: usize) -> (Vec<SLine>, Option<(u16, u16)>) {
-        let term_w = self.size.0 as usize;
         let term_h = self.size.1 as usize;
         let prompt_bg = t.dec(t.background.raised.base);
         let bg = prompt_bg.tui();
         let hl = self.highlight(t);
-        let padx = if term_w < 44 { 1 } else { 2 };
+        let padx = if self.pane_width_now() < 44 { 1 } else { 2 };
         let inner = width.saturating_sub(1 + padx * 2).max(1);
         let muted = self.prompt_muted();
         let text_c = if muted { t.text.muted } else { t.text.base };
         // The border sits on the outer box, which has no background: the page shows behind the bar.
-        let bar = Seg::new("┃", Style::default().fg(hl.tui()).bg(t.background.base.tui_or_reset()));
+        let page = if self.side_docked() { t.background.raised.base.tui() } else { t.background.base.tui_or_reset() };
+        let bar = Seg::new("┃", Style::default().fg(hl.tui()).bg(page));
         let mut out = Vec::new();
         out.push(SLine::new(vec![bar.clone()]).with_bg(Some(bg)));
         // `prompt.image_preview`: the attached images above the input, then one blank row.
@@ -323,7 +328,7 @@ impl App {
         out.push(SLine::new(vec![bar.clone()]).with_bg(Some(bg)));
         // Metadata row.
         let mut meta = vec![bar.clone(), pad(padx)];
-        meta.extend(self.metadata_segs(t, hl, muted));
+        meta.extend(self.metadata_segs(t, hl, muted, inner));
         out.push(SLine::new(meta).with_bg(Some(bg)));
         // Cap row: `╹` + `▀` in promptBg.
         let cap = vec![s("╹", hl), s("▀".repeat(width.saturating_sub(1)), prompt_bg)];
@@ -334,10 +339,18 @@ impl App {
     }
 
     fn placeholder_text(&self, width: usize) -> String {
+        let w = self.pane_width_now();
+        let cut = |text: &str| {
+            let tw = if w < 44 { w.saturating_sub(5) } else { 75.min(w.saturating_sub(4)).saturating_sub(5) }.max(1);
+            locale::take_width(text, tw).trim_end().to_string()
+        };
         if self.session_id().is_some() {
-            return String::new();
+            // Only a side thread's prompt suggests something.
+            if !self.in_thread() || self.editor.shell {
+                return String::new();
+            }
+            return cut(if w >= 54 { "Ask a follow-up… \"Tell the main agent to…\"" } else { "Ask a follow-up…" });
         }
-        let w = self.size.0 as usize;
         let normal = ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"];
         let shell = ["ls -la", "git status", "pwd"];
         let text = if self.editor.shell {
@@ -345,18 +358,17 @@ impl App {
         } else {
             format!("Ask anything… \"{}\"", normal[self.placeholder % normal.len()])
         };
-        let tw = if w < 44 { w.saturating_sub(5) } else { 75.min(w.saturating_sub(4)).saturating_sub(5) }.max(1);
         let _ = width;
-        locale::take_width(&text, tw).trim_end().to_string()
+        cut(&text)
     }
 
-    fn metadata_segs(&self, t: &Theme, hl: Rgba, muted: bool) -> Vec<Seg> {
+    fn metadata_segs(&self, t: &Theme, hl: Rgba, muted: bool, room: usize) -> Vec<Seg> {
         let term_w = self.size.0 as usize;
         if self.editor.shell {
             return vec![s("Shell", hl)];
         }
         let Some(agent) = self.current_agent() else { return vec![] };
-        let agent_label = if term_w < 44 { None } else { Some(locale::titlecase(&agent.id)) };
+        let agent_label = if term_w < 44 { None } else { Some(if self.in_thread() { "/btw".to_string() } else { locale::titlecase(&agent.id) }) };
         let model = self.current_model();
         let info = self.current_model_info();
         let (model_name, provider) = match &model {
@@ -373,7 +385,8 @@ impl App {
         let limit = self.prompt_limit();
         let limit_text = limit.as_ref().map(|(t, _)| t.clone());
         let auto = self.autoaccept;
-        let width = term_w.saturating_sub(if term_w < 44 { 9 } else { 13 });
+        // The row's own width beside another pane.
+        let width = if self.pane_width_now() < term_w { room } else { term_w.saturating_sub(if term_w < 44 { 9 } else { 13 }) };
         let text = |a: &Option<String>, au: bool, m: &str, p: &str, v: &Option<String>| -> String {
             let mut parts: Vec<String> = Vec::new();
             if let Some(a) = a {
@@ -529,7 +542,9 @@ impl App {
         if self.running() {
             left.push(pad(1));
             if self.config.animations() {
-                left.extend(knight_rider(self.frame_index(), self.highlight(t), t));
+                // (The spinner keeps the agent's color in a side thread.)
+                let agent = self.current_agent().filter(|_| self.in_thread() && !self.prompt_muted()).map(|a| self.agent_color(&a.id));
+                left.extend(knight_rider(self.frame_index(), agent.unwrap_or_else(|| self.highlight(t)), t));
             } else {
                 left.push(s("[⋯]", t.text.muted));
             }
@@ -540,7 +555,7 @@ impl App {
                 left.push(s("esc", t.text.base));
                 left.push(s(" interrupt", t.text.muted));
             }
-        } else {
+        } else if !self.side_docked() {
             let dir = self.location_dir();
             let branch = self.loc().and_then(|l| l.vcs.as_ref()).and_then(|v| v.pointer("/branch/current")).and_then(|b| b.as_str()).map(|b| b.to_string());
             let label = format!("{}{}", locale::abbreviate_home(&dir), branch.map(|b| format!(":{b}")).unwrap_or_default());
@@ -551,7 +566,8 @@ impl App {
         let dim = |c: crate::theme::Rgba| fg(c).add_modifier(ratatui::style::Modifier::DIM);
         let hint_key = if interactive { fg(t.text.base) } else { dim(t.text.action.primary.disabled) };
         let hint_label = if interactive { fg(t.text.muted) } else { dim(t.text.action.primary.disabled) };
-        let show_details = self.interrupt == 0 || term_w >= 80;
+        // `compact`: a docked side thread leaves the usage and the hints to the session beside it.
+        let show_details = !self.side_docked() && (self.interrupt == 0 || self.pane_width_now() >= 80);
         let mut right: Vec<Seg> = Vec::new();
         if self.editor.shell {
             right.push(s("esc", t.text.base));
@@ -602,7 +618,7 @@ impl App {
                     }
                     right.push(s(status.join(" · "), t.text.muted));
                 }
-            } else if show_details && shortcuts_ok {
+            } else if show_details && shortcuts_ok && !self.in_thread() {
                 right.push(Seg::new(kb.shortcut("agent.cycle"), hint_key));
                 right.push(Seg::new(" agents", hint_label));
             }
@@ -614,12 +630,10 @@ impl App {
                 right.push(Seg::new(" commands", hint_label));
             }
         }
-        // The `/btw` chip (`prompt.footer.status`, appended after the status box): a spinner and `/btw`, with the
-        // count past one, in the info colour (2.7.0; the interactive hue before), in a session only.
-        if self.btw_pending > 0 && self.session_id().is_some() && self.builtin_active("opencode.btw") {
-            let label = if self.btw_pending > 1 { format!("/btw {}", self.btw_pending) } else { "/btw".to_string() };
-            let glyph = if self.config.animations() { self.spinner_frame() } else { "⋯" };
-            let mut chip = vec![s(format!("{glyph} {label}"), t.text.feedback.info.base)];
+        // The `/btw` chip (`prompt.footer.status`, appended after the status box), in a session only: a spinner while
+        // a question is out, and what the session's side threads are doing.
+        let mut chip = self.btw_chip_segs(t);
+        if !chip.is_empty() {
             if !right.is_empty() {
                 chip.push(pad(2));
             }
@@ -771,6 +785,7 @@ impl App {
     fn draw_session(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, sid: &str, cursor: &mut Option<(u16, u16)>) {
         let wide = area.width > 120;
         let sidebar = self.sidebar_visible();
+        let thread = self.side.is_some() && !self.in_side_scope();
         let mut pane = area;
         let explicit_sidebar = self.views.get(sid).and_then(|v| v.sidebar_open) == Some(true);
         if self.active_panel().is_some() {
@@ -778,6 +793,10 @@ impl App {
                 // The session pane is hidden; the panel takes the frame and the keyboard.
                 self.right_focus = true;
                 self.terminal_rect = area;
+                if thread {
+                    self.draw_thread(buf, area, t, cursor);
+                    return;
+                }
                 let l = super::diffview::DiffLayout { width: area.width, docked: false, focused: true, panel: true };
                 self.draw_diff_in(buf, area, t, l);
                 return;
@@ -786,8 +805,12 @@ impl App {
             pane = Rect::new(area.x, area.y, area.width - size, area.height);
             let right = Rect::new(area.right() - size, area.y, size, area.height);
             self.terminal_rect = right;
-            let l = super::diffview::DiffLayout { width: size, docked: true, focused: self.right_focus, panel: true };
-            self.draw_diff_in(buf, right, t, l);
+            if thread {
+                self.draw_thread(buf, right, t, cursor);
+            } else {
+                let l = super::diffview::DiffLayout { width: size, docked: true, focused: self.right_focus, panel: true };
+                self.draw_diff_in(buf, right, t, l);
+            }
             if self.resizing == Some(super::tabs::Resizing::Pane) && area.width >= 3 {
                 let hx = right.x.saturating_sub(1);
                 for y in right.top()..right.bottom() {
@@ -814,9 +837,18 @@ impl App {
             pane = Rect::new(area.x, area.y, area.width - sw, area.height);
             self.draw_sidebar(buf, Rect::new(area.right() - sw, area.y, sw, area.height), t, sid);
         }
-        let padx = if area.width < 44 { 1 } else { 2 };
-        let inner = Rect::new(pane.x + padx, pane.y, pane.width.saturating_sub(padx * 2), pane.height.saturating_sub(1));
+        self.pane_cols = pane.width;
+        let padx = if pane.width < 44 { 1 } else { 2 };
+        let mut inner = Rect::new(pane.x + padx, pane.y, pane.width.saturating_sub(padx * 2), pane.height.saturating_sub(1));
         let width = inner.width as usize;
+        // A side thread's header and its divider stand above the transcript.
+        let header = self.side_header(t, width);
+        if !header.is_empty() {
+            let h = (header.len() as u16).min(inner.height);
+            let hits = draw_lines(buf, Rect::new(inner.x, inner.y, inner.width, h), &header, 0, "");
+            self.hits.extend(hits);
+            inner = Rect::new(inner.x, inner.y + h, inner.width, inner.height - h);
+        }
         // Bottom dock.
         let mut dock: Vec<SLine> = Vec::new();
         let queued = self.queued_prompts();
@@ -898,10 +930,21 @@ impl App {
         }
     }
 
+    /// The side thread in the panel: the session view on the thread's state, over the panel's surface when docked.
+    fn draw_thread(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, cursor: &mut Option<(u16, u16)>) {
+        self.in_side(|app| {
+            if app.side_docked() {
+                fill(buf, area, t.background.raised.base.tui());
+            }
+            let Some(id) = app.session_id().map(str::to_string) else { return };
+            app.draw_session(buf, area, t, &id, cursor);
+        });
+    }
+
     /// Render the whole transcript from scratch (the reference for the incremental
     /// [`super::tcache::TranscriptCache`], which must produce exactly these lines and marks).
     pub fn render_transcript_lines(&self, sid: &str, width: usize) -> (Vec<SLine>, Vec<(usize, String, bool)>) {
-        let messages = self.store.messages(sid).to_vec();
+        let messages = self.store.shown_messages(sid).to_vec();
         let pending = self.store.pending.get(sid).cloned().unwrap_or_default();
         let queued: HashSet<String> = pending.iter().filter(|i| i.kind == "user" && i.delivery == "queue").map(|i| i.id.clone()).collect();
         let boundary = self.store.session(sid).and_then(|s| s.revert.as_ref().map(|r| r.message_id.clone()));
@@ -1285,7 +1328,14 @@ impl App {
             body.push(SLine::blank());
             body.push(SLine::new(vec![pad(1), s("Tell OpenCode what to do differently", t.text.muted)]));
         } else {
-            body.push(SLine::new(vec![pad(1), s("△", t.text.feedback.warning.base), s(" Permission required", t.text.base)]));
+            let mut head = vec![pad(1), s("△", t.text.feedback.warning.base), s(" Permission required", t.text.base)];
+            // A side thread's prompt for its main session says whose request it is.
+            if let Some(origin) = self.permission_origin(&req.session_id) {
+                let used: usize = head.iter().map(|x| x.width()).sum::<usize>() + 1;
+                head.push(pad(1));
+                head.push(s(super::side::truncate_native(&format!("· from {origin}"), (inner + 1).saturating_sub(used)), t.text.muted));
+            }
+            body.push(SLine::new(head));
             if req.action != "shell" {
                 // A long title goes on below its own first row.
                 for (i, row) in wrap(&[s(title, t.text.base)], inner.saturating_sub(4).max(1), Wrap::Word).into_iter().enumerate() {
@@ -1319,7 +1369,7 @@ impl App {
             } else if req.action == "edit" {
                 body.push(SLine::new(vec![pad(1), s("No diff provided", t.text.muted)]));
             } else {
-                let base_lines = matches!(req.action.as_str(), "bash" | "shell" | "task" | "subagent");
+                let base_lines = matches!(req.action.as_str(), "bash" | "shell" | "task" | "subagent" | "handoff");
                 for l in lines {
                     body.extend(wrap(&[s(l, if base_lines { t.text.base } else { t.text.muted })], inner, Wrap::Word).into_iter().map(|x| SLine::new(x).prefixed(&[pad(1)])));
                 }
@@ -1376,8 +1426,10 @@ impl App {
         let rw: usize = right.iter().map(|x| x.width()).sum();
         let band_line = |segs: Vec<Seg>| SLine::new(segs).prefixed(&[bar.clone(), pad(2)]).with_bg(Some(band.tui()));
         out.push(SLine::new(vec![bar.clone()]).with_bg(Some(band.tui())));
-        if self.size.0 < 80 {
+        // Beside another pane the prompt is as narrow as its pane, until it is expanded.
+        if (if ui.expanded { self.size.0 as usize } else { self.pane_width_now() }) < 80 {
             out.push(band_line(left));
+            out.push(band_line(vec![]));
             out.push(band_line(right));
         } else {
             let mut segs = left;

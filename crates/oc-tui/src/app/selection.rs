@@ -106,7 +106,7 @@ impl App {
         if r.width == 0 || r.height == 0 || self.editor.is_empty() {
             return None;
         }
-        let padx = if self.size.0 < 44 { 1 } else { 2 };
+        let padx = if self.pane_width_now() < 44 { 1 } else { 2 };
         let inner = (r.width as usize).saturating_sub(1 + padx * 2).max(1);
         let max_h = 6.max(self.size.1 as usize / 3);
         let rows = self.editor.layout(inner).len();

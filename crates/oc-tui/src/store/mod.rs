@@ -29,6 +29,8 @@ pub enum Catalog {
     Shells,
     /// `GET /api/experimental/usage/limits` (`data.location.usage`): loaded only where something reads it.
     UsageLimits,
+    /// `GET /api/experimental/flag` (`data.location.flag`, 2.7.0).
+    Flags,
 }
 
 /// What a tool event did to its call: nothing, a change a read in flight merges, or a miss (the call it follows was
@@ -77,6 +79,8 @@ pub struct LocationData {
     /// The Go allowance and Console budgets of the OpenCode Console workspace the location is signed in
     /// to: `None` until loaded, `Some(None)` when it isn't signed in.
     pub usage_limits: Option<Option<crate::util::usage_limits::Info>>,
+    /// The feature flags the location resolved (`flags`); one not listed is off.
+    pub flags: Option<HashMap<String, bool>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -146,6 +150,14 @@ pub struct Store {
     /// The cursor each session's older page in flight was taken from ([`Store::take_older_cursor`]). A newer read
     /// that replaces the transcript forgets it, so that page no longer adjoins.
     paging: HashMap<String, OlderPage>,
+    /// `sides` (`context/data.tsx`, 2.7.0): the main session of each `/btw` side thread, `None` for a session known not
+    /// to be one. Kept apart from the session info, which does not say.
+    sides: HashMap<String, Option<String>>,
+}
+
+/// `isSideThreadNotice`: the synthetic message between a side thread's copied context and its own messages.
+pub fn is_side_notice(m: &Message) -> bool {
+    m.kind == "synthetic" && m.metadata.as_ref().and_then(|x| x.get("notice")).and_then(Value::as_str) == Some("side-thread")
 }
 
 /// An older page in flight (`loadMore`): the cursor it is read from, and which request it is (`owns`). A page taken
@@ -195,6 +207,7 @@ impl Store {
             Catalog::Vcs => l.vcs.is_some(),
             Catalog::Shells => false,
             Catalog::UsageLimits => l.usage_limits.is_some(),
+            Catalog::Flags => l.flags.is_some(),
         }
     }
 
@@ -203,6 +216,43 @@ impl Store {
         if self.catalog_active(dir, cat) {
             fx.push(Effect::Catalog(dir.to_string(), cat));
         }
+    }
+
+    /// `data.location.flag(key, ref)`: whether a location turned a feature flag on.
+    pub fn flag(&self, key: &str, dir: &str) -> bool {
+        self.locations.get(dir).and_then(|l| l.flags.as_ref()).and_then(|f| f.get(key)).copied() == Some(true)
+    }
+
+    /// `data.session.sideParent(id)`: the main session of a `/btw` side thread, `None` for any other session.
+    pub fn side_parent(&self, id: &str) -> Option<&str> {
+        self.sides.get(id).and_then(|s| s.as_deref())
+    }
+
+    /// Whether `syncSideParent` has to ask the server: a fork whose kind is not known yet.
+    pub fn side_unknown(&self, id: &str) -> bool {
+        self.sessions.get(id).is_some_and(|s| s.fork.is_some()) && !self.sides.contains_key(id)
+    }
+
+    pub fn set_side_parent(&mut self, id: &str, main: Option<String>) {
+        self.sides.insert(id.to_string(), main);
+    }
+
+    /// `data.session.rememberSide(parent, thread)`: a thread the server created or listed.
+    pub fn remember_side(&mut self, main: &str, thread: SessionInfo) {
+        self.sides.insert(thread.id.clone(), Some(main.to_string()));
+        self.remember(thread);
+    }
+
+    /// A session's side threads, the latest updated first.
+    pub fn side_threads(&self, main: &str) -> Vec<&SessionInfo> {
+        let mut v: Vec<&SessionInfo> = self.sessions.values().filter(|s| self.side_parent(&s.id) == Some(main)).collect();
+        v.sort_by(|a, b| b.time.updated.cmp(&a.time.updated).then(b.time.created.cmp(&a.time.created)).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    /// The session whose tab shows a session (`session-tabs.tsx`'s `root`): a side thread stays in its main session's.
+    pub fn tab_root(&self, id: &str) -> String {
+        self.root(self.side_parent(id).unwrap_or(id))
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {
@@ -218,6 +268,27 @@ impl Store {
 
     pub fn messages(&self, id: &str) -> &[Message] {
         self.messages.get(id).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// `sideThreadNoticeIndex` (`rows.ts`, 2.7.0): where a `/btw` side thread's notice sits in the loaded messages. It
+    /// separates the context copied from the main session from the thread's own messages.
+    pub fn side_notice(&self, id: &str) -> Option<usize> {
+        self.messages(id).iter().position(is_side_notice)
+    }
+
+    /// The messages a session's view shows. A side thread copies its main session's history for the model; only its
+    /// own messages belong on screen.
+    pub fn shown_messages(&self, id: &str) -> &[Message] {
+        let all = self.messages(id);
+        match self.side_notice(id) {
+            Some(i) => &all[i + 1..],
+            None => all,
+        }
+    }
+
+    /// `hasMoreHistory`: whether older messages are left to read for a view. A side thread's end at its notice.
+    pub fn has_more_history(&self, id: &str) -> bool {
+        (self.side_parent(id).is_none() || self.side_notice(id).is_none()) && self.message_cursor.get(id).is_some_and(|c| c.is_some())
     }
 
     pub fn status(&self, id: &str) -> &'static str {
@@ -1144,7 +1215,15 @@ impl Store {
                 self.loaded.insert(format!("session.message:{sid}"));
                 self.anchored.insert(sid.clone());
             }
-            "session.deleted" => self.mark_deleted(&sid),
+            "session.deleted" => {
+                self.mark_deleted(&sid);
+                self.sides.remove(&sid);
+            }
+            // A `/btw` side thread is a fork its event marks (2.7.0); `parentID` is the session it was forked from.
+            "session.forked" => {
+                let side = ev.metadata.as_ref().and_then(|m| m.get("sideThread")) == Some(&Value::Bool(true));
+                self.sides.insert(sid.clone(), side.then(|| s("parentID")).filter(|p| !p.is_empty()));
+            }
             // Session archiving (2.1): only the archive time changes.
             "session.archived" => {
                 if let Some(info) = self.sessions.get_mut(&sid) {
@@ -1835,6 +1914,7 @@ impl Store {
                 // The event names only the current branch. Reload the rest: the default branch and provider can
                 // change with it, and a read served before the location's VCS provider loaded has neither.
                 "vcs.branch.updated" => Some(Catalog::Vcs),
+                "config.updated" => Some(Catalog::Flags),
                 _ => None,
             };
             if let Some(c) = cat {

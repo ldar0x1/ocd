@@ -155,7 +155,7 @@ impl App {
             .chain(matched)
             .filter(|s| {
                 let exact = match_id.as_deref() == Some(s.id.as_str());
-                if (s.parent_id.is_some() && !exact) || seen.contains(&s.id) {
+                if ((s.parent_id.is_some() || self.store.side_parent(&s.id).is_some()) && !exact) || seen.contains(&s.id) {
                     return false;
                 }
                 if s.time.archived.is_some() && !exact {

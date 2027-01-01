@@ -45,6 +45,7 @@ const GLOBAL: &[&str] = &[
 const BASE: &[&str] = &[
     "session.queued_prompts",
     "session.interrupt",
+    "session.side.back",
     "session.background",
     "prompt.queue",
     "prompt.history.previous",
@@ -148,7 +149,7 @@ const INPUT: &[&str] = &[
 
 impl App {
     fn prompt_width(&self) -> usize {
-        let w = self.size.0 as usize;
+        let w = self.pane_width_now();
         let pad = if w < 44 { 1 } else { 2 };
         let base = if self.session_id().is_some() { w.saturating_sub(if w < 44 { 2 } else { 4 }) } else { w.min(75 + 4).saturating_sub(4).min(75) };
         base.saturating_sub(1 + pad * 2).max(1)
@@ -173,6 +174,7 @@ impl App {
         if !self.session().is_some_and(|s| s.parent_id.is_some()) {
             ids.extend(self.store.family_of(sid).into_iter().filter(|id| id != sid));
         }
+        ids.extend(self.main_family());
         // Auto-accept still prompts for the requests a policy marks `required` (2.4.5).
         let requests: Vec<&PermissionRequest> = ids.iter().flat_map(|id| self.store.permissions.get(id).into_iter().flatten()).filter(|r| !self.autoaccept || r.required()).collect();
         // The shown request stays until it is answered, so a newer one can't take its place (2.4.3).
@@ -184,17 +186,25 @@ impl App {
 
     pub fn active_form(&self) -> Option<(FormInfo, Option<LocationRef>)> {
         if let Some(sid) = self.session_id() {
-            for id in self.store.family_of(sid).iter().chain(std::iter::once(&sid.to_string())) {
+            for id in self.store.family_of(sid).iter().chain(std::iter::once(&sid.to_string())).chain(&self.main_family()) {
                 if let Some(f) = self.store.forms.get(id).and_then(|l| l.first()) {
                     return Some(f.clone());
                 }
             }
         }
+        // The session beside a docked thread shows the forms of no session.
+        if self.side_docked() {
+            return None;
+        }
         self.store.forms.get("global").and_then(|l| l.first()).cloned()
     }
 
-    /// Entry point for a key press.
+    /// Entry point for a key press: a focused side thread's view takes it.
     pub fn on_key(&mut self, s: Stroke) {
+        self.in_focus(|app| app.view_key(s));
+    }
+
+    fn view_key(&mut self, s: Stroke) {
         self.dirty = true;
         // Selection keys are intercepted before all bindings (priority 101).
         if self.text_selection_key(&s) {
@@ -831,6 +841,10 @@ impl App {
     // ---- paste -------------------------------------------------------------
 
     pub fn paste(&mut self, text: &str) {
+        self.in_focus(|app| app.view_paste(text));
+    }
+
+    fn view_paste(&mut self, text: &str) {
         self.dirty = true;
         if let Some(d) = self.dialogs.last_mut() {
             dialog::paste(d, text);
@@ -1555,7 +1569,9 @@ impl App {
             },
         );
         if let Some(m) = &model_ref {
-            self.models.add_recent(&m.provider_id, &m.id);
+            if !self.in_thread() {
+                self.models.add_recent(&m.provider_id, &m.id);
+            }
         }
         if created {
             self.navigate(Route::Session(sid_nav));
@@ -1689,6 +1705,9 @@ impl App {
                     self.session_search.reset_selection = false;
                     self.refresh_session_list();
                 }
+                if purpose == super::side::PURPOSE {
+                    self.side_picker_moved();
+                }
                 if purpose == "plugins" {
                     self.plugins_moved(&v);
                 }
@@ -1800,6 +1819,10 @@ impl App {
 
     fn dialog_select(&mut self, purpose: &str, v: &str, d: &dialog::Dialog) {
         match purpose {
+            super::side::PURPOSE => {
+                let main = d.data["main"].as_str().unwrap_or("").to_string();
+                self.side_picker_select(&main, v);
+            }
             super::usage::PURPOSE => self.open_usage_model(v),
             "plugins" => self.plugins_select(v),
             "palette" => {
@@ -1823,7 +1846,9 @@ impl App {
             "variant" => {
                 self.dialogs.clear();
                 if let Some(mut m) = self.current_model() {
-                    self.models.set_variant(&format!("{}/{}", m.provider_id, m.id), Some(v));
+                    if !self.in_thread() {
+                        self.models.set_variant(&format!("{}/{}", m.provider_id, m.id), Some(v));
+                    }
                     m.variant = if v == "default" { None } else { Some(v.into()) };
                     self.set_model(m, false);
                 }
@@ -1985,10 +2010,16 @@ impl App {
             }
             "btw" => {
                 self.dialogs.clear();
-                let sid = d.data.as_str().unwrap_or("").to_string();
-                if !text.trim().is_empty() {
-                    self.run_command_args_btw(&sid, text);
+                if text.trim().is_empty() {
+                    return;
                 }
+                // `askNew`: the picker's new question.
+                if let Some(main) = d.data.get("side").and_then(|m| m.as_str()) {
+                    self.ask_side(main, text.trim());
+                    return;
+                }
+                let sid = d.data.as_str().unwrap_or("").to_string();
+                self.run_command_args_btw(&sid, text);
             }
             "new-worktree" | "worktree-name" => {
                 let project = d.data.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
@@ -2012,6 +2043,11 @@ impl App {
         }
         match (purpose, id) {
             ("go-upsell", _) => self.go_upsell_action(id),
+            (super::side::PURPOSE, "session.delete") => {
+                if let Some(v) = v {
+                    self.side_picker_delete(&v);
+                }
+            }
             ("plugins", _) => self.plugins_action(id, v),
             ("open", "key:right") => {
                 if let Some(v) = v {
@@ -2511,9 +2547,17 @@ impl App {
         if self.dialogs.is_empty() && self.tab_mouse(m.kind, m.column, m.row) {
             return;
         }
+        if self.side_mouse(m) {
+            return;
+        }
         if self.dialogs.is_empty() && (self.terminal_visible().is_some() || (self.active_panel().is_some() && !self.panel_fullscreen())) && self.pane_mouse(m) {
             return;
         }
+        self.view_mouse(m);
+    }
+
+    /// A mouse event on the session view in place, or on the dialog over it.
+    pub(super) fn view_mouse(&mut self, m: MouseEvent) {
         match m.kind {
             // `DialogButtons`: hovering a button makes it the active one.
             MouseEventKind::Moved if !self.dialogs.is_empty() => {
@@ -2525,6 +2569,7 @@ impl App {
             }
             // A folded compaction's line lights up under the mouse (`compaction_fold`).
             MouseEventKind::Moved => {
+                self.chip_hover_at(m.column, m.row);
                 self.compaction_hover_at(m.column, m.row);
             }
             MouseEventKind::Down(MouseButton::Left) => self.selection_down(m.column, m.row),
@@ -2619,7 +2664,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn pane_mouse(&mut self, m: MouseEvent) -> bool {
+    pub(super) fn pane_mouse(&mut self, m: MouseEvent) -> bool {
         let r = self.terminal_rect;
         let (x, y) = (m.column, m.row);
         let in_term = x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
@@ -2724,6 +2769,11 @@ impl App {
                 self.run_command(&command, None);
             }
             self.dirty = true;
+            return;
+        }
+        if let Click::Custom(x) = &c
+            && self.side_click(x)
+        {
             return;
         }
         if let Click::Custom(x) = &c
