@@ -617,6 +617,75 @@ async fn leaves_gateways_that_discover_in_their_own_plugin_alone() {
     assert!(acme_gateway.paths().iter().all(|path| !path.starts_with("/gateway/list")), "{:?}", acme_gateway.paths());
 }
 
+/// 2.7.0 (#75096): named LiteLLM gateways discover in LiteLLM's plugin, and one with its own `discovery` lists only
+/// what that source gives, as generic discovery reads it (tools on for a model nobody describes, no `Name (id)`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_only_the_configured_catalog_for_a_named_litellm_gateway_and_follows_discovery_changes() {
+    let env = setup();
+    let proxy = gateway().await;
+    let provider = |patch: Value| {
+        let mut provider = json!({"canonical": "litellm", "settings": {"baseURL": format!("{}/proxy", proxy.origin)}});
+        for (key, value) in patch.as_object().unwrap() {
+            provider[key] = value.clone();
+        }
+        json!({"providers": {PROVIDER: provider}})
+    };
+    let reply = |path: &str, data: Value| proxy.replies.lock().insert(path.into(), Reply::new(200, json!({"data": data})));
+    reply("/catalog", json!([{"id": "coder"}]));
+    reply("/proxy/models", json!([{"id": "next", "context_length": 128_000, "max_output_tokens": 4096}]));
+    reply("/proxy/v1/model/info", json!([{"model_name": "native"}]));
+
+    // A later document's `discovery` replaces an earlier one's.
+    let mut first = config(provider(json!({"discovery": {"format": "openrouter", "path": "/old"}})));
+    first.extend(config(json!({"providers": {PROVIDER: {"discovery": {"format": "openai", "path": "/catalog"}}}})));
+    assert_eq!(env.until(&first, PROVIDER, |ids| !ids.is_empty()).await, ["coder"]);
+    assert!(env.discovered(&first, "coder").await.capabilities.tools);
+    // Chat still goes to the proxy's own `/v1`.
+    let settings = env.build(&first).await.provider(PROVIDER).unwrap().settings.clone().unwrap();
+    assert_eq!(settings["baseURL"], json!(format!("{}/proxy", proxy.origin)));
+    assert_eq!(settings["provider"], json!(PROVIDER));
+
+    let second = config(provider(json!({"discovery": {"format": "openrouter"}, "models": {"next": {"limit": {"output": 2048}}}})));
+    // The other source's list goes at once, before the new one has loaded.
+    assert_eq!(env.model_ids(&second, PROVIDER).await, ["next"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let next = loop {
+        let next = env.discovered(&second, "next").await;
+        if next.limit.context == 128_000 {
+            break next;
+        }
+        assert!(Instant::now() < deadline, "never discovered: {next:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(next.limit.output, 2048);
+    assert_eq!(env.model_ids(&second, PROVIDER).await, ["next"]);
+
+    let native = config(provider(json!({})));
+    assert_eq!(env.until(&native, PROVIDER, |ids| ids.iter().any(|id| id == "native")).await, ["native"]);
+    assert!(!env.discovered(&native, "native").await.capabilities.tools);
+    assert_eq!(proxy.paths(), ["/catalog", "/proxy/models", "/proxy/v1/model/info"]);
+}
+
+/// "leaves named LiteLLM gateways to LiteLLM's plugin": with that plugin off, nothing lists its models.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaves_named_litellm_gateways_to_litellms_plugin() {
+    let entries = config(json!({"providers": {
+        "staging": acme("http://127.0.0.1:9", json!({"canonical": "litellm"})),
+        "plain": acme("http://127.0.0.1:9", json!({})),
+        "moved": acme("http://127.0.0.1:9", json!({"canonical": "openai"})),
+    }}));
+    let found = oc_core::gateway::targets(&entries, &|_| None, &|_| None);
+    assert_eq!(found.iter().map(|t| t.provider_id.as_str()).collect::<Vec<_>>(), ["plain", "moved"]);
+    // Without a configured canonical, the catalog's provider decides.
+    let canonical = |id: &str| {
+        let mut provider = oc_ai::catalog::ProviderInfo::empty(id);
+        provider.canonical = Some("litellm".into());
+        Some(provider)
+    };
+    let found = oc_core::gateway::targets(&entries, &canonical, &|_| None);
+    assert_eq!(found.iter().map(|t| t.provider_id.as_str()).collect::<Vec<_>>(), ["moved"]);
+}
+
 /// #71024: a provider config adds without a name of its own takes the name of the integration sharing its ID; one
 /// with its own name keeps it, and `Provider.get` keeps its ID as its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

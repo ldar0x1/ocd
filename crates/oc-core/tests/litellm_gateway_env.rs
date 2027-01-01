@@ -1,4 +1,4 @@
-//! A named LiteLLM gateway and LiteLLM's env variables (2.6.7, `litellm_gateways`, #71623; `provider-litellm.test.ts`
+//! A named LiteLLM gateway and LiteLLM's env variables (2.6.7 #71623, 2.7.0 #75096; `provider-litellm.test.ts`
 //! "only uses the default LiteLLM environment for the built-in gateway"): `LITELLM_BASE_URL` and
 //! `LITELLM_PROXY_API_KEY` belong to the built-in `litellm` provider, so a named gateway neither offers them in
 //! /connect nor sends the key to its own proxy. Its own binary, since the variables are the process's; the proxies are
@@ -48,11 +48,8 @@ async fn proxy() -> (Arc<Proxy>, String) {
     (proxy, origin)
 }
 
-fn config(gateways: bool, origin: &str) -> Vec<Entry> {
-    let info = json!({
-        "providers": {"staging": {"canonical": "litellm", "settings": {"baseURL": origin}}},
-        "experimental": {"litellm_gateways": gateways},
-    });
+fn config(origin: &str) -> Vec<Entry> {
+    let info = json!({"providers": {"staging": {"canonical": "litellm", "settings": {"baseURL": origin}}}});
     vec![Entry::document(None, Info::from_value(&info).unwrap())]
 }
 
@@ -93,11 +90,7 @@ async fn only_uses_the_default_litellm_environment_for_the_built_in_gateway() {
         integrations.get(id).await.unwrap().unwrap().methods.iter().map(|m| m.to_json()["type"].clone()).collect()
     };
 
-    // Off, the provider is config's: its own key method.
-    models.catalog_at(&config(false, &other_origin), Some(KEY)).await.unwrap();
-    assert_eq!(types("staging").await, [json!("key")]);
-
-    let config = config(true, &other_origin);
+    let config = config(&other_origin);
     models.catalog_at(&config, Some(KEY)).await.unwrap();
     assert_eq!(types("staging").await, [json!("oauth"), json!("key")]);
     assert!(types("litellm").await.contains(&json!("env")));

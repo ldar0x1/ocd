@@ -7,7 +7,7 @@
 //! on every credential switch (a new SSO sign-in) and whenever what it depends on changes, and each gateway's models
 //! are published as its own load finishes. A refused key asks for a new one and drops the list; an identity nobody
 //! signed in to drops it until someone does; any other failure keeps the last list. The bifrost, kong, litellm and
-//! portkey providers discover in their own plugins. The catalog half is `oc_ai::catalog::gateway`.
+//! portkey providers discover in their own plugins, and named LiteLLM gateways in LiteLLM's (2.7.0). The catalog half is `oc_ai::catalog::gateway`.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -34,12 +34,13 @@ pub fn fingerprint(secret: Option<&str>) -> String {
 }
 
 /// `foldProvider`: a provider's config across every document, as chat sees it once config's plugin applies it:
-/// settings and headers merged, `env` lists joined, and the identity, package and discovery the last document names.
+/// settings and headers merged, `env` lists joined, and the canonical, discovery, identity and package the last document names.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Folded {
     pub settings: Option<Map<String, Value>>,
     pub headers: Option<HeaderMap>,
     pub env: Vec<String>,
+    pub canonical: Option<String>,
     pub identity: Option<String>,
     pub package: Option<String>,
     pub discovery: Option<Source>,
@@ -57,6 +58,9 @@ pub fn fold_provider(entries: &[Entry], id: &str) -> Folded {
         out.settings = merge_overlay(out.settings.as_ref(), value.get("settings").and_then(Value::as_object));
         out.headers = merge_headers(out.headers.as_ref(), value.get("headers").and_then(headers_from_value).as_ref());
         out.env.extend(item.env.iter().flatten().cloned());
+        if let Some(canonical) = &item.canonical {
+            out.canonical = Some(canonical.clone());
+        }
         if let Some(identity) = item.identity.as_ref().filter(|i| !i.is_empty()) {
             out.identity = Some(identity.clone());
         }
@@ -344,11 +348,13 @@ pub struct Target {
 
 impl Target {
     fn tls_json(&self) -> String {
-        match &self.tls {
-            None => String::new(),
-            Some(tls) => json!({"cert": tls.cert, "key": tls.key, "passphrase": tls.passphrase}).to_string(),
-        }
+        tls_json(self.tls.as_ref())
     }
+}
+
+/// A client certificate for a fingerprint, or an empty string without one.
+pub(crate) fn tls_json(tls: Option<&oc_util::http::ClientTls>) -> String {
+    tls.map(|tls| json!({"cert": tls.cert, "key": tls.key, "passphrase": tls.passphrase}).to_string()).unwrap_or_default()
 }
 
 /// `targets()`: every provider config gives `discovery` (a later document's replacing an earlier one's), but those
@@ -370,6 +376,10 @@ pub fn targets(entries: &[Entry], previous: &dyn Fn(&str) -> Option<ProviderInfo
             let folded = fold_provider(entries, &id);
             let source = folded.discovery.clone()?;
             let provider = previous(&id);
+            // Named LiteLLM gateways discover their models in LiteLLM's plugin, like the built-in provider.
+            if folded.canonical.as_deref().or(provider.as_ref().and_then(|p| p.canonical.as_deref())) == Some(crate::litellm::PROVIDER_ID) {
+                return None;
+            }
             let configured = folded
                 .settings
                 .as_ref()
@@ -752,6 +762,7 @@ mod tests {
             },
             "litellm": {"settings": {"baseURL": "http://127.0.0.1:9"}, "discovery": {"format": "litellm"}},
             "nobase": {"discovery": {"format": "openai"}},
+            "staging": {"canonical": "litellm", "settings": {"baseURL": "http://127.0.0.1:9"}, "discovery": {"format": "openai"}},
             "plain": {"settings": {"baseURL": "http://127.0.0.1:9"}},
         }}));
         let none = |_: &str| None;

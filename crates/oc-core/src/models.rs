@@ -324,7 +324,7 @@ struct LocationIntegrations {
     /// key method config no longer asks for goes away (upstream rebuilds the registry on every reload).
     identity_registrations: parking_lot::Mutex<IdentityRegistrations>,
     /// The gateways `opencode.provider.litellm` registered integration methods for last build (2.5.1; no flag since
-    /// 2.6.4; 2.6.7 adds named gateways behind `litellm_gateways`).
+    /// 2.6.4; 2.6.7 adds named gateways, without a flag since 2.7.0).
     litellm: parking_lot::Mutex<HashSet<String>>,
     /// `opencode.provider.kong` registered its integration's methods last build (2.6.4).
     kong: std::sync::atomic::AtomicBool,
@@ -898,13 +898,9 @@ impl Models {
             (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::litellm::PLUGIN_ID),
             _ => true,
         };
-        // 2.6.7 (#71623): with `litellm_gateways` on, each provider config declares with `canonical: "litellm"` is a
-        // gateway of its own, with its own sign-in, discovery and catalog.
-        let litellm_ids: Vec<String> = if litellm_on {
-            crate::litellm::gateway_ids(entries, oc_config::flag::enabled(entries, "litellm_gateways"))
-        } else {
-            vec![]
-        };
+        // Each provider config declares with `canonical: "litellm"` is a gateway of its own, with its own sign-in,
+        // discovery and catalog (2.6.7 #71623; 2.7.0 #75096 drops the `litellm_gateways` flag).
+        let litellm_ids: Vec<String> = if litellm_on { crate::litellm::gateway_ids(entries) } else { vec![] };
         crate::litellm::register_gateways(
             integrations,
             oc_ai::credentials::http::FlowContext::new(self.user_agent.clone()),
@@ -1078,8 +1074,10 @@ impl Models {
                 }
                 _ => None,
             };
-            let configured = crate::gateway::fold_provider(entries, id).models.into_iter().flat_map(|(id, target)| [id, target]).collect();
-            litellm.push(catalog::litellm::Gateway { id: id.clone(), discovery, configured });
+            let folded = crate::gateway::fold_provider(entries, id);
+            let catalog_key = crate::litellm::CustomCatalog::read(id, &folded).map(|c| c.key);
+            let configured = folded.models.into_iter().flat_map(|(id, target)| [id, target]).collect();
+            litellm.push(catalog::litellm::Gateway { id: id.clone(), discovery, configured, catalog_key });
         }
         // opencode.provider.kong: the models the route lists, loading in the background from the first build.
         let kong = match (&host, key) {
@@ -1138,7 +1136,7 @@ impl Models {
             openrouter_models.as_deref().hash(&mut fingerprint);
             litellm_on.hash(&mut fingerprint);
             for gateway in &litellm {
-                (&gateway.id, format!("{:?}", gateway.discovery)).hash(&mut fingerprint);
+                (&gateway.id, &gateway.catalog_key, format!("{:?}", gateway.discovery)).hash(&mut fingerprint);
                 let mut configured: Vec<&String> = gateway.configured.iter().collect();
                 configured.sort();
                 configured.hash(&mut fingerprint);

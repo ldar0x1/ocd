@@ -459,16 +459,16 @@ pub struct GatewayModels {
 impl CatalogPlugin for GatewayModels {
     fn providers(&mut self, editor: &mut ProviderEditor) {
         for (provider_id, state) in &self.states {
-            apply(editor, provider_id, state);
+            apply(editor, provider_id, &state.models);
         }
     }
 }
 
-/// Publishes one provider's discovered models.
-pub fn apply(editor: &mut ProviderEditor, provider_id: &str, state: &State) {
+/// `applyDiscoveredModels` without LiteLLM's rules: publishes one provider's discovered models.
+pub fn apply(editor: &mut ProviderEditor, provider_id: &str, models: &[Listed]) {
     let Some(record) = editor.get(provider_id) else { return };
     let provider_package = Some(record.provider.package.clone()).filter(|p| !p.is_empty());
-    for item in &state.models {
+    for item in models {
         let known = catalog_model(editor, &item.id, provider_id).cloned();
         if item.chat == Some(false) || known.as_ref().and_then(|k| k.kind.as_deref()).is_some_and(|kind| kind != "chat") {
             continue;

@@ -1347,29 +1347,25 @@ fn v2_7_0_experimental_flag_keys() {
     assert_eq!(encoded["experimental"], json!({ "portkey": true }));
 }
 
-/// 2.6.7's `litellm_gateways` is an `experimental` boolean after `sqlite_fts`; the graduated `identity_status` and
-/// the removed `codemode_wait`, `idle_compaction` and `env_secrets` are dropped without a word, like any unknown key,
-/// whatever their value; a non-boolean `litellm_gateways` is dropped with a diagnostic.
+/// 2.6.7's graduated `identity_status` and removed `codemode_wait`, `idle_compaction` and `env_secrets`, and its own
+/// `litellm_gateways`, which 2.7.0 graduates, are dropped without a word, like any unknown key, whatever their value.
 #[test]
 fn v2_6_7_experimental_flag_keys() {
-    let (encoded, d) = normalized(json!({ "experimental": {
-        "bifrost": true, "identity_status": true, "litellm_gateways": true, "sqlite_fts": false,
-        "codemode_wait": true, "idle_compaction": "yes", "env_secrets": true,
-    } }));
-    assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"sqlite_fts":false,"litellm_gateways":true,"bifrost":true}"#;
-    assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
-    let info = Info::decode(&encoded).unwrap();
-    assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
-    let experimental = info.experimental.unwrap();
-    assert_eq!(
-        ["litellm_gateways", "identity_status", "codemode_wait", "idle_compaction", "env_secrets"].map(|k| experimental.flag(k)),
-        [Some(true), None, None, None, None]
-    );
-
-    let (encoded, d) = normalized(json!({ "experimental": { "litellm_gateways": "yes", "portkey": true } }));
-    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "litellm_gateways"]]));
-    assert_eq!(encoded["experimental"], json!({ "portkey": true }));
+    for value in [json!(true), json!(false), json!("yes"), json!(1)] {
+        let (encoded, d) = normalized(json!({ "experimental": {
+            "bifrost": true, "identity_status": value, "litellm_gateways": value, "sqlite_fts": false,
+            "codemode_wait": value, "idle_compaction": value, "env_secrets": value,
+        } }));
+        assert!(d.is_empty(), "{d:?}");
+        let expected = r#"{"sqlite_fts":false,"bifrost":true}"#;
+        assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
+        let info = Info::decode(&encoded).unwrap();
+        assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
+        let experimental = info.experimental.unwrap();
+        for key in ["litellm_gateways", "identity_status", "codemode_wait", "idle_compaction", "env_secrets"] {
+            assert_eq!(experimental.flag(key), None, "{key}");
+        }
+    }
 }
 
 /// 2.5.1's new flags are `experimental` booleans in registry order: `model_promotions` and `model_speeds` after

@@ -34,6 +34,8 @@ struct Proxy {
     origin: Mutex<String>,
     info: Mutex<Value>,
     info_status: Mutex<u16>,
+    /// The plain list at `/v1/models`.
+    models: Mutex<Value>,
     /// The keys the proxy issued.
     keys: Mutex<Vec<String>>,
     refusal: Mutex<Option<String>>,
@@ -147,7 +149,7 @@ async fn answer(State(proxy): State<Arc<Proxy>>, method: HttpMethod, uri: Origin
             let status = StatusCode::from_u16(*proxy.info_status.lock()).unwrap();
             (status, Json(proxy.info.lock().clone())).into_response()
         }
-        "/v1/models" => Json(captured()["models"].clone()).into_response(),
+        "/v1/models" => Json(proxy.models.lock().clone()).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -156,6 +158,7 @@ async fn proxy() -> Arc<Proxy> {
     let proxy = Arc::new(Proxy::default());
     *proxy.info.lock() = captured()["model_info"].clone();
     *proxy.info_status.lock() = 200;
+    *proxy.models.lock() = captured()["models"].clone();
     *proxy.keys.lock() = vec!["sk-key".into(), "corp-token".into()];
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     *proxy.origin.lock() = format!("http://{}", listener.local_addr().unwrap());
@@ -204,12 +207,6 @@ fn setup() -> Env {
     let plugins = Plugins::new(global, db, bus, "1.2.3");
     models.set_plugins(plugins.clone());
     Env { _home: home, models, plugins }
-}
-
-/// 2.6.7: providers, with `litellm_gateways` on or off (off in a release).
-fn gateways(providers: Value, on: bool) -> Vec<Entry> {
-    let info = json!({"providers": providers, "experimental": {"litellm_gateways": on}});
-    vec![Entry::document(None, Info::from_value(&info).expect("config document"))]
 }
 
 /// LiteLLM is on in every build since 2.6.4 dropped the `litellm` flag (#70003).
@@ -817,7 +814,7 @@ async fn enriches_discovered_models_from_models_dev_by_exposed_id_and_underlying
     assert!(gpt.cost.is_empty());
     assert_eq!(variant_ids(&gpt), ["low", "medium", "high", "xhigh", "max"]);
     let sonnet = env.discovered(&config, "team-sonnet").await;
-    assert_eq!(sonnet.name, "Claude Sonnet 4.6");
+    assert_eq!(sonnet.name, "Claude Sonnet 4.6 (team-sonnet)");
     assert_eq!(serde_json::to_value(&sonnet.capabilities).unwrap(), json!({"tools": true, "input": ["text", "image"], "output": ["text"], "temperature": true}));
     // models.dev's limits; its family makes it a Claude model, whose 1M window the Claude context caps plugin trims.
     assert_eq!(sonnet.family.as_deref(), Some("claude-sonnet"));
@@ -826,7 +823,7 @@ async fn enriches_discovered_models_from_models_dev_by_exposed_id_and_underlying
     assert_eq!((sonnet.limit.context, sonnet.limit.input, sonnet.limit.output), (input + 128_000, Some(input), 128_000));
     assert!(sonnet.cost.is_empty());
     let azure = env.discovered(&config, "azure-claude").await;
-    assert_eq!(azure.name, "Claude Sonnet 4.6");
+    assert_eq!(azure.name, "Claude Sonnet 4.6 (azure-claude)");
     assert_eq!(azure.limit, sonnet.limit);
     assert_eq!(env.model_ids(&config).await, ["azure-claude", "openai/gpt-6-astra", "team-sonnet"]);
 }
@@ -839,7 +836,7 @@ async fn prefers_litellms_upstream_target_over_an_exposed_id_that_matches_anothe
     *litellm.info.lock() = json!({"data": [{"model_name": exposed, "litellm_params": {"model": "openai/gpt-6-astra"}, "model_info": {"mode": "chat"}}]});
     let config = keyed(&litellm.origin(), json!({}));
     let model = env.discovered(&config, exposed).await;
-    assert_eq!((model.name.as_str(), model.family.as_deref()), ("GPT-6 Astra", Some("gpt-astra")));
+    assert_eq!((model.name.as_str(), model.family.as_deref()), ("GPT-6 Astra (anthropic/claude-sonnet-4-6)", Some("gpt-astra")));
     assert_eq!((model.limit.context, model.limit.output), (1_050_000, 128_000));
 }
 
@@ -1082,7 +1079,7 @@ async fn asks_to_sign_in_again_when_the_configured_proxy_changes_after_a_sign_in
     assert!(!next.authorizations().iter().any(|a| a == "Bearer sk-cli-1"));
 }
 
-/// `litellm_gateways` (opt-in, #71623): each named gateway signs in, discovers, renews and signs out on its own.
+/// #71623, in every build since 2.7.0 (#75096): each named gateway signs in, discovers, renews and signs out on its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keeps_named_gateways_browser_sessions_models_and_logout_independent() {
     let env = setup();
@@ -1091,13 +1088,10 @@ async fn keeps_named_gateways_browser_sessions_models_and_logout_independent() {
     *staging.generation.lock() = 10;
     *staging.info.lock() = json!({"data": [{"model_name": "shared"}, {"model_name": "stage-only"}]});
     *production.info.lock() = json!({"data": [{"model_name": "shared"}]});
-    let config = gateways(
-        json!({
-            "staging": {"canonical": "litellm", "settings": {"baseURL": staging.origin()}},
-            "production": {"canonical": "litellm", "settings": {"baseURL": production.origin()}},
-        }),
-        true,
-    );
+    let config = config(Some(json!({
+        "staging": {"canonical": "litellm", "settings": {"baseURL": staging.origin()}},
+        "production": {"canonical": "litellm", "settings": {"baseURL": production.origin()}},
+    })));
     env.build(&config).await;
     let integrations = env.integrations();
     let methods = |id: &str| {
@@ -1150,25 +1144,25 @@ async fn reconciles_named_gateways_on_reload_and_rejects_a_sign_in_issued_by_the
     let env = setup();
     let first = proxy().await;
     let next = proxy().await;
-    let staging = |origin: String| gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": origin}, "models": {"pinned": {}}}}), true);
-    env.build(&gateways(json!({}), true)).await;
+    let staging = |origin: String| config(Some(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": origin}, "models": {"pinned": {}}}})));
+    env.build(&config(None)).await;
     assert!(env.integrations().get("staging").await.unwrap().is_none());
-    let config = staging(first.origin());
-    env.build(&config).await;
+    let before = staging(first.origin());
+    env.build(&before).await;
     assert!(env.integrations().get("staging").await.unwrap().unwrap().methods.iter().any(|m| m.to_json()["id"] == "browser"));
     assert!(matches!(env.sign_in_to("staging").await, AttemptStatus::Complete { .. }));
-    env.discovered_in(&config, "staging", "claude-sonnet").await;
+    env.discovered_in(&before, "staging", "claude-sonnet").await;
 
-    let config = staging(next.origin());
-    env.until_model(&config, "staging", "claude-sonnet", |m| m.is_none()).await;
-    let catalog = env.build(&config).await;
+    let after = staging(next.origin());
+    env.until_model(&after, "staging", "claude-sonnet", |m| m.is_none()).await;
+    let catalog = env.build(&after).await;
     assert_eq!(catalog.provider("staging").and_then(|p| p.setting("baseURL")).cloned(), Some(json!(next.origin())));
     assert_eq!(env.status("staging").await, Some(json!({"status": "needs_auth", "message": "Sign in to staging for its configured LiteLLM proxy."})));
-    assert!(matches!(env.chat(&config, "staging", "pinned").await, Err(oc_core::models::ModelError::Authorization(_))));
+    assert!(matches!(env.chat(&after, "staging", "pinned").await, Err(oc_core::models::ModelError::Authorization(_))));
     assert!(!next.authorizations().iter().any(|a| a == "Bearer sk-cli-1"));
 
     // A gateway config no longer declares goes, its integration with it.
-    env.build(&gateways(json!({}), true)).await;
+    env.build(&config(None)).await;
     assert!(env.integrations().get("staging").await.unwrap().is_none());
 }
 
@@ -1176,7 +1170,7 @@ async fn reconciles_named_gateways_on_reload_and_rejects_a_sign_in_issued_by_the
 async fn accepts_a_litellm_sign_in_when_the_configured_base_url_uses_a_variable() {
     let env = setup();
     let staging = proxy().await;
-    let configured = |url: String| gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": url}, "models": {"pinned": {}}}}), true);
+    let configured = |url: String| config(Some(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": url}, "models": {"pinned": {}}}})));
     let config = configured(staging.origin());
     env.build(&config).await;
     assert!(matches!(env.sign_in_to("staging").await, AttemptStatus::Complete { .. }));
@@ -1190,27 +1184,51 @@ async fn accepts_a_litellm_sign_in_when_the_configured_base_url_uses_a_variable(
     assert_eq!(staging.chat_authorization().as_deref(), Some("Bearer sk-cli-1"));
 }
 
-/// With `litellm_gateways` off (a release), a provider config gives `canonical: "litellm"` is an ordinary provider:
-/// config's own key method connects it.
+/// 2.7.0 (#75096) has no `litellm_gateways` flag: a provider config gives `canonical: "litellm"` is a gateway, and a
+/// leftover `experimental.litellm_gateways: false` changes nothing (the key is dropped like any unknown one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leaves_named_gateways_to_config_while_the_flag_is_off() {
+async fn a_leftover_litellm_gateways_opt_out_changes_nothing() {
     let env = setup();
-    let config = gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": "http://127.0.0.1:9"}}}), false);
-    env.build(&config).await;
-    let staging = env.integrations().get("staging").await.unwrap().unwrap();
-    assert_eq!(staging.methods.iter().map(|m| m.to_json()["type"].clone()).collect::<Vec<_>>(), [json!("key")]);
-    let on = gateways(json!({"staging": {"canonical": "litellm", "settings": {"baseURL": "http://127.0.0.1:9"}}}), true);
-    env.build(&on).await;
+    let providers = json!({"staging": {"canonical": "litellm", "settings": {"baseURL": "http://127.0.0.1:9"}}});
+    let leftover = json!({"providers": providers, "experimental": {"litellm_gateways": false}});
+    let config = vec![Entry::document(None, Info::from_value(&leftover).unwrap())];
+    let catalog = env.build(&config).await;
     let staging = env.integrations().get("staging").await.unwrap().unwrap();
     assert_eq!(staging.methods.iter().map(|m| m.to_json()["type"].clone()).collect::<Vec<_>>(), [json!("oauth"), json!("key")]);
-    // Turned off again, config's key method comes back.
-    env.build(&config).await;
+    let provider = catalog.provider("staging").unwrap();
+    assert_eq!(provider.package, "@opencode/ai/providers/openai-compatible");
+    assert_eq!((provider.canonical.as_deref(), provider.integration_id.as_deref()), (Some("litellm"), Some("staging")));
+    // A later document that points it at another provider takes the gateway away: config's key method comes back.
+    assert_eq!(oc_core::litellm::gateway_ids(&config), ["litellm", "staging"]);
+    let mut moved = config.clone();
+    moved.extend(self::config(Some(json!({"staging": {"canonical": "openai"}}))));
+    assert_eq!(oc_core::litellm::gateway_ids(&moved), ["litellm"]);
+    env.build(&moved).await;
     let staging = env.integrations().get("staging").await.unwrap().unwrap();
     assert_eq!(staging.methods.iter().map(|m| m.to_json()["type"].clone()).collect::<Vec<_>>(), [json!("key")]);
-    // A later document that points it at another provider takes the gateway away.
-    assert_eq!(oc_core::litellm::gateway_ids(&on, true), ["litellm", "staging"]);
-    let mut moved = on.clone();
-    moved.extend(gateways(json!({"staging": {"canonical": "openai"}}), true));
-    assert_eq!(oc_core::litellm::gateway_ids(&moved, true), ["litellm"]);
-    assert_eq!(oc_core::litellm::gateway_ids(&on, false), ["litellm"]);
+}
+
+/// 2.7.0 (#75669): aliases of one model are told apart by the name the proxy exposes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distinguishes_aliases_of_the_same_model_in_the_plain_list_and_respects_configured_names() {
+    let env = setup();
+    let litellm = proxy().await;
+    *litellm.info_status.lock() = 401;
+    *litellm.models.lock() = json!({"data": [
+        {"id": "team-primary", "model": "openai/gpt-6-astra"},
+        {"id": "team-fallback", "base_model": "gpt-6-astra"},
+        {"id": "team-pinned", "model": "openai/gpt-6-astra"},
+        {"id": "gpt-6-astra"},
+        {"id": "openai/gpt-6-astra"},
+    ]});
+    let config = keyed(&litellm.origin(), json!({"models": {"team-pinned": {"name": "Pinned"}}}));
+    let primary = env.discovered(&config, "team-primary").await;
+    let catalog = env.build(&config).await;
+    let name = |id: &str| catalog.model("litellm", id).unwrap().name.clone();
+    assert_eq!((primary.model_id.as_str(), primary.name.as_str(), primary.limit.context), ("team-primary", "GPT-6 Astra (team-primary)", 1_050_000));
+    let fallback = catalog.model("litellm", "team-fallback").unwrap();
+    assert_eq!((fallback.model_id.as_str(), fallback.name.as_str(), fallback.limit.context), ("team-fallback", "GPT-6 Astra (team-fallback)", 1_050_000));
+    assert_eq!(name("team-pinned"), "Pinned");
+    assert_eq!(name("gpt-6-astra"), "GPT-6 Astra");
+    assert_eq!(name("openai/gpt-6-astra"), "GPT-6 Astra");
 }

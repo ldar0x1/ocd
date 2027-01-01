@@ -152,14 +152,17 @@ pub fn decode_deployment(raw: &Value) -> Option<Deployment> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Discovery {
     pub key: String,
+    /// 2.7.0 (#75096): what names the list a gateway's own `discovery` was read from ([`Gateway::catalog_key`]), when
+    /// it has one.
+    pub catalog_key: Option<String>,
     pub base_url: String,
     pub models: Vec<Listed>,
 }
 
 /// `ctx.provider.transform` of the plugin: a discovery with models makes the provider (enabled: it works without a
 /// stored key, as a proxy without a master key does) and its models. `configured` names the models config writes, and
-/// the ones they point at. 2.6.7 (#71623): with `litellm_gateways` on, each provider config declares with `canonical:
-/// "litellm"` is a named gateway of its own, with its own discovery, sign-in and catalog; `id` names it.
+/// the ones they point at. Each provider config declares with `canonical: "litellm"` is a named gateway of its own, with
+/// its own discovery, sign-in and catalog (2.6.7 #71623, in every build since 2.7.0 #75096); `id` names it.
 pub struct LiteLlmProviders {
     pub gateways: Vec<Gateway>,
 }
@@ -171,6 +174,9 @@ pub struct Gateway {
     pub id: String,
     pub discovery: Option<std::sync::Arc<Discovery>>,
     pub configured: std::collections::HashSet<String>,
+    /// The configured `discovery` source with its base URL and TLS settings, fingerprinted; `None` without one. A list
+    /// another source gave is not shown.
+    pub catalog_key: Option<String>,
 }
 
 /// The provider's name, and its integration's: `LiteLLM` for the built-in one, the ID for a named gateway.
@@ -183,12 +189,7 @@ pub fn is_litellm_provider(id: &str, canonical: Option<&str>) -> bool {
     id == PROVIDER_ID || canonical == Some(PROVIDER_ID)
 }
 
-/// The provider transform of one gateway.
-pub fn apply(editor: &mut ProviderEditor, discovery: &Discovery, configured: &std::collections::HashSet<String>) {
-    apply_gateway(editor, PROVIDER_ID, discovery, configured)
-}
-
-/// [`apply`] for the gateway `id`.
+/// The provider transform of the gateway `id`.
 pub fn apply_gateway(editor: &mut ProviderEditor, id: &str, discovery: &Discovery, configured: &std::collections::HashSet<String>) {
     if discovery.models.is_empty() {
         return;
@@ -203,6 +204,10 @@ pub fn apply_gateway(editor: &mut ProviderEditor, id: &str, discovery: &Discover
         settings.insert("provider".into(), Value::String(id.into()));
         provider.settings = Some(settings);
     });
+    // A gateway with its own `discovery` source lists what that source reports, by the generic rules.
+    if discovery.catalog_key.is_some() {
+        return super::gateway::apply(editor, id, &discovery.models);
+    }
     for item in &discovery.models {
         // 2.6.7 (#74424): an exposed model name is often an alias, so the underlying target decides the catalog entry
         // first.
@@ -219,7 +224,13 @@ pub fn apply_gateway(editor: &mut ProviderEditor, id: &str, discovery: &Discover
         }
         editor.update_model(id, &item.id, |model| {
             model.model_id = item.id.clone();
-            model.name = known.as_ref().map(|k| k.name.clone()).unwrap_or_else(|| item.id.clone());
+            // 2.7.0 (#75669): several exposed names can reach the same model, so one that isn't the model's own ID
+            // follows its name.
+            model.name = match &known {
+                Some(k) if item.id != k.id && item.id != format!("{}/{}", k.provider_id, k.id) => format!("{} ({})", k.name, item.id),
+                Some(k) => k.name.clone(),
+                None => item.id.clone(),
+            };
             // LiteLLM's tools and media win, and what it doesn't report comes from models.dev. Without anyone's word on
             // the model, tools stay off so a text-only model never receives an image. A model written in config keeps
             // its own when LiteLLM can't report any, as it did before LiteLLM was built in.
@@ -316,7 +327,7 @@ impl CatalogPlugin for LiteLlmProviders {
                     provider.package = PACKAGE.into();
                 });
             }
-            if let Some(discovery) = &gateway.discovery {
+            if let Some(discovery) = gateway.discovery.as_ref().filter(|d| d.catalog_key == gateway.catalog_key) {
                 apply_gateway(editor, &gateway.id, discovery, &gateway.configured);
             }
         }

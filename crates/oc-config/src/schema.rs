@@ -1969,9 +1969,6 @@ pub struct Experimental {
     /// Flag: the SQLite full-text index of sessions (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
-    /// Flag: named LiteLLM gateways, each with its own sign-in and catalog (2.6.7; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub litellm_gateways: Option<bool>,
     /// Flag: Portkey in /connect (2.6.4; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portkey: Option<bool>,
@@ -2043,7 +2040,6 @@ impl Experimental {
             "project_overlay" => self.project_overlay,
             "opencode_api" => self.opencode_api,
             "sqlite_fts" => self.sqlite_fts,
-            "litellm_gateways" => self.litellm_gateways,
             "portkey" => self.portkey,
             "bifrost" => self.bifrost,
             "browser_stream_tunnel" => self.browser_stream_tunnel,
@@ -2082,7 +2078,6 @@ impl Decode for Experimental {
             project_overlay: opt(o, "project_overlay")?,
             opencode_api: opt(o, "opencode_api")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
-            litellm_gateways: opt(o, "litellm_gateways")?,
             portkey: opt(o, "portkey")?,
             bifrost: opt(o, "bifrost")?,
             browser_stream_tunnel: opt(o, "browser_stream_tunnel")?,

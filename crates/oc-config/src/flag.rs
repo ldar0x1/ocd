@@ -25,9 +25,10 @@
 //! 2.7.0 adds `tool_updates` and `side_threads`, removes `no_project` with scratch sessions, and reads each flag from
 //! the highest-priority document that sets that key (#75956) instead of from the one document every other
 //! `experimental` setting comes from. It also graduates `subagent_join`, `codemode_shell_timeout`, `opencode_api`,
-//! `compaction_jobs` and `litellm_gateways`. `compaction_jobs` is gone from here (checkpoints always list the
-//! session's subagents and background jobs); the other four keys stay, with 2.6.7's texts and positions, until the
-//! batches that make their behaviour unconditional remove them (see docs/UPGRADE-2.7.0.md).
+//! `compaction_jobs` and `litellm_gateways`. `compaction_jobs` (checkpoints always list the session's subagents and
+//! background jobs) and `litellm_gateways` (every provider with `canonical: "litellm"` is a gateway) are gone from
+//! here; the other three keys stay, with 2.6.7's texts and positions, until the batches that make their behaviour
+//! unconditional remove them (see docs/UPGRADE-2.7.0.md).
 
 use indexmap::IndexMap;
 
@@ -102,7 +103,6 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "sqlite_fts",
         "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
     ),
-    ("litellm_gateways", "Connect named LiteLLM gateways separately, each with its own browser sign-in and model catalog."),
     (
         "portkey",
         "Offer Portkey in /connect and load the models a Portkey API key can use from its Model Catalog, with limits, capabilities and prices from models.dev.",
@@ -310,7 +310,6 @@ mod tests {
                 "project_overlay",
                 "opencode_api",
                 "sqlite_fts",
-                "litellm_gateways",
                 "portkey",
                 "bifrost",
                 "browser_stream_tunnel",
@@ -321,11 +320,11 @@ mod tests {
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        // 2.7.0's registry has 22 keys. This one has 26 while four of the five flags 2.7.0 graduates (`subagent_join`,
-        // `codemode_shell_timeout`, `opencode_api`, `litellm_gateways`) wait for the batches that make their behaviour
-        // unconditional (`compaction_jobs` is gone); without them the keys and their order are 2.7.0's.
-        assert_eq!(REGISTRY.len(), 26);
-        let graduating = ["subagent_join", "codemode_shell_timeout", "opencode_api", "litellm_gateways"];
+        // 2.7.0's registry has 22 keys. This one has 25 while three of the five flags 2.7.0 graduates (`subagent_join`,
+        // `codemode_shell_timeout`, `opencode_api`) wait for the batches that make their behaviour unconditional
+        // (`compaction_jobs` and `litellm_gateways` are gone); without them the keys and their order are 2.7.0's.
+        assert_eq!(REGISTRY.len(), 25);
+        let graduating = ["subagent_join", "codemode_shell_timeout", "opencode_api"];
         assert_eq!(
             REGISTRY.iter().map(|(k, _)| *k).filter(|k| !graduating.contains(k)).collect::<Vec<_>>(),
             [
@@ -443,21 +442,16 @@ mod tests {
             "portkey",
             "bifrost",
             "sidebar_multi_select",
-            "litellm_gateways",
         ] {
             assert!(schema_description(key).unwrap().ends_with(" Defaults to on in local and dev builds and off in releases."), "{key}");
         }
-        // 2.6.7: `litellm_gateways` is an ordinary flag; `identity_status` has graduated; `codemode_wait`,
+        // 2.6.7: `identity_status` has graduated; `codemode_wait`,
         // `idle_compaction` and `env_secrets` are gone; `subagent_join` no longer mentions the wait tool.
-        assert_eq!(
-            schema_description("litellm_gateways").unwrap(),
-            "Connect named LiteLLM gateways separately, each with its own browser sign-in and model catalog. Defaults to on in local and dev builds and off in releases."
-        );
         assert_eq!(
             schema_description("subagent_join").unwrap(),
             "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports. Defaults to on in local and dev builds and off in releases."
         );
-        for key in ["litellm", "identities", "mcp_skills", "identity_status", "codemode_wait", "idle_compaction", "env_secrets", "compaction_jobs"] {
+        for key in ["litellm", "identities", "mcp_skills", "identity_status", "codemode_wait", "idle_compaction", "env_secrets", "compaction_jobs", "litellm_gateways"] {
             assert_eq!(schema_description(key), None, "{key}");
         }
         assert_eq!(schema_description("mcp_events"), None);
@@ -527,8 +521,8 @@ mod tests {
         assert_eq!(resolve_key(&[doc(json!({ key: true }))], "latest", Some("all"), key), None);
     }
 
-    /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, 2.6.4's ordinary ones, 2.6.7's
-    /// `litellm_gateways` and 2.7.0's `tool_updates` and `side_threads` are off in a release build unless named or
+    /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, 2.6.4's ordinary ones and 2.7.0's
+    /// `tool_updates` and `side_threads` are off in a release build unless named or
     /// turned on by a wildcard.
     #[test]
     fn the_ordinary_flags_since_2_4_3_are_off_in_releases() {
@@ -544,7 +538,6 @@ mod tests {
             "portkey",
             "bifrost",
             "sidebar_multi_select",
-            "litellm_gateways",
             "tool_updates",
             "side_threads",
         ] {

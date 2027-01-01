@@ -18,12 +18,16 @@
 //! `needs_auth`; a key it refuses (401 or 403) does too, and its models go (#71237); an identity nobody signed in to
 //! drops them until someone does (#69623); any other failure keeps the models it had. Lists are shared across
 //! locations through the process-wide [`SharedCache`].
+//!
+//! Since 2.7.0 (#75096) every provider config declares with `canonical: "litellm"` is a named gateway with its own
+//! sign-in, discovery and catalog, without a flag, and one with a `discovery` source of its own reads its models there
+//! (with the provider's client certificate) by the generic gateway rules.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oc_ai::catalog::gateway::Format;
+use oc_ai::catalog::gateway::{list_url, Format, Source};
 use oc_ai::catalog::litellm::{self as catalog, Discovery, BASE_URL_ENV, KEY_ENV};
 use oc_ai::catalog::types::{HeaderMap, ProviderInfo};
 use oc_ai::credentials::flows::litellm::{accepts_token, other_proxy_message, renewal_refused, LiteLlmBrowser, KEY_LABEL, METHOD_ID};
@@ -32,7 +36,7 @@ use oc_ai::credentials::integration::{ConnectionInfo, ConnectionStatus};
 use oc_ai::credentials::{CredentialValue, EnvSource, Integrations, Method};
 use oc_config::schema::Entry;
 use parking_lot::{Mutex, RwLock};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::bus::Bus;
 use crate::gateway::{configured_api_key, fingerprint, fold_provider, signed_out};
@@ -54,6 +58,29 @@ pub struct Inputs {
     pub api_key: Option<String>,
     /// The models config names, and the ones they point at.
     pub models: HashSet<String>,
+    /// A named gateway's own model list (2.7.0, #75096).
+    pub catalog: Option<CustomCatalog>,
+}
+
+/// The `discovery` source a named gateway's config gives: its models are read from there, with the provider's client
+/// certificate, instead of from LiteLLM's model info. The built-in `litellm` ignores one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomCatalog {
+    pub source: Source,
+    pub tls: Option<oc_util::http::ClientTls>,
+    /// `catalogKey`: the source, the configured base URL and the certificate, fingerprinted.
+    pub key: String,
+}
+
+impl CustomCatalog {
+    /// The source the gateway `id` is configured with.
+    pub fn read(id: &str, folded: &crate::gateway::Folded) -> Option<CustomCatalog> {
+        let source = folded.discovery.clone().filter(|_| id != PROVIDER_ID)?;
+        let setting = |name: &str| folded.settings.as_ref().and_then(|s| s.get(name));
+        let tls = oc_util::http::ClientTls::from_settings(setting("tls"));
+        let key = json!([source.to_json(), setting("baseURL"), crate::gateway::tls_json(tls.as_ref())]).to_string();
+        Some(CustomCatalog { source, tls, key: fingerprint(Some(&key)) })
+    }
 }
 
 impl Inputs {
@@ -64,10 +91,11 @@ impl Inputs {
         Inputs::read_for(PROVIDER_ID, entries, provider, env)
     }
 
-    /// [`Inputs::read`] for the gateway `id` (2.6.7, `litellm_gateways`).
+    /// [`Inputs::read`] for the gateway `id`.
     pub fn read_for(id: &str, entries: &[Entry], provider: Option<&ProviderInfo>, env: &dyn Fn(&str) -> Option<String>) -> Inputs {
         let folded = fold_provider(entries, id);
         Inputs {
+            catalog: CustomCatalog::read(id, &folded),
             configured_base_url: folded.settings.as_ref().and_then(|s| s.get("baseURL")).cloned(),
             identity: provider.and_then(|p| p.experimental.as_ref()).and_then(|e| e.identity.clone()).or(folded.identity.clone()),
             headers: provider.and_then(|p| p.headers.clone()).or(folded.headers.clone()).unwrap_or_default(),
@@ -85,6 +113,7 @@ impl Inputs {
     pub fn watched(&self, connection: Option<&ConnectionInfo>) -> String {
         [
             catalog::resolve_root(self.configured_base_url.as_ref()).unwrap_or_default(),
+            self.catalog.as_ref().map(|c| c.key.clone()).unwrap_or_default(),
             self.identity.clone().unwrap_or_default(),
             connection.map(|c| c.key()).unwrap_or_default(),
             fingerprint(self.api_key.as_deref()),
@@ -100,14 +129,11 @@ impl Inputs {
 
 // ------------------------------------------------------------------------------------------------ integration
 
-/// The gateways the plugin runs (2.6.7, #71623): the built-in `litellm`, and with `litellm_gateways` on, every
+/// The gateways the plugin runs (2.6.7 #71623, without a flag since 2.7.0 #75096): the built-in `litellm`, and every
 /// provider config declares with `canonical: "litellm"`. A later document that gives one another canonical provider
 /// takes it away again.
-pub fn gateway_ids(entries: &[Entry], gateways: bool) -> Vec<String> {
+pub fn gateway_ids(entries: &[Entry]) -> Vec<String> {
     let mut ids = vec![PROVIDER_ID.to_string()];
-    if !gateways {
-        return ids;
-    }
     for entry in entries {
         let Entry::Document { info, .. } = entry else { continue };
         for (id, item) in info.providers.iter().flatten() {
@@ -338,7 +364,22 @@ impl Load for LiteLlmLoad {
             None if signed_in => "sign-in".into(),
             None => fingerprint(api_key.as_deref()),
         };
-        let key = format!("litellm:{id}:{}:{secret}:{}:{root}", connection_key.as_deref().unwrap_or("settings"), request.headers_key());
+        // 2.7.0 (#75096): a gateway's own list resolves its path against the configured URL, before LiteLLM's `/v1`
+        // suffix is normalized.
+        let configured_url = request.configured_base_url.as_ref().and_then(Value::as_str).filter(|_| request.catalog.is_some());
+        let base = configured_url.map(|url| url.trim().to_string()).unwrap_or_else(|| format!("{root}/v1"));
+        let Ok(base) = url::Url::parse(&base) else { return Loaded { connection: connection_key, value: None, poll: false } };
+        let (format, url) = match &request.catalog {
+            Some(catalog) => (catalog.source.format, list_url(&catalog.source, &base)),
+            None => (Format::Litellm, Some(format!("{root}/v1/model/info"))),
+        };
+        // A path that would leave the proxy's host names no list.
+        let Some(url) = url else { return Loaded { connection: connection_key, value: None, poll: false } };
+        let catalog_key = request.catalog.as_ref().map(|c| c.key.clone());
+        let mut key = format!("litellm:{id}:{}:{secret}:{}:{root}", connection_key.as_deref().unwrap_or("settings"), request.headers_key());
+        if let Some(catalog_key) = &catalog_key {
+            key = format!("{key}:{catalog_key}");
+        }
         // Like a chat request: the provider's headers, then the key's Authorization over them.
         let sent: HeaderMap = match (&named, &credential, api_key.as_deref().filter(|k| !k.is_empty())) {
             (Some(named), Some(CredentialValue::Key { key: token, .. }), _) => {
@@ -348,9 +389,17 @@ impl Load for LiteLlmLoad {
             _ => filled,
         };
         let previous = current.filter(|c| c.key == key);
-        let base = url::Url::parse(&format!("{root}/v1")).ok();
-        let Some(base) = base else { return Loaded { connection: connection_key, value: None, poll: false } };
-        let (http, user_agent, url) = (self.http.clone(), self.user_agent.clone(), format!("{root}/v1/model/info"));
+        let http = match request.catalog.as_ref().and_then(|c| c.tls.as_ref()) {
+            Some(tls) => match oc_util::http::certified_client(tls) {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::warn!(provider = %id, %error, "gateway client certificate");
+                    return Loaded { connection: connection_key, value: previous, poll: true };
+                }
+            },
+            None => self.http.clone(),
+        };
+        let user_agent = self.user_agent.clone();
         let loaded = self
             .cache
             .get_keeping(
@@ -359,7 +408,7 @@ impl Load for LiteLlmLoad {
                 force,
                 move || {
                     let (http, user_agent, url, base, sent) = (http.clone(), user_agent.clone(), url.clone(), base.clone(), sent.clone());
-                    async move { crate::gateway::fetch_models(&http, Format::Litellm, &url, &base, &sent, &user_agent).await }
+                    async move { crate::gateway::fetch_models(&http, format, &url, &base, &sent, &user_agent).await }
                 },
                 |error: &crate::shared_cache::LoadError| error.rejected.is_none(),
             )
@@ -383,6 +432,7 @@ impl Load for LiteLlmLoad {
                 connection: connection_key,
                 value: Some(Arc::new(Discovery {
                     key,
+                    catalog_key,
                     base_url: format!("{root}/v1"),
                     models: models.into_iter().filter(|item| item.chat != Some(false)).collect(),
                 })),
@@ -401,7 +451,6 @@ enum ResolveError {
 mod tests {
     use super::*;
     use oc_config::schema::Info;
-    use serde_json::json;
 
     fn entries(config: Value) -> Vec<Entry> {
         vec![Entry::document(None, Info::from_value(&config).unwrap())]
