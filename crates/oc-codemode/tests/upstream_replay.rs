@@ -62,7 +62,7 @@ pub async fn replay(record: &Json) -> Option<String> {
     };
     let expected = decode(&record["result"]).unwrap_or(Json::Null);
     let crossed = host.crossing_mismatches();
-    if json_eq(&ours, &expected) && crossed.is_empty() {
+    if (json_eq(&ours, &expected) || (libm_mentioned(code) && json_eq_ulp(&ours, &expected))) && crossed.is_empty() {
         None
     } else {
         Some(format!("expected {expected}\n     got {ours}{}", crossed.join("")))
@@ -72,13 +72,16 @@ pub async fn replay(record: &Json) -> Option<String> {
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in ocd, so their last
 /// digits depend on the platform. The recordings come from Bun on Linux x86_64 (glibc); elsewhere a mismatch in a
 /// program that calls them counts as a known divergence, since upstream there prints that platform's digits too.
-fn libm_dependent(code: &str) -> bool {
+fn libm_mentioned(code: &str) -> bool {
     const LIBM: &[&str] = &[
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "log",
         "log2", "log10", "log1p", "exp", "expm1", "cbrt", "pow", "hypot",
     ];
-    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))
-        && LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
+    LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
+}
+
+fn libm_dependent(code: &str) -> bool {
+    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")) && libm_mentioned(code)
 }
 
 /// Replays every replayable record of one corpus against its divergence list; panics on any unlisted mismatch and on

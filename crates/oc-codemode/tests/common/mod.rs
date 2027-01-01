@@ -115,26 +115,56 @@ pub fn decode(value: &Json) -> Option<Json> {
 /// JSON equality of our result `a` with a recorded one `b`, numbers compared as f64. A diagnostic recorded before
 /// 2.4.5 is compared as `older_diagnostic_eq` does.
 pub fn json_eq(a: &Json, b: &Json) -> bool {
-    json_eq_in(a, b, true)
+    json_eq_in(a, b, true, false)
 }
 
 /// JSON equality with numbers compared as f64, for recordings of 2.4.5 and later: diagnostics as they read.
 pub fn json_eq_strict(a: &Json, b: &Json) -> bool {
-    json_eq_in(a, b, false)
+    json_eq_in(a, b, false, false)
 }
 
-fn json_eq_in(a: &Json, b: &Json, older: bool) -> bool {
+/// Like [`json_eq`], but numbers (and strings that parse as numbers, a sampled `Math` result stringified)
+/// may differ by a few ULP. For programs calling libm transcendentals: their last bits drift between libm
+/// implementations and glibc versions, which is drift, not divergence - anything beyond a few ULP still fails.
+pub fn json_eq_ulp(a: &Json, b: &Json) -> bool {
+    json_eq_in(a, b, true, true)
+}
+
+/// Like [`json_eq_strict`] with the same few-ULP tolerance as [`json_eq_ulp`].
+pub fn json_eq_strict_ulp(a: &Json, b: &Json) -> bool {
+    json_eq_in(a, b, false, true)
+}
+
+fn ulp_close(a: f64, b: f64) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
+    let ord = |f: f64| {
+        let bits = f.to_bits();
+        if bits >> 63 == 1 { !bits } else { bits | (1 << 63) }
+    };
+    ord(a).abs_diff(ord(b)) <= 4
+}
+
+fn json_eq_in(a: &Json, b: &Json, older: bool, ulp: bool) -> bool {
     match (a, b) {
-        (Json::Number(x), Json::Number(y)) => x.as_f64() == y.as_f64(),
-        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq_in(p, q, older)),
+        (Json::Number(x), Json::Number(y)) => x.as_f64() == y.as_f64() || (ulp && x.as_f64().is_some_and(|p| y.as_f64().is_some_and(|q| ulp_close(p, q)))),
+        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq_in(p, q, older, ulp)),
         (Json::Object(x), Json::Object(y)) if older && older_diagnostic(y) && diagnostic(x) => older_diagnostic_eq(x, y),
         (Json::Object(x), Json::Object(y)) => {
             x.len() == y.len()
                 && x.iter().zip(y.iter()).all(|((k1, v1), (k2, v2))| {
-                    (k1 == k2 || reworded(k1) == reworded(k2)) && json_eq_in(v1, v2, older)
+                    (k1 == k2 || reworded(k1) == reworded(k2)) && json_eq_in(v1, v2, older, ulp)
                 })
         }
-        (Json::String(x), Json::String(y)) => x == y || reworded(x) == reworded(y),
+        (Json::String(x), Json::String(y)) => {
+            x == y
+                || reworded(x) == reworded(y)
+                || (ulp && matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(p), Ok(q)) if ulp_close(p, q)))
+        }
         _ => a == b,
     }
 }
@@ -159,7 +189,7 @@ fn older_diagnostic_eq(ours: &Map<String, Json>, old: &Map<String, Json>) -> boo
     };
     let (mine, theirs) = (fields(ours), fields(old));
     if mine.len() != theirs.len()
-        || !mine.iter().all(|k| old.get(k).is_some_and(|v| json_eq_in(&ours[k], v, true)))
+        || !mine.iter().all(|k| old.get(k).is_some_and(|v| json_eq_in(&ours[k], v, true, false)))
     {
         return false;
     }

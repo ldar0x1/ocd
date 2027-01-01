@@ -273,13 +273,16 @@ pub fn runtime_2_7_0() -> CodeMode {
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in ocd, so their last
 /// digits depend on the platform. The recordings come from Bun on Linux x86_64 (glibc); elsewhere a mismatch in a
 /// program that calls them counts as a known divergence, since upstream there prints that platform's digits too.
-pub fn libm_dependent(code: &str) -> bool {
+pub fn libm_mentioned(code: &str) -> bool {
     const LIBM: &[&str] = &[
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "log",
         "log2", "log10", "log1p", "exp", "expm1", "cbrt", "pow", "hypot",
     ];
-    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))
-        && LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
+    LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
+}
+
+pub fn libm_dependent(code: &str) -> bool {
+    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")) && libm_mentioned(code)
 }
 
 /// Runs every case of `file` (under `tests/fixtures`) in `runtime()`; a case's `gap` note says it must still differ.
@@ -310,6 +313,7 @@ pub async fn check_in(file: &str, runtime: CodeMode) {
         let ours = runtime.execute(code).await.to_json();
         let same = json_eq_strict(&ours, &case["result"]);
         match (same, case.get("gap").is_some()) {
+            (false, false) if libm_mentioned(code) && super::common::json_eq_strict_ulp(&ours, &case["result"]) => {}
             (false, false) if libm_dependent(code) => {}
             (false, false) => failures.push(format!("{code}\n  expected {}\n  got      {ours}", case["result"])),
             (true, true) => stale.push(code.to_string()),

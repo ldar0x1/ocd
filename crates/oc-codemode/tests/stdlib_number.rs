@@ -23,15 +23,19 @@ fn same(a: &Json, b: &Json) -> bool {
 
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in ocd, so their last
 /// digits depend on the platform. The expected results were recorded with Bun on Linux x86_64 (glibc); elsewhere the
-/// cases that call them are skipped, since upstream on that platform prints that platform's digits too.
+/// cases that call them are skipped, since upstream on that platform prints that platform's digits too. Even on the
+/// recorded platform glibc drifts by a few ULP between versions, so a mismatch within that is tolerated there.
 const LIBM: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "log",
     "log2", "log10", "log1p", "exp", "expm1", "cbrt", "pow", "hypot",
 ];
 
+fn libm_mentioned(code: &str) -> bool {
+    LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
+}
+
 fn libm_dependent(code: &str) -> bool {
-    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))
-        && LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
+    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")) && libm_mentioned(code)
 }
 
 /// Runs every `(program, upstream result JSON)` pair and reports all mismatches at once.
@@ -46,7 +50,7 @@ fn check(cases: &[(&str, &str)]) {
         dump::case("stdlib_number", code, expected);
         let actual = runtime.execute_blocking(code).to_json();
         let expected: Json = serde_json::from_str(expected).expect("expected JSON");
-        if !same(&actual, &expected) {
+        if !same(&actual, &expected) && !(libm_mentioned(code) && common::json_eq_ulp(&actual, &expected)) {
             failures.push(format!("program: {code}\n  expected: {expected}\n  actual:   {actual}"));
         }
     }
