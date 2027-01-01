@@ -29,7 +29,7 @@ works on it — verified on a copy; backup of the post-incident state in `~/.loc
 | oc-schema | IDs, domain types, messages, durable events | 02 |
 | oc-storage | SQLite (same DB file as upstream), migrations, projectors | 02 |
 | oc-ai | normalized LLM API, protocol adapters, models.dev catalog, provider registry | 05 |
-| oc-tools | built-in tools (read/edit/write/patch/grep/glob/shell/webfetch/websearch/...) | 04 |
+| oc-tools | built-in tools (read/edit/write/patch/grep/glob/shell/websearch/...; `webfetch` until 2.7.0 removed it) | 04 |
 | oc-codemode | JS-subset interpreter behind the `execute` tool | 08 §4, 04 |
 | oc-mcp | MCP client (stdio + streamable HTTP), OAuth, tools/resources/prompts | 08 §1 |
 | oc-config | location config: discovery, JSONC+vars, v1→v2 normalize, per-key folds, markdown agents/commands/skills, cli.json | 01 §6 |

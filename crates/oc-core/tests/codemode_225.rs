@@ -260,6 +260,22 @@ async fn fetch_asks_the_webfetch_permission() {
         r#"["Error","","kept going"]"#
     );
     let declined = host(Err(PermissionError::Declined));
+    assert_eq!(
+        execute(
+            format!(r#"try {{ await fetch("{origin}/declined") }} catch (e) {{ return [String(e), e.stack, Object.getOwnPropertyNames(e), e.constructor === Error] }}"#),
+            declined
+        )
+        .await,
+        r#"["Error","Error\n    at <program>:1:13",["message","stack"],true]"#
+    );
+    // Thrown again it is still the host's failure; the program's own empty error reads `Error`.
+    let declined = host(Err(PermissionError::Declined));
+    assert_eq!(
+        execute(format!(r#"try {{ await fetch("{origin}/declined") }} catch (e) {{ throw e }}"#), declined).await,
+        "Error: \n    at <program>:1:13"
+    );
+    assert_eq!(execute(r#"throw new Error("")"#.to_string(), host(Ok(()))).await, "Error\n    at <program>:1:7");
+    let declined = host(Err(PermissionError::Declined));
     assert_eq!(execute(format!(r#"await fetch("{origin}/declined")"#), declined).await, "Error: \n    at <program>:1:7");
     assert!(hits.lock().unwrap().is_empty());
 }

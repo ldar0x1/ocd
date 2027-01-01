@@ -527,8 +527,17 @@ fn hooks(rt: &Rt, label: &str, extension: &Option<Rc<str>>, args: &[HostValue]) 
     Hooked { host: rt.tools.host.clone(), invocation, label: label.to_string() }
 }
 
-/// What the host threw, as the program catches it.
+/// What the host threw, as the program catches it. A bare `Error` without a message is a host failure that had none
+/// of its own (upstream: a defect such as a declined permission, 2.7.0): caught it is an `Error` like any other, and
+/// uncaught it reads `Error: ` as host failures do, where a program's own `new Error("")` reads `Error`.
 fn cross(rt: &Rt, reason: &HostValue, label: &str) -> Thrown {
+    if let HostValue::Error { name, message, cause: None, fields } = reason
+        && name == "Error"
+        && message.is_empty()
+        && fields.is_empty()
+    {
+        return super::errors::host_error(ErrorType::Error, "");
+    }
     match from_host(rt, reason, label, 0) {
         Ok(v) => Thrown::value(v),
         Err(e) => e,

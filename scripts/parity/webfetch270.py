@@ -69,7 +69,9 @@ def _offer(ctx, label, request=0):
             rest = lines[end + 1:]
             stop = next((i for i, line in enumerate(rest) if line.startswith("# ")), len(rest))
             catalog = {"header": "\n".join(lines[:end]),
-                       "sections": [line for line in rest[:stop] if line.startswith("## ")]}
+                       # The catalog's own sections; full Code Mode's `## file(path) in Code Mode` after them is S25's.
+                       "sections": [line for line in rest[:stop]
+                                    if line in ("## Runtime API", "## Tools", "## Namespaces")]}
     ctx.rec(label, {
         "tools": sorted(t.get("name", "?") for t in tools if t.get("name") not in _S13_MEDIA_TOOLS),
         "execute": next((t for t in tools if t.get("name") == "execute"), None),
@@ -279,19 +281,22 @@ def _decide(ctx, sid, script, text, label, reply):
 @scenario("webfetch270", timeout=240)
 def webfetch270_declined(ctx):
     """A `fetch` ask the user rejects reaches the script as an error it may catch, and the turn goes on: uncaught,
-    caught, and rejected with a message."""
+    caught, rejected with a message, and caught then thrown again."""
     base = f"http://127.0.0.1:{ctx.mock.port}"
     ctx.mock.routes["/a"] = (200, "page a\n")
     boot(ctx, config_extra={"permission": {"webfetch": "ask"}})
     sid = ctx.create_session()
     caught = (f'try {{ await fetch("{base}/a") }} catch (e) '
-              '{ return [e.name, e.message, e instanceof Error, Object.keys(e)] }')
+              '{ return [e.name, e.message, e instanceof Error, Object.keys(e), String(e), e.stack] }')
     _decide(ctx, sid, [{"tools": [execute(f'return await (await fetch("{base}/a")).text()', "call_uncaught")]},
                        {"text": "Next."}], "fetch", "uncaught", {"decision": "reject"})
     _decide(ctx, sid, [{"tools": [execute(caught, "call_caught")]}, {"text": "Next."}], "again", "caught",
             {"decision": "reject"})
     _decide(ctx, sid, [{"tools": [execute(f'return await (await fetch("{base}/a")).text()', "call_corrected")]},
                        {"text": "Next."}], "once more", "corrected", {"decision": "reject", "message": "Use the docs."})
+    rethrown = f'try {{ await fetch("{base}/a") }} catch (e) {{ console.log(e); throw e }}'
+    _decide(ctx, sid, [{"tools": [execute(rethrown, "call_rethrown")]}, {"text": "Next."}], "and again", "rethrown",
+            {"decision": "reject"})
     _outputs(ctx, sid, "calls")
     ctx.record_events(filt=_quiet)
     _conversation(ctx, "llm")
