@@ -11,7 +11,7 @@ import { EventManifest } from "@opencode/schema/event-manifest"
 import { Tool } from "@opencode/schema/tool"
 import { OpenCodeEvent } from "@opencode/protocol/groups/event"
 import { Cause, Deferred, Effect, Exit, Logger, PubSub, Schema, Scope, Stream } from "effect"
-import { execute as executeTool } from "@upstream-core/tool/runtime"
+import { execute as executeTool, jsonMetadata } from "@upstream-core/tool/runtime"
 import { SessionHookMessage } from "@upstream-core/session/hook-message"
 import { fromWire, Handles, stub, toWire, type Remote } from "./codec.js"
 import { makeContext } from "./context.js"
@@ -445,10 +445,12 @@ export class LocationRuntime {
       agent: context.agent,
       messageID: context.messageID,
       id: context.id,
+      // Progress is display-only, so an update that is not JSON is skipped rather than failing the call (2.7.0, #70267).
       progress: (update: unknown) =>
-        Effect.sync(() =>
-          this.io.notify("tool.progress", { location: this.key, id: context.id, metadata: toWire(update, undefined) }),
-        ),
+        Effect.sync(() => {
+          const metadata = jsonMetadata(update as Tool.Metadata)
+          if (metadata !== undefined) this.io.notify("tool.progress", { location: this.key, id: context.id, metadata })
+        }),
       ...(cancel ? { cancel } : {}),
       // A call from inside Code Mode (2.4.1) decodes its input and encodes its output with `options.codemode`'s schemas.
       ...(context.codemode === true ? { codemode: true } : {}),
@@ -635,10 +637,12 @@ function toolError(error: unknown) {
   const decline = declineOf(error)
   if (decline) return new RemoteError({ message: decline.message, type: "declined", data: { kind: decline.kind } })
   if (isToolError(error)) {
+    // Failure metadata that is not JSON is left out (2.7.0, #70267).
+    const metadata = error.metadata === undefined ? undefined : jsonMetadata(error.metadata)
     const failure = new RemoteError({
       message: error.message,
       type: "tool.error",
-      ...(error.metadata === undefined ? {} : { metadata: toWire(error.metadata, undefined) }),
+      ...(metadata === undefined ? {} : { metadata }),
       ...(error.error === undefined ? {} : { data: { cause: sessionCause(error.error) } }),
     })
     return failure
@@ -695,17 +699,24 @@ async function dehydrateEvent(key: string, event: any, runtime: LocationRuntime)
     const error = event.error
     const record = typeof error === "object" && error !== null
     const message = record && typeof error.message === "string" ? error.message : error instanceof Error ? error.message : String(error)
-    const metadata = record && (isToolError(error) || typeof error.message === "string") ? error.metadata : undefined
+    const given = record && (isToolError(error) || typeof error.message === "string") ? error.metadata : undefined
+    const metadata = given !== null && typeof given === "object" ? jsonMetadata(given) : undefined
     return toWire(
       {
         ...event,
         error: {
           message,
-          ...(metadata !== null && typeof metadata === "object" ? { metadata } : {}),
+          ...(metadata === undefined ? {} : { metadata }),
         },
       },
       undefined,
     )
+  }
+  // A hook cannot bring undefined or non-JSON values back into the result's metadata (2.7.0, #70267).
+  if (key === "tool.execute.after" && event?.status === "completed" && event.result?.metadata !== undefined) {
+    const metadata = jsonMetadata(event.result.metadata)
+    if (metadata === undefined) throw new RemoteError({ message: "Tool returned non-JSON metadata", type: "tool.error" })
+    event = { ...event, result: { ...event.result, metadata } }
   }
   void runtime
   return toWire(event, undefined)

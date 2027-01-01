@@ -400,7 +400,7 @@ async fn moves_only_token_sharing_credentials_to_the_new_method_id_and_caches_th
 #[test]
 fn registers_the_context_caps_plugin_after_the_openai_plugin() {
     let ids = oc_core::plugins::BUILTIN_PLUGINS;
-    assert_eq!(ids.len(), 116); // 2.7.0 removes the `webfetch` tool and adds `handoff`
+    assert_eq!(ids.len(), 115); // 2.7.0 removes the `webfetch` tool and the Arcee prompt and adds `handoff`
     // 2.7.0: `handoff`, registered right after `question`.
     let question = ids.iter().position(|id| *id == "opencode.tool.question").unwrap();
     assert_eq!(ids[question + 1], "opencode.tool.handoff");

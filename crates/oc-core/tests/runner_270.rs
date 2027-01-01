@@ -273,6 +273,25 @@ async fn runner_follows_2_7_0() {
     idle(&s).await;
     eventually("the title", || app.sessions.get(&s).unwrap().title.as_deref() == Some("Title")).await;
 
+    // ---- a configured formatter runs on what `write` wrote, and the result shows its text (#74327) ----
+    #[cfg(unix)]
+    {
+        let dir = project("formatted", false);
+        let path = dir.join("opencode.json");
+        let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let upper = "tr a-z A-Z < \"$1\" > \"$1.t\" && mv \"$1.t\" \"$1\"";
+        config["formatter"] = json!({"upper": {"command": ["sh", "-c", upper, "sh", "$FILE"], "extensions": [".up"]}});
+        std::fs::write(&path, config.to_string()).unwrap();
+        let s = create(&dir, Some("Format"), None).await;
+        let call = tool_call("call-write", "write", json!({"path": "a.up", "content": "format me\n"}));
+        mock.scripts.lock().insert(s.clone(), VecDeque::from([call, text("done")]));
+        prompt(&s).await;
+        idle(&s).await;
+        assert_eq!(std::fs::read_to_string(dir.join("a.up")).unwrap(), "FORMAT ME\n");
+        let stored = serde_json::to_string(&app.db.session_messages(&s).unwrap().into_iter().map(|(_, m)| m).collect::<Vec<_>>()).unwrap();
+        assert!(stored.contains("+FORMAT ME"), "{stored}");
+    }
+
     // ---- `Generate.text`'s output limit (`defaultMaxTokens`) ----
     let max = async |provider: &str, model: &str, prompt: &str| {
         mock.requests.lock().clear();

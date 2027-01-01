@@ -504,9 +504,64 @@ async fn permission_outcomes() {
     let ok = run(&tool, json!({"path": "sub/x.txt", "content": "ho"}), ctx.clone()).await.unwrap();
     assert_eq!(text(&ok), "Wrote file successfully: sub/x.txt");
     assert_eq!(ok.output, Some(json!("Wrote file successfully: sub/x.txt")));
-    assert!(ok.metadata.is_none());
+    // tool-write.test.ts (2.7.0, #74327): the result's metadata has the diff, as its approval does.
+    let file = &ok.metadata.as_ref().unwrap()["files"][0];
+    assert_eq!((&file["file"], &file["status"], &file["additions"], &file["deletions"]), (&json!("sub/x.txt"), &json!("modified"), &json!(1), &json!(1)));
+    let patch = file["patch"].as_str().unwrap();
+    assert!(patch.contains("-hi") && patch.contains("+ho"), "{patch}");
     let request = host.requests.lock().last().cloned().unwrap();
     assert_eq!(request.metadata.unwrap()["files"][0]["status"], json!("modified"));
+}
+
+/// tool-write.test.ts (2.7.0, #74327): the result shows what the formatter left, the approval what the model wrote.
+#[cfg(unix)]
+#[tokio::test]
+async fn write_reports_the_formatted_file() {
+    use crate::formatter::{FormatterConfig, FormatterEntry};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let shim = dir.path().join("upper");
+    std::fs::write(&shim, "#!/bin/sh\nprintf 'FORMAT ME' > \"$1\"\n").unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let host = Arc::new(MockHost::default());
+    let mut ctx = context(dir.path(), host.clone());
+    let entry = FormatterEntry {
+        command: Some(vec![shim.display().to_string(), "$FILE".into()]),
+        extensions: Some(vec![".txt".into()]),
+        ..Default::default()
+    };
+    ctx.config = Arc::new(ToolConfig { formatter: FormatterConfig::Enabled(vec![("upper".into(), entry)]), ..Default::default() });
+    let tool = tools::write::WriteTool::new(Arc::new(Formatter::new()));
+    let ok = run(&tool, json!({"path": "formatted.txt", "content": "format me"}), ctx).await.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("formatted.txt")).unwrap(), "FORMAT ME");
+    let file = &ok.metadata.as_ref().unwrap()["files"][0];
+    assert_eq!((&file["file"], &file["status"], &file["additions"], &file["deletions"]), (&json!("formatted.txt"), &json!("added"), &json!(1), &json!(0)));
+    assert!(file["patch"].as_str().unwrap().contains("+FORMAT ME"), "{file}");
+    let asked = host.requests.lock().last().cloned().unwrap().metadata.unwrap();
+    assert!(asked["files"][0]["patch"].as_str().unwrap().contains("+format me"), "{asked:?}");
+}
+
+/// tool-patch.test.ts (2.7.0, #68594): an Add File over an existing file is shown as the modification it is.
+#[tokio::test]
+async fn patch_add_over_an_existing_file_is_a_modification() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("existing.txt"), "sentinel\n").unwrap();
+    let host = Arc::new(MockHost::default());
+    let tool = tools::patch::PatchTool::new(Arc::new(Formatter::new()));
+    let patch = "*** Begin Patch\n*** Add File: existing.txt\n+replacement\n*** End Patch";
+    let ok = run(&tool, json!({"patchText": patch}), context(dir.path(), host.clone())).await.unwrap();
+    assert_eq!(text(&ok), "Success. Updated the following files:\nM existing.txt");
+    let asked = host.requests.lock().last().cloned().unwrap().metadata.unwrap();
+    for metadata in [ok.metadata.as_ref().unwrap(), &asked] {
+        let file = &metadata["files"][0];
+        assert_eq!((&file["file"], &file["status"], &file["additions"], &file["deletions"]), (&json!("existing.txt"), &json!("modified"), &json!(1), &json!(1)));
+        assert!(file["patch"].as_str().unwrap().contains("-sentinel\n+replacement"), "{file}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.path().join("existing.txt")).unwrap(), "replacement\n");
+    // Added again in one patch: the second hunk replaces what the first one wrote.
+    let patch = "*** Begin Patch\n*** Add File: twice.txt\n+one\n*** Add File: twice.txt\n+two\n*** End Patch";
+    let ok = run(&tool, json!({"patchText": patch}), context(dir.path(), host)).await.unwrap();
+    assert_eq!(text(&ok), "Success. Updated the following files:\nA twice.txt\nM twice.txt");
 }
 
 #[tokio::test]

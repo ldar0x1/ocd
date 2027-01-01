@@ -251,14 +251,14 @@ impl ToolHost for CoreHost {
             return Ok(Some(known.clone()));
         }
         let Some(mcp) = self.mcp_skills() else { return Ok(None) };
-        let taken = |id: &str| self.skills.iter().any(|s| s.origin.is_none() && s.id == id);
+        let taken = |id: &str| !mcp.has(id) && self.skills.iter().any(|s| s.origin.is_none() && s.id == id);
         let Some(found) = mcp.resolve(id, &taken).await.map_err(|e| e.to_string())? else { return Ok(None) };
         // The policy plugin runs after `opencode.mcp.skill`, so a skill it denies isn't registered.
         let key = self.location.as_deref().unwrap_or_default();
         if !crate::policy::skill_allowed(&self.app.plugins.policies_at(key), &found) {
             return Ok(None);
         }
-        Ok(mcp.skill(&found).map(|s| skill_info(&s)))
+        Ok(self.app.plugins.skill_at(key, &found).await.map(|s| skill_info(&s)))
     }
 
     async fn skill_instructions(&self, skill: &SkillInfo) -> Result<String, String> {
@@ -269,7 +269,9 @@ impl ToolHost for CoreHost {
     }
 
     async fn skill_file(&self, skill: &SkillInfo, file: &str) -> Result<Vec<u8>, SkillFileError> {
-        let Some(mcp) = skill.origin.as_ref().and(self.mcp_skills()) else {
+        // Content a plugin set on the skill wins over what its server serves.
+        let inline = file == "SKILL.md" && !skill.content.is_empty();
+        let Some(mcp) = skill.origin.as_ref().filter(|_| !inline).and(self.mcp_skills()) else {
             if file == "SKILL.md" {
                 return Ok(skill.content.clone().into_bytes());
             }
@@ -537,7 +539,7 @@ impl ToolHost for CoreHost {
 
     async fn agent_resolve(&self, name: &str) -> Result<Option<AgentSummary>, String> {
         let agents = self.app.agents.read();
-        Ok(agents.items.get(name).map(|a| AgentSummary {
+        Ok(agents.at(self.location.as_deref().unwrap_or_default()).items.get(name).map(|a| AgentSummary {
             id: a.id.clone(),
             name: a.name.clone(),
             mode: serde_json::to_value(a.mode).unwrap().as_str().unwrap_or("primary").to_string(),

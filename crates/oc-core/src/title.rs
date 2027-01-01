@@ -151,6 +151,11 @@ impl Engine {
     }
 
     pub async fn generate_title(self: &Arc<Self>, session_id: &str) -> anyhow::Result<()> {
+        self.generate_title_with(session_id, &crate::models::Fallbacks::of(&self.app.db, session_id)).await
+    }
+
+    /// `fallbacks` picks the model of a session that has selected none.
+    pub(crate) async fn generate_title_with(self: &Arc<Self>, session_id: &str, fallbacks: &crate::models::Fallbacks) -> anyhow::Result<()> {
         // A rename committed while this runs wins, even one that keeps the same text (2.4.5, #68122).
         let watch = self.app.sessions.watch_renames(session_id);
         let Ok(session) = self.app.sessions.get(session_id) else { return Ok(()) };
@@ -189,12 +194,13 @@ impl Engine {
             .or_else(|| agents.select(session.agent.as_deref()).and_then(|a| crate::runner::agent_model(&catalog, a)));
         let primary = self
             .models
-            .resolve_for_session(
+            .resolve_with(
                 Some(&location.key),
                 &catalog,
                 session_id,
                 session_model.as_ref(),
                 config_model.as_ref(),
+                fallbacks,
                 crate::plugin_request::Kind::Title,
                 &agent.id,
             )

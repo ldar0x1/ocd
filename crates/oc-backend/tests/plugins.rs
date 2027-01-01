@@ -57,6 +57,8 @@ enum Turn {
 struct Mock {
     port: u16,
     bodies: Arc<Mutex<Vec<Value>>>,
+    /// The title requests.
+    titles: Arc<Mutex<Vec<Value>>>,
 }
 
 fn sse(chunks: &[Value]) -> Response {
@@ -72,11 +74,14 @@ async fn mock(turns: Vec<Turn>) -> Mock {
     let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let script = Arc::new(Mutex::new(turns));
     let recorded = bodies.clone();
+    let titles = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let named = titles.clone();
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |body: axum::Json<Value>| {
             let is_title = body.0.to_string().contains("You name conversations");
             let turn = if is_title {
+                named.lock().push(body.0.clone());
                 None
             } else {
                 recorded.lock().push(body.0.clone());
@@ -105,7 +110,7 @@ async fn mock(turns: Vec<Turn>) -> Mock {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Mock { port, bodies }
+    Mock { port, bodies, titles }
 }
 
 struct Setup {
@@ -214,9 +219,15 @@ async fn setup_global(plugins: Value, turns: Vec<Turn>, extra: Value, global_con
         }}
     });
     for (key, value) in extra.as_object().cloned().unwrap_or_default() {
-        // Providers join the mock one.
+        // Providers join the mock one, and models of `mock` its own.
         if key == "providers" {
             for (id, provider) in value.as_object().cloned().unwrap_or_default() {
+                if id == "mock" {
+                    for (model, info) in provider["models"].as_object().cloned().unwrap_or_default() {
+                        config["providers"]["mock"]["models"][model] = info;
+                    }
+                    continue;
+                }
                 config["providers"][id] = provider;
             }
             continue;
@@ -244,6 +255,26 @@ fn kv_key(plugin: &str, key: &str) -> String {
     format!("{}{key}", oc_plugin::storage::namespace(plugin))
 }
 
+/// A `model.resolve` hook that moves the session's own requests to another model leaves its title alone: a session that
+/// has selected no model is titled with the one it would use, not with the one its first step was moved to.
+#[tokio::test]
+async fn a_title_keeps_its_model_when_a_plugin_moves_the_session_to_another() {
+    require_bun!();
+    let models = json!({ "mock": { "models": { "m2": { "name": "Mock Two", "limit": { "context": 100000, "output": 4096 } } } } });
+    let s = setup_with(json!([fixture("resolve-plugin")]), vec![Turn::Text("Resolved answer.")], json!({ "providers": models })).await;
+    let created = s.h.post("/api/session", json!({ "location": { "directory": s.h.dir() } })).await.json();
+    let session = created["data"]["id"].as_str().unwrap().to_string();
+    s.run(&session, "hello").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while s.mock.titles.lock().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "no title request");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(s.mock.bodies.lock()[0]["model"], "m2");
+    assert_eq!(s.mock.titles.lock()[0]["model"], "m1");
+    s.shutdown().await;
+}
+
 #[tokio::test]
 async fn plugin_tool_offered_and_runs_with_before_hook() {
     require_bun!();
@@ -258,7 +289,7 @@ async fn plugin_tool_offered_and_runs_with_before_hook() {
     let list = s.h.get("/api/plugin").await.json();
     let ids: Vec<&str> = list["data"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
     let at = ids.iter().position(|i| *i == "fixture.promise").expect("plugin listed");
-    assert_eq!(ids[at - 1], "opencode.warming");
+    assert_eq!(ids[at - 1], "opencode.mcp.skill");
     assert_eq!(ids[at + 1], "opencode.config.instruction");
     assert_eq!(list["data"][at]["source"]["type"], "local");
     assert!(list["data"][at]["source"]["path"].as_str().unwrap().starts_with(&fixture("promise-plugin")));
@@ -686,7 +717,7 @@ async fn no_sidecar_without_plugins() {
     assert!(!s.h.app.plugins.host().is_some_and(|h| h.is_running()));
     let list = s.h.get("/api/plugin").await.json();
     let ids: Vec<&str> = list["data"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(ids.len(), 115); // 2.6.4 adds the second context-caps plugin, Persistent reminders, the Kimi prompt, Perplexity web search, Kong, gateway discovery, the cross-session tools, `wait`, Portkey and Bifrost; 2.6.7 removes `wait` and the environment secrets; 2.7.0 removes the `webfetch` tool and adds `handoff`.
+    assert_eq!(ids.len(), 114); // 2.6.4 adds the second context-caps plugin, Persistent reminders, the Kimi prompt, Perplexity web search, Kong, gateway discovery, the cross-session tools, `wait`, Portkey and Bifrost; 2.6.7 removes `wait` and the environment secrets; 2.7.0 removes the `webfetch` tool and the Arcee prompt and adds `handoff`.
     assert!(!ids.contains(&"opencode.browser"));
     // The browser deny is gone with its plugin.
     let agents = s.h.get("/api/agent").await.json();
@@ -1868,5 +1899,375 @@ async fn http_request_hook_answers_without_sending() {
     assert!(s.mock.bodies.lock().iter().all(|b| !b.to_string().contains("answer locally")), "the provider was called");
     let response = s.h.app.db.kv_get(&kv_key("fixture.v245", "response")).unwrap().expect("http.response ran");
     assert_eq!(response["status"], 200);
+    s.shutdown().await;
+}
+
+/// A plugin that calls its host's methods through an RPC ([`probe`]) at the location, and a second location whose
+/// plugin registers one of everything.
+async fn two_locations() -> (Setup, String) {
+    let s = setup(json!([fixture("host-probe")]), vec![]).await;
+    let other = oc_util::fs::canonicalize(s.h.root.path()).unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("opencode.json"), json!({ "plugins": [fixture("other-location")], "permissions": [{ "action": "probe", "resource": "*", "effect": "ask" }] }).to_string()).unwrap();
+    (s, other.display().to_string())
+}
+
+/// Boots the second location and waits for its plugins.
+async fn activate(s: &Setup, other: &str) {
+    assert_eq!(s.h.get(&format!("/api/agent?location%5Bdirectory%5D={}", enc(other))).await.status, 200);
+    s.h.app.plugins.await_activation(other).await;
+}
+
+/// `ctx.<path>(input)` of the probe plugin: `{ value }` or `{ error }`.
+async fn probe(s: &Setup, path: &str, input: Value) -> Value {
+    let r = s.h.post("/api/rpc/fixture.probe/call", json!({ "input": { "path": path, "input": input } })).await;
+    assert_eq!(r.status, 200, "{path}: {:?}", String::from_utf8_lossy(&r.body));
+    r.json()["output"].clone()
+}
+
+/// host-location.test.ts (2.7.0, #76286) "reads from the requested location": every list and get of a plugin's context
+/// answers from the location its input names, and from the plugin's own without one.
+#[tokio::test]
+async fn plugin_host_methods_read_from_the_requested_location() {
+    require_bun!();
+    let (s, other) = two_locations().await;
+    activate(&s, &other).await;
+    let reads = [
+        ("agent.list", json!({}), "other-agent"),
+        ("agent.get", json!({ "agentID": "other-agent" }), "other-agent"),
+        ("command.list", json!({}), "other-command"),
+        ("integration.list", json!({}), "other-integration"),
+        ("integration.get", json!({ "integrationID": "other-integration" }), "other-integration"),
+        ("mcp.list", json!({}), ""),
+        ("model.list", json!({}), "other-model"),
+        ("model.default", json!({}), "other-model"),
+        ("plugin.list", json!({}), "fixture.other"),
+        ("provider.list", json!({}), "other-provider"),
+        ("provider.get", json!({ "providerID": "other-provider" }), "other-provider"),
+        ("reference.list", json!({}), "other-reference"),
+        ("skill.list", json!({}), "other-skill"),
+        ("vcs.get", json!({}), "other-branch"),
+        ("vcs.base", json!({}), "other-base"),
+        ("vcs.branch.list", json!({}), "other-branch"),
+        ("vcs.status", json!({}), "other-file"),
+        ("vcs.diff", json!({ "mode": "working" }), "other-file"),
+        ("websearch.providers", json!({}), "other-search"),
+        ("websearch.query", json!({ "query": "q", "providerID": "other-search" }), "other-result"),
+    ];
+    for (path, input, includes) in reads {
+        let mut asked = input.clone();
+        asked["location"] = json!({ "directory": other });
+        let result = probe(&s, path, asked).await;
+        assert_eq!(result["value"]["location"]["directory"], json!(other), "{path}: {result}");
+        assert!(result["value"]["data"].to_string().contains(includes), "{path}: {result}");
+        // Without a location the read stays in the plugin's own, where none of these exist.
+        let own = probe(&s, path, input).await;
+        if own.get("error").is_some() {
+            continue;
+        }
+        assert_eq!(own["value"]["location"]["directory"], json!(s.h.dir()), "{path}: {own}");
+        assert!(includes.is_empty() || !own["value"]["data"].to_string().contains(includes), "{path}: {own}");
+    }
+    s.shutdown().await;
+}
+
+/// host-location.test.ts (2.7.0, #76286) "connects integrations in the requested location".
+#[tokio::test]
+async fn plugins_connect_integrations_in_the_requested_location() {
+    require_bun!();
+    let (s, other) = two_locations().await;
+    activate(&s, &other).await;
+    let input = |extra: Value| {
+        let mut input = json!({ "location": { "directory": other }, "integrationID": "other-integration" });
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        input
+    };
+    let connections = async || {
+        let got = probe(&s, "integration.get", input(json!({}))).await;
+        got["value"]["data"]["connections"].as_array().cloned().unwrap_or_else(|| panic!("{got}")).len()
+    };
+    let connected = probe(&s, "integration.connect.key", input(json!({ "key": "secret" }))).await;
+    assert_eq!(connected, json!({ "value": null }));
+    assert_eq!(connections().await, 1);
+
+    let connect = async || {
+        let attempt = probe(&s, "integration.oauth.connect", input(json!({ "methodID": "other-method" }))).await;
+        attempt["value"]["data"]["attemptID"].as_str().unwrap_or_else(|| panic!("{attempt}")).to_string()
+    };
+    let cancelled = connect().await;
+    let status = async |attempt: &str| probe(&s, "integration.oauth.status", input(json!({ "attemptID": attempt }))).await;
+    assert_eq!(status(&cancelled).await["value"]["data"]["status"], "pending");
+    let elsewhere = probe(&s, "integration.oauth.status", json!({ "integrationID": "other-integration", "attemptID": cancelled })).await;
+    assert!(elsewhere.get("error").is_some(), "{elsewhere}");
+    assert_eq!(probe(&s, "integration.oauth.cancel", input(json!({ "attemptID": cancelled }))).await, json!({ "value": null }));
+    assert!(status(&cancelled).await.get("error").is_some());
+
+    // plugin.test.ts (2.7.0): a code the plugin's callback rejects fails the attempt.
+    let rejected = connect().await;
+    probe(&s, "integration.oauth.complete", input(json!({ "attemptID": rejected, "code": "bad" }))).await;
+    assert_eq!(status(&rejected).await["value"]["data"]["status"], "failed");
+    assert_eq!(connections().await, 1);
+
+    let completed = connect().await;
+    let done = probe(&s, "integration.oauth.complete", input(json!({ "attemptID": completed, "code": "code" }))).await;
+    assert_eq!(done, json!({ "value": null }));
+    assert_eq!(status(&completed).await["value"]["data"]["status"], "complete");
+    assert_eq!(connections().await, 2);
+    s.shutdown().await;
+}
+
+/// permission-location.test.ts (2.7.0, #76421) and session-form.test.ts (#76420, #68535): a plugin reads and answers
+/// the pending permissions and forms of a session in another location, listing them never boots that location, and
+/// `form.created` carries it.
+#[tokio::test]
+async fn plugins_read_permissions_and_forms_where_the_session_lives() {
+    require_bun!();
+    let (s, other) = two_locations().await;
+    let created = probe(&s, "session.create", json!({ "title": "Other location", "location": { "directory": other } })).await;
+    let session = created["value"]["id"].as_str().unwrap_or_else(|| panic!("{created}")).to_string();
+    let loaded = async || {
+        let list = s.h.get("/api/debug/location").await.json();
+        list.to_string().contains(&json!(other).to_string())
+    };
+    assert!(!loaded().await);
+    assert_eq!(probe(&s, "permission.list", json!({ "sessionID": session })).await, json!({ "value": [] }));
+    assert_eq!(probe(&s, "session.form.list", json!({ "sessionID": session })).await, json!({ "value": [] }));
+    assert!(!loaded().await, "listing booted the location");
+
+    let asked = s.h.post(&format!("/api/session/{session}/permission"), json!({ "action": "probe", "resources": ["x"] })).await;
+    assert_eq!(asked.status, 200, "{:?}", String::from_utf8_lossy(&asked.body));
+    let asked = asked.json()["data"].clone();
+    assert_eq!(asked["effect"], "ask", "{asked}");
+    let request = asked["id"].as_str().unwrap().to_string();
+    assert!(loaded().await);
+    let listed = probe(&s, "permission.list", json!({ "sessionID": session })).await;
+    assert_eq!(listed["value"][0]["id"], json!(request), "{listed}");
+    let key = json!({ "sessionID": session, "requestID": request });
+    assert_eq!(probe(&s, "permission.get", key.clone()).await["value"]["sessionID"], json!(session));
+    let mut reply = key.clone();
+    reply["decision"] = json!("once");
+    assert_eq!(probe(&s, "permission.reply", reply).await, json!({ "value": null }));
+    assert_eq!(probe(&s, "permission.list", json!({ "sessionID": session })).await, json!({ "value": [] }));
+
+    // A form of a session in the plugin's own location: its event names the location.
+    let own = s.h.session().await;
+    let form = json!({ "sessionID": own, "title": "Pick", "fields": [{ "key": "a", "type": "string" }] });
+    let created = probe(&s, "session.form.create", form).await;
+    assert_eq!(created["value"]["sessionID"], json!(own), "{created}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let at = loop {
+        if let Some(at) = s.h.app.db.kv_get(&kv_key("fixture.probe", "form.created")).unwrap() {
+            break at;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no form.created");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(at["directory"], json!(s.h.dir()));
+    s.shutdown().await;
+}
+
+fn greeter(command: &str) -> String {
+    format!("export default {{ id: \"greeter\", async setup(ctx) {{ await ctx.command.transform((editor) => editor.add({{ name: {command:?}, execute: async () => {{}} }})) }} }}\n")
+}
+
+impl Setup {
+    /// Waits until the location has the command `name`, and returns all command names.
+    async fn command(&self, name: &str) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let list = self.h.get("/api/command").await.json();
+            let names: Vec<String> = list["data"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
+            if names.iter().any(|n| n == name) {
+                return names;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no command {name}: {names:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The inventory entries that are not built in.
+    async fn external_plugins(&self) -> Vec<Value> {
+        let list = self.h.get("/api/plugin").await.json();
+        list["data"].as_array().unwrap().iter().filter(|p| p["source"]["type"] != "builtin").cloned().collect()
+    }
+}
+
+/// supervisor-reload.test.ts (2.7.0, #76155, #76149) "reloads a discovered plugin when its directory symlink is
+/// retargeted", and module.test.ts "watches and reloads a symlinked plugin when its target is replaced or retargeted":
+/// what a linked plugin folder or file leads to reloads, whatever its modification time, and so does pointing the link
+/// elsewhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_plugins_reload_when_the_link_or_its_target_changes() {
+    require_bun!();
+    if oc_config::discovery::filewatcher_disabled() {
+        eprintln!("skipping: file watching is disabled");
+        return;
+    }
+    use std::os::unix::fs::symlink;
+    let store = tempfile::tempdir().unwrap();
+    let store = oc_util::fs::canonicalize(store.path()).unwrap();
+    // As in a Nix store, every file has the same time, so a reload cannot rely on a newer one.
+    let write = |path: PathBuf, command: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, greeter(command)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+    };
+    write(store.join("v1/index.js"), "greet-v1");
+    write(store.join("v2/index.js"), "greet-v2");
+    let s = setup(json!([]), vec![]).await;
+    let plugins = s.h.cwd.join(".opencode/plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let link = plugins.join("greeter");
+    symlink(store.join("v1"), &link).unwrap();
+    let source = json!([{ "type": "local", "path": link }]);
+    s.command("greet-v1").await;
+    assert_eq!(s.external_plugins().await.iter().map(|p| p["source"].clone()).collect::<Vec<_>>(), *source.as_array().unwrap());
+    let point = |target: PathBuf| {
+        std::fs::remove_file(&link).unwrap();
+        symlink(target, &link).unwrap();
+    };
+    for (version, other) in [("v2", "v1"), ("v1", "v2")] {
+        point(store.join(version));
+        let names = s.command(&format!("greet-{version}")).await;
+        assert!(!names.contains(&format!("greet-{other}")), "{names:?}");
+        let plugins = s.external_plugins().await;
+        assert_eq!(plugins.len(), 1, "{plugins:?}");
+        assert_eq!(plugins[0]["state"]["status"], "active", "{plugins:?}");
+        assert_eq!(plugins[0]["source"], source[0]);
+    }
+    // The link's target is replaced, as `git pull` or an editor does.
+    let replace = |path: PathBuf, command: &str| {
+        let next = path.with_extension("next");
+        write(next.clone(), command);
+        std::fs::rename(next, path).unwrap();
+    };
+    replace(store.join("v1/index.js"), "greet-v1-edited");
+    s.command("greet-v1-edited").await;
+
+    // A link to a source file.
+    std::fs::remove_file(&link).unwrap();
+    write(store.join("one.js"), "file-one");
+    write(store.join("two.js"), "file-two");
+    let file = plugins.join("greeter.js");
+    symlink(store.join("one.js"), &file).unwrap();
+    let names = s.command("file-one").await;
+    assert!(!names.contains(&"greet-v1-edited".to_string()), "{names:?}");
+    replace(store.join("one.js"), "file-one-edited");
+    s.command("file-one-edited").await;
+    std::fs::remove_file(&file).unwrap();
+    symlink(store.join("two.js"), &file).unwrap();
+    s.command("file-two").await;
+    s.shutdown().await;
+}
+
+/// supervisor-reload.test.ts (2.7.0): "warns and ignores a local plugin whose server entrypoint resolves outside its
+/// directory" (#76149) and "ignores standalone local contract 2.x native TUI plugin directories without listing or
+/// failing them" (#74971); one that gets a server part later is loaded then.
+#[tokio::test]
+async fn plugin_folders_that_are_not_the_servers_are_not_listed() {
+    require_bun!();
+    let native = tempfile::tempdir().unwrap();
+    let native = oc_util::fs::canonicalize(native.path()).unwrap().join("native-configured");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::write(native.join("plugin.toml"), "id = \"native.configured\"\ncontract = \"2.0\"\n").unwrap();
+    std::fs::write(native.join("init.ts"), "export default {}\n").unwrap();
+    let s = setup(json!([native.display().to_string(), fixture("tui-only")]), vec![]).await;
+    assert_eq!(s.external_plugins().await, Vec::<Value>::new());
+    if oc_config::discovery::filewatcher_disabled() {
+        return s.shutdown().await;
+    }
+    let discovered = s.h.cwd.join(".opencode/plugins/native-discovered");
+    std::fs::create_dir_all(&discovered).unwrap();
+    std::fs::write(discovered.join("plugin.toml"), "id = \"native.discovered\"\ncontract = \"2.0\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        let outside = native.parent().unwrap().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("index.js"), greeter("escaped-greet")).unwrap();
+        let escaped = s.h.cwd.join(".opencode/plugins/escaped");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::write(escaped.join("package.json"), r#"{ "name": "escaped-plugin", "type": "module", "exports": { ".": "./sub/index.js" } }"#).unwrap();
+        std::os::unix::fs::symlink(&outside, escaped.join("sub")).unwrap();
+    }
+    std::fs::write(s.h.cwd.join(".opencode/plugins/after.js"), greeter("after")).unwrap();
+    let names = s.command("after").await;
+    assert!(!names.contains(&"escaped-greet".to_string()), "{names:?}");
+    let listed: Vec<Value> = s.external_plugins().await.into_iter().map(|p| p["source"]["path"].clone()).collect();
+    assert_eq!(listed, [json!(s.h.cwd.join(".opencode/plugins/after.js"))]);
+    s.shutdown().await;
+}
+
+/// supervisor.test.ts (2.7.0, #76371) "runs plugin skill transforms after disk and MCP skills and before policy": a
+/// plugin sees and changes the skills on disk, a disk skill named `browser` keeps its place before the built-in one, and
+/// the policy has the last word.
+#[tokio::test]
+async fn plugin_skill_transforms_run_after_disk_skills_and_before_policy() {
+    require_bun!();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = oc_util::fs::canonicalize(dir.path()).unwrap().join("skill-scope");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("index.ts"),
+        r##"export default {
+  id: "skill-scope",
+  async setup(ctx) {
+    await ctx.skill.transform((editor) => {
+      editor.update("disk-skill", (skill) => { skill.autoinvoke = false })
+      editor.update("compat-skill", (skill) => { skill.autoinvoke = false })
+      editor.add({ id: "denied-skill", name: "Denied", description: "Blocked by policy", path: "skill://denied-skill/SKILL.md", content: "denied" })
+      editor.add({ id: "seen", name: "Seen", path: "skill://seen/SKILL.md", content: editor.list().map((skill) => skill.id).join(" ") })
+    })
+  },
+}
+"##,
+    )
+    .unwrap();
+    let policies = json!({ "policies": [{ "action": "skill.use", "resource": "denied-skill", "effect": "deny" }] });
+    let s = setup_with(json!([]), vec![], policies.clone()).await;
+    let skill = |path: &str, name: &str, description: &str| {
+        let file = s.h.cwd.join(path).join("SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("---\nname: {name}\ndescription: {description}\n---\n# {name}\n")).unwrap();
+    };
+    skill(".opencode/skills/disk-skill", "disk-skill", "From .opencode");
+    skill(".opencode/skills/browser", "browser", "Custom browser");
+    skill(".agents/skills/compat-skill", "compat-skill", "From .agents");
+    let config = std::fs::read_to_string(s.h.cwd.join("opencode.json")).unwrap();
+    let mut config: Value = serde_json::from_str(&config).unwrap();
+    config["plugins"] = json!([plugin.display().to_string()]);
+    std::fs::write(s.h.cwd.join("opencode.json"), config.to_string()).unwrap();
+    assert_eq!(s.h.req("DELETE", "/api/debug/location", None).await.status, 204);
+    s.h.get("/api/location").await;
+    s.h.app.plugins.await_activation(&s.h.dir()).await;
+
+    let skills = s.h.get("/api/skill").await.json()["data"].as_array().unwrap().clone();
+    let ids: Vec<&str> = skills.iter().map(|k| k["id"].as_str().unwrap()).collect();
+    let get = |id: &str| skills.iter().find(|k| k["id"] == id).cloned().unwrap_or(Value::Null);
+    assert_eq!(get("disk-skill")["autoinvoke"], json!(false), "{ids:?}");
+    assert_eq!(get("compat-skill")["autoinvoke"], json!(false), "{ids:?}");
+    assert_eq!(get("browser")["description"], "Custom browser");
+    assert_eq!(get("denied-skill"), Value::Null);
+    let seen = get("seen")["content"].as_str().unwrap().to_string();
+    let at = |id: &str| seen.split(' ').position(|k| k == id).unwrap_or_else(|| panic!("{id} in {seen}"));
+    assert!(at("opencode") < at("compat-skill") && at("compat-skill") < at("disk-skill") && at("disk-skill") < at("denied-skill"), "{seen}");
+
+    let list = s.h.get("/api/plugin").await.json();
+    let order: Vec<String> = list["data"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+    let index = |id: &str| order.iter().position(|p| p == id).unwrap_or_else(|| panic!("{id} in {order:?}"));
+    let expected = [
+        "opencode.skill",
+        "opencode.config.compatibility",
+        "opencode.config.skill",
+        "opencode.mcp.skill",
+        "skill-scope",
+        "opencode.config.agent",
+        "opencode.browser",
+        "opencode.config.policy",
+    ];
+    assert!(expected.windows(2).all(|pair| index(pair[0]) < index(pair[1])), "{order:?}");
     s.shutdown().await;
 }

@@ -415,12 +415,14 @@ pub async fn resolve(plugins: &crate::plugins::Plugins, location: &crate::locati
         return Ok(Some(known.clone()));
     }
     let Some(mcp) = active(plugins, &location.key) else { return Ok(None) };
-    let taken = |id: &str| listed.iter().any(|s| s.origin.is_none() && s.id == id);
+    // A plugin's skill under a registered MCP skill's ID came after it, so it took nothing from it.
+    let taken = |id: &str| !mcp.has(id) && listed.iter().any(|s| s.origin.is_none() && s.id == id);
     let Some(found) = mcp.resolve(id, &taken).await? else { return Ok(None) };
     if !crate::policy::skill_allowed(&plugins.policies(location), &found) {
         return Ok(None);
     }
-    Ok(mcp.skill(&found))
+    // As listed: plugins may have changed or removed it (2.7.0, #76371).
+    Ok(plugins.skill_at(&location.key, &found).await)
 }
 
 /// `Skill.instructions` of a listed skill: an MCP skill's SKILL.md is read on first use.
@@ -434,7 +436,10 @@ pub async fn skill_instructions(key: &str, skill: &Skill) -> Result<String, Load
 
 /// `Skill.read` of a listed skill: `SKILL.md` is the body without frontmatter, an MCP skill's files are read on demand.
 pub async fn read(key: &str, skill: &Skill, file: &str) -> Result<Vec<u8>, ReadError> {
-    if let (Some(_), Some(mcp)) = (&skill.origin, get(key)) {
+    // Content a plugin set on the skill wins over what its server serves.
+    if let (Some(_), Some(mcp)) = (&skill.origin, get(key))
+        && (file != MANIFEST || skill.content.is_empty())
+    {
         return mcp.read_file(&skill.id, file).await;
     }
     if file == MANIFEST {

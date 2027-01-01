@@ -472,6 +472,13 @@ fn js_trim(s: &str) -> &str {
     s.trim_matches(|c: char| (c as u32) < 0x10000 && oc_codemode::number::is_js_whitespace(c as u16))
 }
 
+/// `invalidTime(raw)`.
+fn invalid_time(raw: &str) -> String {
+    format!(
+        "Invalid time: {raw}. Use \"in 10 minutes\", an ISO 8601 timestamp with offset (2026-10-27T14:00:00Z), or a wall-clock time (2026-10-27T09:00)."
+    )
+}
+
 /// `parseTime(raw, zone, now)`: `"in 10 minutes"`, an instant with an offset, or a wall-clock time in `zone`.
 pub fn parse_time(raw: &str, zone: &Zone, now: i64) -> Option<i64> {
     let input = js_trim(raw);
@@ -1935,7 +1942,7 @@ impl Automations {
             "at" => {
                 let input = s("at");
                 let Some(at) = parse_time(&input, zone, now) else {
-                    return Err(AutomationError::Invalid(format!("Invalid time: {input}")));
+                    return Err(AutomationError::Invalid(invalid_time(&input)));
                 };
                 if at <= now {
                     return Err(AutomationError::Invalid(format!("Time is in the past: {input}")));
@@ -2113,7 +2120,7 @@ impl Automations {
         let expires_at = match &input.expires {
             Expires::Keep => previous.and_then(|p| p.expires_at),
             Expires::Remove => None,
-            Expires::Set(expires) => Some(parse_time(expires, &zone, now).ok_or_else(|| AutomationError::Invalid(format!("Invalid time: {expires}")))?),
+            Expires::Set(expires) => Some(parse_time(expires, &zone, now).ok_or_else(|| AutomationError::Invalid(invalid_time(expires)))?),
         };
         if lifecycle::expires_first(previous, &plan, expires_at, &input.expires, now) {
             return Err(AutomationError::Invalid("The automation expires before it first runs".into()));

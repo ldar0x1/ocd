@@ -9,11 +9,16 @@ const { Artifact } = await import(`${root}/packages/core/src/artifact.ts`)
 const runtime = await import(`${root}/packages/core/src/tool/runtime.ts`)
 const { Schema } = await import(`${root}/packages/core/node_modules/effect/dist/index.js`)
 
+// `PublishToolOutput`, which artifact.ts keeps to itself (2.7.0).
+const PublishOutput = Schema.Struct({
+  ...Artifact.Info.fields,
+  url: Schema.String.annotate({ description: "Link the artifact in your reply as [title](url)." }),
+})
 const DeleteOutput = Schema.Struct({ id: Artifact.ID, deleted: Schema.Boolean })
 const definitions = [
-  ["artifact_create", tools.CreateToolInput, Artifact.Info],
+  ["artifact_create", tools.CreateToolInput, PublishOutput],
   ["artifact_read", tools.ReadToolInput, Artifact.Content],
-  ["artifact_update", tools.UpdateToolInput, Artifact.Info],
+  ["artifact_update", tools.UpdateToolInput, PublishOutput],
   ["artifact_delete", tools.DeleteToolInput, DeleteOutput],
 ].map(([name, input, output]) => {
   const definition = runtime.definition({

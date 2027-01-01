@@ -53,6 +53,7 @@ impl Setup {
             ..Default::default()
         };
         let server = oc_server::serve(h.engine.clone() as std::sync::Arc<dyn oc_server::Backend>, opts).await.unwrap();
+        h.boot().await;
         let session = h.session().await;
         Setup { h, server, session }
     }

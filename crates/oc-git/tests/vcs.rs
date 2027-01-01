@@ -408,3 +408,25 @@ async fn respects_the_repositorys_symlink_setting() {
     assert!(vcs.status().await.is_empty());
     assert!(vcs.diff(Mode::Working, &DiffOptions::default()).await.unwrap().is_empty());
 }
+
+/// vcs.test.ts (2.7.0) "keeps default patch path prefixes when Git config changes them".
+#[tokio::test]
+async fn keeps_default_patch_path_prefixes_when_git_config_changes_them() {
+    let root = tmp();
+    let project = real(root.path()).join("prefixes");
+    init_repo(&project);
+    write(project.join("keep.txt"), "one\ntwo\n");
+    commit_all(&project, "initial");
+    let config = project.join(".git").join("config");
+    append(&config, "[diff]\n\tmnemonicPrefix = true\n");
+    write(project.join("keep.txt"), "one\nthree\n");
+    write(project.join("new.txt"), "hello\n");
+    let vcs = GitVcs::new(&project, &project);
+    let diff = vcs.diff(Mode::Working, &DiffOptions::default()).await.unwrap();
+    assert_eq!(diff.iter().map(|d| d.file.as_str()).collect::<Vec<_>>(), ["keep.txt", "new.txt"]);
+    assert!(diff[0].patch.contains("--- a/keep.txt\n+++ b/keep.txt\n"), "{}", diff[0].patch);
+    assert!(diff[1].patch.contains("+++ b/new.txt\n"), "{}", diff[1].patch);
+    append(&config, "[diff]\n\tmnemonicPrefix = false\n\tnoprefix = true\n");
+    let plain = vcs.diff(Mode::Working, &DiffOptions::default()).await.unwrap();
+    assert!(plain[0].patch.contains("--- a/keep.txt\n+++ b/keep.txt\n"), "{}", plain[0].patch);
+}

@@ -73,6 +73,7 @@ fn allows() -> Value {
 #[tokio::test]
 async fn attachments_grant_the_browser_and_end_on_replacement_detach_and_deletion() {
     let h = harness();
+    h.boot().await;
     let session = h.session().await;
     let agents = h.get(&format!("/api/agent?directory={}", enc(&h.dir()))).await.json();
     let build = agents["data"].as_array().unwrap().iter().find(|a| a["id"] == "build").unwrap().clone();
@@ -251,6 +252,7 @@ async fn run_with(h: &Harness, session: &str, code: &str, host: Arc<Host>) -> Va
 async fn codemode_tools_round_trip_through_the_desktop() {
     let h = harness();
     std::fs::write(h.cwd.join("upload.txt"), "hello").unwrap();
+    h.boot().await;
     let session = h.session().await;
     let commands = desktop(&h, &session, "c1");
     let _attached = attach(&h, &session, "c1").await;
@@ -314,6 +316,7 @@ async fn codemode_tools_round_trip_through_the_desktop() {
 #[tokio::test]
 async fn the_grant_keeps_one_set_of_allows_and_a_booting_location_has_no_browser_rpc_yet() {
     let h = harness();
+    h.boot().await;
     let session = h.session().await;
     // The session already allows the browser: attaching writes nothing, and detaching removes every allow.
     let patched = h.req("PATCH", &format!("/api/session/{session}"), Some(json!({ "permissions": allows() }))).await;
@@ -350,6 +353,7 @@ async fn the_grant_keeps_one_set_of_allows_and_a_booting_location_has_no_browser
 async fn requests_time_out_with_a_cancel_and_fail_when_the_desktop_leaves() {
     let h = harness();
     h.app.plugins.browsers.set_timeout(Duration::from_millis(300));
+    h.boot().await;
     let session = h.session().await;
     let _commands = desktop(&h, &session, "c1");
     let attached = attach(&h, &session, "c1").await;
@@ -419,6 +423,7 @@ async fn the_file_route_checks_its_operation_preview_and_the_workspace_before_an
     std::fs::write(h.cwd.parent().unwrap().join("beside.html"), "<p>beside</p>").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, h.cwd.join("escape")).unwrap();
+    h.boot().await;
     let session = h.session().await;
     let commands = desktop(&h, &session, "c1");
     let _attached = attach(&h, &session, "c1").await;
@@ -502,6 +507,7 @@ async fn a_configured_deny_refuses_the_call_before_it_reveals_anything() {
         ("tabs.open", "[browser.denied] browser.tabs.open is denied"),
         ("*", "[browser.denied] Browser tools are denied for this agent by configuration"),
     ] {
+        h.boot().await;
         let session = h.session().await;
         let rules = json!([{ "action": "browser", "resource": rule, "effect": "deny" }]);
         assert_eq!(h.req("PATCH", &format!("/api/session/{session}"), Some(json!({ "permissions": rules }))).await.status, 204);
@@ -523,6 +529,7 @@ async fn a_configured_deny_refuses_the_call_before_it_reveals_anything() {
 async fn the_evaluate_hook_applies_the_sessions_rules_over_the_grant() {
     use oc_core::permission::AssertInput;
     let h = harness();
+    h.boot().await;
     let session = h.session().await;
     let rules = json!([{ "action": "browser", "resource": "*", "effect": "ask" }, { "action": "browser", "resource": "evaluate", "effect": "deny" }]);
     assert_eq!(h.req("PATCH", &format!("/api/session/{session}"), Some(json!({ "permissions": rules }))).await.status, 204);
@@ -552,6 +559,7 @@ async fn the_evaluate_hook_applies_the_sessions_rules_over_the_grant() {
 #[tokio::test]
 async fn grants_record_their_owner_and_stale_ones_are_revoked() {
     let h = harness();
+    h.boot().await;
     let session = h.session().await;
     let hex: String = "opencode.browser".encode_utf16().map(|u| format!("{u:04x}")).collect();
     let key = |session: &str| format!("plugin:{hex}:grant:{session}");
@@ -617,6 +625,7 @@ async fn grants_record_their_owner_and_stale_ones_are_revoked() {
 #[tokio::test]
 async fn waits_pause_report_unmet_conditions_and_poll_for_elements() {
     let h = harness();
+    h.boot().await;
     let session = h.session().await;
     let commands = desktop(&h, &session, "c1");
     let _attached = attach(&h, &session, "c1").await;
@@ -652,6 +661,7 @@ async fn waits_pause_report_unmet_conditions_and_poll_for_elements() {
 #[tokio::test]
 async fn tunnels_relay_loopback_bytes_until_the_attachment_ends() {
     let h = harness();
+    h.boot().await;
     let session = h.session().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -712,6 +722,7 @@ async fn tunnels_relay_loopback_bytes_until_the_attachment_ends() {
 #[tokio::test]
 async fn the_stream_tunnel_is_disabled_without_its_flag() {
     let h = harness();
+    h.boot().await;
     let session = h.session().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -58,7 +58,8 @@
      "type": "string"
     },
     "url": {
-     "type": "string"
+     "type": "string",
+     "description": "Link the artifact in your reply as [title](url)."
     },
     "visibility": {
      "type": "string",
@@ -254,7 +255,8 @@
      "type": "string"
     },
     "url": {
-     "type": "string"
+     "type": "string",
+     "description": "Link the artifact in your reply as [title](url)."
     },
     "visibility": {
      "type": "string",

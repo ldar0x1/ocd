@@ -65,6 +65,8 @@ struct Prepared {
     op: Op,
     target: Target,
     content: String,
+    /// An `Add File` over an existing file, which its approval and the result show as modified (2.7.0, #68594).
+    existed: bool,
     before: String,
     after: String,
     move_target: Option<Target>,
@@ -173,9 +175,9 @@ pub fn trim_diff(diff: &str) -> String {
 fn patch_file(change: &Prepared, after: Option<&str>) -> FileDiff {
     let resource = change.move_target.as_ref().map(|t| t.resource.clone()).unwrap_or_else(|| change.target.resource.clone());
     let status = match change.op {
-        Op::Add => "added",
+        Op::Add if !change.existed => "added",
         Op::Delete => "deleted",
-        Op::Update => "modified",
+        Op::Add | Op::Update => "modified",
     };
     let diff = file_diff(&change.target.absolute.to_string_lossy(), &change.before, after.unwrap_or(&change.after), status);
     FileDiff { file: resource, patch: trim_diff(&diff.patch), ..diff }
@@ -214,9 +216,17 @@ impl PatchTool {
             match hunk {
                 Hunk::Add { contents, .. } => {
                     let content = contents.clone();
+                    let existing = match updates.get(&file).map(|(_, content)| content) {
+                        Some(previous) => previous.as_deref().map(|text| bom::split(text).text),
+                        None => match files.read_text(&target.absolute).await {
+                            Ok(text) => Some(text.text),
+                            Err(FileError::NotFound) => None,
+                            Err(e) => return Err(verification(format!("Failed to read {}: {}", target.resource, e.patch_message()))),
+                        },
+                    };
                     let after = bom::split(&content).text;
                     updates.insert(file, (target.clone(), Some(content.clone())));
-                    prepared.push(Prepared { op: Op::Add, target, content, before: String::new(), after, move_target: None });
+                    prepared.push(Prepared { op: Op::Add, target, content, existed: existing.is_some(), before: existing.unwrap_or_default(), after, move_target: None });
                 }
                 Hunk::Delete { .. } => {
                     let before = match updates.get(&file).map(|(_, content)| content) {
@@ -235,7 +245,7 @@ impl PatchTool {
                         }
                     };
                     updates.insert(file, (target.clone(), None));
-                    prepared.push(Prepared { op: Op::Delete, target, content: String::new(), before, after: String::new(), move_target: None });
+                    prepared.push(Prepared { op: Op::Delete, target, content: String::new(), existed: true, before, after: String::new(), move_target: None });
                 }
                 Hunk::Update { path, move_path, chunks } => {
                     let original = match updates.get(&file).map(|(_, content)| content) {
@@ -275,7 +285,7 @@ impl PatchTool {
                             updates.insert(file, (target.clone(), Some(content.clone())));
                         }
                     }
-                    prepared.push(Prepared { op: Op::Update, target, content, before, after: update.content, move_target });
+                    prepared.push(Prepared { op: Op::Update, target, content, existed: true, before, after: update.content, move_target });
                 }
             }
         }

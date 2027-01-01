@@ -213,6 +213,11 @@ async fn registers_custom_providers_routes_overrides_and_runs_the_four_crud_tool
     ));
     assert!(description.contains("Other active providers (pass provider to override): local [static; local]."));
     assert!(description.contains("With it, only the assets folder is public"));
+    // artifact.test.ts (2.7.0, #76937): the return type tells the model to link what it published.
+    for (name, hinted) in [("artifact_create", true), ("artifact_update", true), ("artifact_read", false)] {
+        let schema = tool(name).definition(&Default::default()).output_schema.unwrap_or_default();
+        assert_eq!(schema.to_string().contains("Link the artifact in your reply as [title](url)."), hinted, "{name}: {schema}");
+    }
     let ctx = context(&h, &session, Arc::new(Recorder::default()));
     let created = tool("artifact_create")
         .execute(

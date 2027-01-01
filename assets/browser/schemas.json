@@ -7,7 +7,8 @@
     "type": "object",
     "propertyNames": {
      "type": "string"
-    }
+    },
+    "properties": {}
    },
    "outputSchema": {
     "type": "object",

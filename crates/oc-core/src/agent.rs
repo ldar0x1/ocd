@@ -1,5 +1,7 @@
 //! Agents (`core/src/agent.ts`, `core/src/plugin/agent.ts`, `core/src/plugin/plan.ts`).
 
+use std::collections::HashMap;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -97,6 +99,29 @@ impl Agent {
 pub struct Agents {
     pub items: IndexMap<String, Agent>,
     pub default: Option<String>,
+}
+
+/// The agents of every location in use (`Agent.Service` is a location's own), so that what a session may do comes from
+/// the config of the project it lives in, whatever other projects the server works in at the same time.
+#[derive(Debug, Clone, Default)]
+pub struct LocationAgents {
+    /// For a directory nothing was set for yet: never another location's, whose rules may allow what its don't.
+    builtin: Agents,
+    locations: HashMap<String, Agents>,
+}
+
+impl LocationAgents {
+    pub fn new(builtin: Agents) -> Self {
+        LocationAgents { builtin, locations: HashMap::new() }
+    }
+
+    pub fn set(&mut self, directory: &str, agents: Agents) {
+        self.locations.insert(crate::location::canonical_directory(directory), agents);
+    }
+
+    pub fn at(&self, directory: &str) -> &Agents {
+        self.locations.get(&crate::location::canonical_directory(directory)).unwrap_or(&self.builtin)
+    }
 }
 
 pub fn plan_dir(home: &std::path::Path) -> std::path::PathBuf {
@@ -229,6 +254,20 @@ pub fn plan_selected(home: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A location whose agents aren't loaded yet gets the built-in ones, not those another location loaded last.
+    #[test]
+    fn each_location_has_its_own_agents() {
+        let builtin = Agents::builtin(std::path::Path::new("/home/locations"));
+        let mut agents = LocationAgents::new(builtin.clone());
+        let with_default = |name: &str| Agents { default: Some(name.into()), ..builtin.clone() };
+        agents.set("/work/a", with_default("plan"));
+        agents.set("/work/b/", with_default("general"));
+        let default = |directory: &str| agents.at(directory).default.clone();
+        assert_eq!(default("/work/a/"), Some("plan".into()));
+        assert_eq!(default("/work/b"), Some("general".into()));
+        assert_eq!(default("/work/c"), builtin.default);
+    }
 
     /// plan.test.ts "gives the plan agent its own enter and leave texts without replacing its prompt" (2.4.3, #63669).
     #[test]

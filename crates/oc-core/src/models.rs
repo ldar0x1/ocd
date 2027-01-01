@@ -1466,8 +1466,23 @@ impl Models {
         kind: crate::plugin_request::Kind,
         agent: &str,
     ) -> anyhow::Result<ResolvedModel> {
-        let fallbacks = Fallbacks::of(&self.db, session_id);
-        let Some(r) = selected_model(catalog, session_model, config_model, &fallbacks) else {
+        self.resolve_with(key, catalog, session_id, session_model, config_model, &Fallbacks::of(&self.db, session_id), kind, agent).await
+    }
+
+    /// [`Models::resolve_for_session`] with what a session without a model of its own falls back on.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_with(
+        &self,
+        key: Option<&str>,
+        catalog: &Catalog,
+        session_id: &str,
+        session_model: Option<&ModelRef>,
+        config_model: Option<&ModelRef>,
+        fallbacks: &Fallbacks,
+        kind: crate::plugin_request::Kind,
+        agent: &str,
+    ) -> anyhow::Result<ResolvedModel> {
+        let Some(r) = selected_model(catalog, session_model, config_model, fallbacks) else {
             return Err(ModelError::NotSelected(session_id.into()).into());
         };
         if catalog.model(&r.provider_id, &r.id).is_none() {

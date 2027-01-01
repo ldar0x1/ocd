@@ -10,7 +10,6 @@ const ASTRA_6_3: &str = include_str!("../../../assets/prompt/system/gpt-astra-6.
 const GPT_6_2: &str = include_str!("../../../assets/prompt/system/gpt-6.2.txt");
 const META: &str = include_str!("../../../assets/prompt/system/meta.txt");
 const META_EMBER: &str = include_str!("../../../assets/prompt/system/meta-ember.txt");
-const TRINITY: &str = include_str!("../../../assets/prompt/system/trinity.txt");
 const ANTHROPIC: &str = include_str!("../../../assets/prompt/system/anthropic.txt");
 const KIMI: &str = include_str!("../../../assets/prompt/system/kimi.txt");
 
@@ -64,8 +63,12 @@ pub fn system_parts(agent_system: Option<&str>, tools: &[&str], model: &ModelIde
     [base, identity(model), baseline.to_string(), guidance].into_iter().filter(|p| !p.is_empty()).collect()
 }
 
-/// `IdentityPlugin.identity`.
+/// `IdentityPlugin.identity`; nothing for the local agent CLI's models (2.7.0), which write their own identity and would
+/// restart on a changed system prompt instead of switching models in place.
 fn identity(model: &ModelIdentity) -> String {
+    if model.provider_id == crate::claude_agent::PROVIDER_ID {
+        return String::new();
+    }
     identity_text(model.name, model.provider_id, model.id)
 }
 
@@ -144,10 +147,9 @@ fn combine(text: String, rendered: &str, mode: Mode) -> String {
 /// (Muse Ember's, #70347) goes after its opening line.
 fn family(mut base: String, tools: &[&str], model: &ModelIdentity) -> String {
     let id = model.id.to_lowercase();
-    let rules: [(Option<&str>, Mode); 6] = [
+    let rules: [(Option<&str>, Mode); 5] = [
         (openai_prompt(&id), Mode::Override),
         (id.contains("claude").then_some(ANTHROPIC), Mode::Append),
-        (id.contains("trinity").then_some(TRINITY), Mode::Override),
         (id.contains("muse-ember").then_some(META_EMBER), Mode::AfterFirstLine),
         (id.contains("muse").then_some(META), Mode::Append),
         (is_kimi(model).then_some(KIMI), Mode::Append),
@@ -971,12 +973,6 @@ mod tests {
         let with = render(SYSTEM, &["execute", "question"]);
         assert!(!with.contains("${OPENCODE_TOOL_GUIDANCE}"));
         assert!(!with.contains("`question` tool"));
-        // Trinity's prompt carries its own question line again and no tool guidance placeholder.
-        let m = ModelIdentity { id: "trinity", name: "trinity", provider_id: "test", family: None };
-        let trinity = system_parts(None, &["execute", "question", "edit"], &m, "");
-        assert!(trinity[0].contains("- When the user's request is vague, use the question tool to clarify before reading files or making changes.\n"));
-        assert!(!trinity[0].contains("${OPENCODE_TOOL_GUIDANCE}"));
-        assert!(!trinity[0].contains("Use the edit tool for targeted changes"));
     }
 
     #[test]
@@ -991,6 +987,15 @@ mod tests {
         let direct = system_parts(None, &["opencode_session_move", "shell"], &m, "");
         assert_eq!(direct[2], oc_tools::tools::opencode::SYSTEM_HINT_DIRECT);
         assert_eq!(system_parts(None, &["shell", "edit"], &m, "").len(), 2);
+    }
+
+    /// identity.ts (2.7.0): the local agent CLI writes its own model identity.
+    #[test]
+    fn leaves_the_local_agent_cli_to_its_own_identity() {
+        let model = |provider_id| ModelIdentity { id: "sonnet", name: "Sonnet", provider_id, family: None };
+        let parts = system_parts(None, &["shell"], &model(crate::claude_agent::PROVIDER_ID), "baseline");
+        assert_eq!(parts[1..], ["baseline"]);
+        assert!(system_parts(None, &["shell"], &model("anthropic"), "baseline")[1].starts_with("# Your Model"));
     }
 
     /// `generate` hooks on a request without history (`llm()`): the identity goes second, or alone, and the
@@ -1082,7 +1087,8 @@ mod tests {
             ("k3.1-pro", format!("{fallback}\n\n{}", render(KIMI, tools))),
             ("qwen/qwen3.8-27b-kimiko", fallback.clone()),
             ("orca/orcacyber-k3.1-pro", fallback.clone()),
-            ("trinity", render(TRINITY, tools)),
+            // 2.7.0 (#69238): Trinity's prompt is gone.
+            ("trinity", fallback.clone()),
             ("meta/muse-spark-1.1", format!("{fallback}\n\n{}", render(META, tools))),
             ("llama-3.3", fallback.clone()),
         ];

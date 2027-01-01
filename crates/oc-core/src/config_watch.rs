@@ -10,13 +10,23 @@ use notify::{RecursiveMode, Watcher};
 use oc_config::discovery::{Inputs, WatchTarget, DEBOUNCE_MS};
 use tokio::sync::mpsc;
 
+/// What the watches report.
+#[derive(Default)]
+struct Filter {
+    /// Each planned target with its real path.
+    targets: Vec<(WatchTarget, PathBuf)>,
+    /// The paths whose changes feed the config.
+    inputs: Inputs,
+    /// The `plugin` and `plugins` folders of the config directories.
+    plugins: Vec<PathBuf>,
+}
+
 /// A set of filesystem watches reconciled against `ConfigWatch.plan`.
 pub struct ConfigWatch {
     watcher: notify::RecommendedWatcher,
     /// key → target
     active: HashMap<String, WatchTarget>,
-    /// Each planned target with its real path, and the paths whose changes feed the config.
-    filter: Arc<parking_lot::RwLock<(Vec<(WatchTarget, PathBuf)>, Inputs)>>,
+    filter: Arc<parking_lot::RwLock<Filter>>,
     /// The identity a directory root had when it was watched, so a root deleted and created again is watched again
     /// (2.6.4, #72755).
     identities: HashMap<String, String>,
@@ -77,8 +87,13 @@ pub fn reports(target: &WatchTarget, path: &Path) -> bool {
 /// watches can report the canonical path even after the root was deleted, so a path under a target's real path
 /// counts as the same path under the target.
 pub fn reloads(targets: &[(WatchTarget, PathBuf)], inputs: &Inputs, path: &Path) -> bool {
+    reported(targets, path, |path| inputs.contains(path))
+}
+
+/// Whether a target reports a change at `path`, or at the path under the target it stands for, that `wanted` takes.
+fn reported(targets: &[(WatchTarget, PathBuf)], path: &Path, wanted: impl Fn(&Path) -> bool) -> bool {
     targets.iter().any(|(target, real)| {
-        if reports(target, path) && inputs.contains(path) {
+        if reports(target, path) && wanted(path) {
             return true;
         }
         if real == target.path() {
@@ -86,14 +101,15 @@ pub fn reloads(targets: &[(WatchTarget, PathBuf)], inputs: &Inputs, path: &Path)
         }
         let Ok(relative) = path.strip_prefix(real) else { return false };
         let translated = if relative.as_os_str().is_empty() { target.path().to_path_buf() } else { target.path().join(relative) };
-        reports(target, &translated) && inputs.contains(&translated)
+        reports(target, &translated) && wanted(&translated)
     })
 }
 
 impl ConfigWatch {
-    /// Start watching; every change to a config input sends `()` on `changes`.
-    pub fn new(changes: mpsc::UnboundedSender<()>) -> notify::Result<Self> {
-        let filter: Arc<parking_lot::RwLock<(Vec<(WatchTarget, PathBuf)>, Inputs)>> = Arc::default();
+    /// Start watching; every change to a config input sends `()` on `changes`, and every change at or under a config
+    /// directory's plugin folders (`ConfigEntryObserver.isDirectorySource`) on `plugins`.
+    pub fn new(changes: mpsc::UnboundedSender<()>, plugins: mpsc::UnboundedSender<()>) -> notify::Result<Self> {
+        let filter: Arc<parking_lot::RwLock<Filter>> = Arc::default();
         let reading = filter.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
@@ -101,8 +117,12 @@ impl ConfigWatch {
                 return;
             }
             let filter = reading.read();
-            if event.paths.iter().any(|p| reloads(&filter.0, &filter.1, p)) {
+            if event.paths.iter().any(|p| reloads(&filter.targets, &filter.inputs, p)) {
                 let _ = changes.send(());
+            }
+            let source = |path: &Path| filter.plugins.iter().any(|folder| path.starts_with(folder));
+            if event.paths.iter().any(|p| reported(&filter.targets, p, source)) {
+                let _ = plugins.send(());
             }
         })?;
         Ok(ConfigWatch { watcher, active: HashMap::new(), filter, identities: HashMap::new() })
@@ -153,7 +173,19 @@ impl ConfigWatch {
             let real = oc_util::fs::canonicalize(t.path()).unwrap_or_else(|_| t.path().to_path_buf());
             (t, real)
         });
-        *self.filter.write() = (targets.collect(), inputs);
+        let targets = targets.collect();
+        let mut filter = self.filter.write();
+        filter.targets = targets;
+        filter.inputs = inputs;
+    }
+
+    /// The config directories whose plugin folders count, from the latest load.
+    pub fn plugin_sources(&mut self, entries: &[oc_config::schema::Entry]) {
+        self.filter.write().plugins = entries
+            .iter()
+            .filter_map(|entry| entry.directory())
+            .flat_map(|root| oc_config::sources::PLUGIN_DIRECTORIES.map(|name| root.join(name)))
+            .collect();
     }
 
     /// Drops every watch: a local location whose directory is gone watches nothing (2.6.4, #72721).
@@ -168,9 +200,18 @@ impl ConfigWatch {
 
 /// Collapse bursts: wait for the first change, then until `DEBOUNCE_MS` passes without another.
 pub async fn debounced(rx: &mut mpsc::UnboundedReceiver<()>) -> Option<()> {
+    settled(rx, DEBOUNCE_MS).await
+}
+
+/// [`debounced`] for plugin sources, whose supervisor waits 100 ms.
+pub async fn plugins_debounced(rx: &mut mpsc::UnboundedReceiver<()>) -> Option<()> {
+    settled(rx, 100).await
+}
+
+async fn settled(rx: &mut mpsc::UnboundedReceiver<()>, quiet: u64) -> Option<()> {
     rx.recv().await?;
     loop {
-        match tokio::time::timeout(Duration::from_millis(DEBOUNCE_MS), rx.recv()).await {
+        match tokio::time::timeout(Duration::from_millis(quiet), rx.recv()).await {
             Ok(Some(())) => continue,
             Ok(None) => return Some(()),
             Err(_) => return Some(()),
@@ -212,6 +253,39 @@ mod tests {
         assert!(!reloads("/elsewhere/opencode.json"));
     }
 
+    /// supervisor-reload.test.ts (2.7.0): what happens in a config directory's plugin folders, such as a linked plugin
+    /// folder pointed elsewhere, is reported apart from the config's own files.
+    #[tokio::test]
+    async fn reports_changes_in_plugin_folders() {
+        let base = std::env::temp_dir().join(format!("oc-plugin-watch-{}", uuid::Uuid::new_v4()));
+        let root = base.join(".opencode");
+        std::fs::create_dir_all(root.join("plugins/greeter")).unwrap();
+        std::fs::create_dir_all(root.join("skills/demo")).unwrap();
+        let root = oc_util::fs::canonicalize(&root).unwrap();
+        let (tx, mut config) = mpsc::unbounded_channel();
+        let (plugins_tx, mut plugins) = mpsc::unbounded_channel();
+        let mut watch = ConfigWatch::new(tx, plugins_tx).unwrap();
+        watch.plugin_sources(&[oc_config::schema::Entry::Directory { path: root.clone() }]);
+        watch.reconcile(vec![WatchTarget::Directory { path: root.clone(), kind: DirectoryKind::Directory, ignore: vec![] }], Inputs::default());
+        std::fs::write(root.join("skills/demo/SKILL.md"), "x").unwrap();
+        std::fs::write(root.join("plugins/greeter/index.js"), "export default {}").unwrap();
+        tokio::time::timeout(Duration::from_secs(20), plugins_debounced(&mut plugins)).await.expect("a plugin change").unwrap();
+        #[cfg(unix)]
+        {
+            let link = root.join("plugins/linked");
+            std::os::unix::fs::symlink(base.join("v1"), &link).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), plugins_debounced(&mut plugins)).await.expect("the link").unwrap();
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(base.join("v2"), &link).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), plugins_debounced(&mut plugins)).await.expect("the link's new target").unwrap();
+        }
+        assert!(config.try_recv().is_err(), "none of it is a config input");
+        std::fs::write(root.join("skills/demo/SKILL.md"), "y").unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(plugins.try_recv().is_err(), "a skill is no plugin source");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn report_rules() {
         let dir = WatchTarget::Directory { path: "/p/.opencode".into(), kind: DirectoryKind::Directory, ignore: vec![] };
@@ -243,7 +317,7 @@ mod tests {
         let inputs = oc_config::discovery::inputs(&sources, &Default::default());
         let plan = vec![WatchTarget::Directory { path: root.clone(), kind: DirectoryKind::Directory, ignore: vec![] }];
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watch = ConfigWatch::new(tx).unwrap();
+        let mut watch = ConfigWatch::new(tx, mpsc::unbounded_channel().0).unwrap();
         watch.reconcile(plan.clone(), inputs.clone());
         let first = directory_identity(&root).unwrap();
         assert_eq!(watch.paths(), vec![root.clone()]);

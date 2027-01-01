@@ -313,6 +313,12 @@ fn id(info: &Value) -> &str {
     info["id"].as_str().unwrap()
 }
 
+fn invalid_time(raw: &str) -> String {
+    format!(
+        "Invalid time: {raw}. Use \"in 10 minutes\", an ISO 8601 timestamp with offset (2026-10-27T14:00:00Z), or a wall-clock time (2026-10-27T09:00)."
+    )
+}
+
 /// `toMatchObject`: every key of `expected` matches; `null` means absent.
 fn subset(actual: &Value, expected: Value) {
     for (k, v) in expected.as_object().unwrap() {
@@ -551,8 +557,8 @@ async fn parses_at_times_with_offsets_or_in_the_automations_zone() {
         assert_eq!(iso(&create(value, tz).await.unwrap()["nextDueAt"]), expected, "{value}");
     }
     assert_eq!(invalid(create("2026-11-01T11:00:00Z", None).await), "Time is in the past: 2026-11-01T11:00:00Z");
-    assert_eq!(invalid(create("in 0 seconds", None).await), "Invalid time: in 0 seconds");
-    assert_eq!(invalid(create("tomorrow", None).await), "Invalid time: tomorrow");
+    assert_eq!(invalid(create("in 0 seconds", None).await), invalid_time("in 0 seconds"));
+    assert_eq!(invalid(create("tomorrow", None).await), invalid_time("tomorrow"));
     assert_eq!(invalid(create("in 1 minute", Some("Mars/Base")).await), "Unknown time zone: Mars/Base");
 }
 
@@ -1926,6 +1932,17 @@ async fn tools_create_list_pause_resume_and_delete_this_projects_automations() {
         .unwrap();
     subset(&updated.output.unwrap(), json!({"id": aut, "name": "build", "trigger": every("2 hours"), "state": 3}));
     assert!(updated.content.iter().any(|c| matches!(c, oc_schema::types::ToolContent::Text { text } if text.starts_with("Updated: "))));
+    // tool-automation.test.ts (2.7.0, #73649): keys outside the fields change nothing, so the call fails and says so.
+    for input in [json!({"id": aut, "prompt": "pong"}), json!({"id": aut})] {
+        let error = h.call(&s, "automation_update", input).await.unwrap_err();
+        assert_eq!(
+            error.model_message(),
+            "No changes given. Pass at least one of name, trigger, action, expires, timeout, state; a prompt goes under action, like { type: \"prompt\", prompt }."
+        );
+    }
+    subset(&h.call(&s, "automation_update", json!({"id": aut, "state": null})).await.unwrap().output.unwrap(), json!({"id": aut}));
+    let updated = h.call(&s, "automation_update", json!({"id": aut, "action": prompt("pong")})).await.unwrap().output.unwrap();
+    subset(&updated, json!({"action": {"type": "prompt", "prompt": "pong", "to": {"session": s}}}));
     subset(&h.call(&s, "automation_pause", json!({"id": aut})).await.unwrap().output.unwrap(), json!({"status": "paused"}));
     subset(&h.call(&s, "automation_resume", json!({"id": aut})).await.unwrap().output.unwrap(), json!({"status": "active"}));
     let deleted = h.call(&s, "automation_delete", json!({"id": aut})).await.unwrap();

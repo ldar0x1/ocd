@@ -87,8 +87,28 @@ pub fn normalize_path(value: &str) -> String {
     v.trim_start_matches('/').to_string()
 }
 
+/// `relativeGlob` (2.7.0, #76150): rg uses gitignore glob rules, so a leading `./` never matches, and stripping it to
+/// nothing would drop the root anchor (or turn `./!foo` into a negation and `./#foo` into a comment). It becomes `/`; a
+/// bare `./` stays, because rg ignores a lone `/`.
+pub fn relative_glob(pattern: &str) -> String {
+    let (negated, body) = match pattern.strip_prefix('!') {
+        Some(body) => ("!", body),
+        None => ("", pattern),
+    };
+    let mut stripped = body;
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest.trim_start_matches('/');
+    }
+    if stripped.len() == body.len() || js::trim(stripped).is_empty() {
+        return pattern.to_string();
+    }
+    format!("{negated}/{stripped}")
+}
+
+/// ripgrep also rejects patterns that parse but cannot be built (2.7.0, #73825): a literal newline outside multiline
+/// mode, or a regex that compiles past its size limit. All of them exit 2 before searching anything.
 fn is_invalid_pattern(stderr: &str) -> bool {
-    stderr.contains("regex parse error") || stderr.contains("error parsing regex")
+    ["regex parse error", "error parsing regex", "is not allowed in a regex", "exceeds size limit"].iter().any(|text| stderr.contains(text))
 }
 
 pub fn glob_args(pattern: &str, hidden: bool, follow: bool) -> Vec<String> {
@@ -99,7 +119,7 @@ pub fn glob_args(pattern: &str, hidden: bool, follow: bool) -> Vec<String> {
     if follow {
         args.push("--follow".into());
     }
-    args.push(format!("--glob={pattern}"));
+    args.push(format!("--glob={}", relative_glob(pattern)));
     if !hidden {
         args.push("--glob=!**/.*".into());
     }
@@ -117,10 +137,10 @@ pub fn find_args(pattern: &str, exclude: &[String], hidden: bool, follow: bool) 
         args.push("--follow".into());
     }
     if pattern != "*" {
-        args.push(format!("--glob={pattern}"));
+        args.push(format!("--glob={}", relative_glob(pattern)));
     }
     for ex in exclude {
-        args.push(format!("--glob=!{ex}"));
+        args.push(format!("--glob={}", relative_glob(&format!("!{ex}"))));
     }
     args.push("--glob=!**/.git/**".into());
     args.push(".".into());
@@ -136,7 +156,7 @@ pub fn grep_args(input: &GrepInput<'_>) -> Vec<String> {
         args.push("--ignore-case".into());
     }
     if let Some(include) = input.include {
-        args.push(format!("--glob={include}"));
+        args.push(format!("--glob={}", relative_glob(include)));
     }
     args.push("--glob=!**/.git/**".into());
     args.push("--".into());
@@ -597,6 +617,26 @@ mod tests {
         assert_eq!(find_args("*", &["node_modules".into()], false, false), vec!["--no-config", "--files", "--glob=!node_modules", "--glob=!**/.git/**", "."]);
     }
 
+    /// A leading `./` is the search root (2.7.0, #76150).
+    #[test]
+    fn relative_globs() {
+        for (pattern, expected) in [
+            ("./src/**/*.ts", "/src/**/*.ts"),
+            ("././/a", "/a"),
+            ("!./src/**", "!/src/**"),
+            ("./!foo", "/!foo"),
+            ("./#foo", "/#foo"),
+            ("./", "./"),
+            ("./ ", "./ "),
+            ("src/./a", "src/./a"),
+            ("../a", "../a"),
+            ("*.ts", "*.ts"),
+        ] {
+            assert_eq!(relative_glob(pattern), expected, "{pattern}");
+        }
+        assert!(find_args("*", &["./dist".into()], false, false).contains(&"--glob=!/dist".to_string()));
+    }
+
     #[test]
     fn paths_and_json() {
         assert_eq!(normalize_path("././a/b"), "a/b");
@@ -733,6 +773,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RipgrepError::InvalidPattern(m) if m.contains("regex parse error")));
+        // tool-search.test.ts (2.7.0, #73825) "reports grep patterns ripgrep refuses to build".
+        for (pattern, detail) in [("foo\\nbar", "the literal \"\\n\" is not allowed in a regex"), ("a{1000}{1000}{1000}", "exceeds size limit")] {
+            let err = ripgrep
+                .grep(GrepInput { cwd: dir.path(), pattern, file: None, include: None, literal: false, case_sensitive: None, limit: 10 })
+                .await
+                .unwrap_err();
+            assert!(matches!(&err, RipgrepError::InvalidPattern(m) if m.contains(detail)), "{err:?}");
+        }
+        // ripgrep.test.ts (2.7.0, #76150) "matches globs that start with ./".
+        let tree = tempfile::tempdir().unwrap();
+        for file in ["root.ts", "src/a.ts", "other/b.ts"] {
+            std::fs::create_dir_all(tree.path().join(file).parent().unwrap()).unwrap();
+            std::fs::write(tree.path().join(file), "needle\n").unwrap();
+        }
+        let glob = async |pattern: &str| {
+            let mut files = ripgrep.glob(GlobInput { cwd: tree.path(), pattern, limit: 20, hidden: false, follow: false }).await.unwrap();
+            files.sort();
+            files
+        };
+        assert_eq!(glob("./src/**/*.ts").await, ["src/a.ts"]);
+        assert_eq!(glob("./*.ts").await, ["root.ts"]);
+        let matches = ripgrep
+            .grep(GrepInput { cwd: tree.path(), pattern: "needle", file: None, include: Some("./src/**/*.ts"), literal: false, case_sensitive: None, limit: 20 })
+            .await
+            .unwrap();
+        assert_eq!(matches.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), ["src/a.ts"]);
+        let mut found = ripgrep
+            .find(FindInput { cwd: tree.path(), pattern: "*", limit: 20, exclude: &["./src/**".into()], hidden: false, follow: false })
+            .await
+            .unwrap();
+        found.sort();
+        assert_eq!(found, ["other/b.ts", "root.ts"]);
         let none = ripgrep
             .grep(GrepInput { cwd: dir.path(), pattern: "zzz", file: None, include: None, literal: false, case_sensitive: None, limit: 10 })
             .await

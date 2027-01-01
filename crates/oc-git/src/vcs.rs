@@ -18,6 +18,11 @@ use oc_schema::types::{FileDiff, FileStatus as Kind};
 use crate::patch::{self, MAX_PATCH_BYTES, MAX_TOTAL_PATCH_BYTES, PATCH_CONTEXT_LINES, Patch};
 use crate::process::{self, RunOptions};
 
+/// Clients read file paths from the headers: pin the prefixes over `diff.mnemonicPrefix` and `diff.noprefix` (2.7.0,
+/// #76461).
+const SRC_PREFIX: &str = "--src-prefix=a/";
+const DST_PREFIX: &str = "--dst-prefix=b/";
+
 // ---------------------------------------------------------------------------- schema (`schema/src/vcs.ts`)
 
 /// `Vcs.Branch`
@@ -667,7 +672,7 @@ impl GitVcs {
     }
 
     async fn patch_file(&self, reference: &str, file: &str, options: &GitDiffOptions, max: usize) -> Patch {
-        let mut args = sv(&["diff", "--patch", "--no-ext-diff", "--no-renames"]);
+        let mut args = sv(&["diff", "--patch", "--no-ext-diff", "--no-renames", SRC_PREFIX, DST_PREFIX]);
         args.push(Self::unified(options.context));
         args.push(reference.to_string());
         args.extend(options.target.map(str::to_string));
@@ -677,7 +682,7 @@ impl GitVcs {
     }
 
     async fn patch_all(&self, reference: &str, options: &GitDiffOptions, max: usize) -> Patch {
-        let mut args = sv(&["diff", "--patch", "--no-ext-diff", "--no-renames"]);
+        let mut args = sv(&["diff", "--patch", "--no-ext-diff", "--no-renames", SRC_PREFIX, DST_PREFIX]);
         args.push(Self::unified(options.context));
         args.push(reference.to_string());
         args.extend(options.target.map(str::to_string));
@@ -691,7 +696,7 @@ impl GitVcs {
         if file.ends_with('/') {
             return Patch { text: String::new(), truncated: false };
         }
-        let mut args = sv(&["diff", "--no-index", "--patch", "--no-ext-diff", "--no-renames"]);
+        let mut args = sv(&["diff", "--no-index", "--patch", "--no-ext-diff", "--no-renames", SRC_PREFIX, DST_PREFIX]);
         args.push(Self::unified(context));
         args.extend(["--".to_string(), "/dev/null".to_string(), file.to_string()]);
         let result = self.runner().run(args, &self.worktree, Some(max)).await;
@@ -770,7 +775,7 @@ impl GitVcs {
         let patch_future = async {
             match patches {
                 Some(options) => {
-                    let mut args = sv(&["diff", "--patch", "--no-ext-diff", "--no-renames"]);
+                    let mut args = sv(&["diff", "--patch", "--no-ext-diff", "--no-renames", SRC_PREFIX, DST_PREFIX]);
                     args.push(Self::unified(Some(options.context.unwrap_or(PATCH_CONTEXT_LINES))));
                     let result = runner.run(args, &self.worktree, Some(MAX_TOTAL_PATCH_BYTES)).await;
                     Patch { text: result.text, truncated: result.truncated }

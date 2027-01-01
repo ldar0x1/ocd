@@ -80,16 +80,19 @@ impl Tool for WriteTool {
         .await
         .map_err(super::perm(leaf.clone()))?;
         let result = files.write_text_preserving_bom(&target.absolute, &target.resource, &input.content).await.map_err(|e| e.into_tool_error(leaf.clone()))?;
+        // The result shows the change as approved, or as the formatter left it (2.7.0, #74327).
+        let mut diff = preview;
         // A machine's file is never formatted here, nor watched: formatters run on this server's files only.
         if target.machine.is_none() {
             let has_bom = file_mutation::read_text(&target.absolute).map_err(|e| e.into_tool_error(leaf.clone()))?.bom;
             if super::format_file(&self.formatter, &ctx, &target.absolute).await {
-                file_mutation::sync_text_bom(&target.absolute, has_bom).map_err(|e| e.into_tool_error(leaf.clone()))?;
+                let formatted = file_mutation::sync_text_bom(&target.absolute, has_bom).map_err(|e| e.into_tool_error(leaf.clone()))?;
+                diff = file_diff(&target.resource, current.as_ref().map(|c| c.text.as_str()).unwrap_or(""), &formatted, &diff.status);
             }
             ctx.host.files_changed(&ctx.session_id, std::slice::from_ref(&target.absolute)).await;
         }
         let text = format!("{} file successfully: {}", if result.existed { "Wrote" } else { "Created" }, result.resource);
         // The confirmation is the structured output too (#63616).
-        Ok(ToolResult::text(text.clone()).with_output(Value::String(text)))
+        Ok(ToolResult::text(text.clone()).with_output(Value::String(text)).with_metadata(meta(vec![("files", json!([diff.to_json()]))])))
     }
 }

@@ -57,6 +57,9 @@ pub fn confine(mut registry: oc_tools::registry::Registry, location: &oc_schema:
     registry
 }
 
+/// The fields `automation_update` changes, in the order `Automation.Update` declares them.
+const CHANGES: [&str; 6] = ["name", "trigger", "action", "expires", "timeout", "state"];
+
 /// `editor.namespace({ name: "automation", description })`
 pub fn namespace() -> Namespace {
     Namespace {
@@ -282,6 +285,13 @@ impl AutomationTool {
             }
             Kind::Update => {
                 self.owned(&id, session).await?;
+                // A model that puts a prompt beside the fields instead of under `action` learns it here (2.7.0).
+                if !CHANGES.iter().any(|field| input.get(field).is_some()) {
+                    return Err(AutomationError::Invalid(format!(
+                        "No changes given. Pass at least one of {}; a prompt goes under action, like {{ type: \"prompt\", prompt }}.",
+                        CHANGES.join(", ")
+                    )));
+                }
                 let info = self.automations.update(UpdateInput::from_value(&id, &input), Some(&Invocation::of(ctx))).await?;
                 Ok(changed("Updated", info))
             }

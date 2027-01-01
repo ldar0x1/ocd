@@ -122,6 +122,12 @@ impl Harness {
         self.req("POST", uri, Some(body)).await
     }
 
+    /// Loads the default location and waits for its plugins, which creating a session there no longer does (2.7.0).
+    pub async fn boot(&self) {
+        assert_eq!(self.get("/api/location").await.status, 200);
+        self.app.plugins.await_activation(&self.dir()).await;
+    }
+
     /// Create a session at the default location; returns its id.
     pub async fn session(&self) -> String {
         let r = self.post("/api/session", serde_json::json!({})).await;

@@ -1629,7 +1629,11 @@ impl Backend for Engine {
     }
 
     async fn session_permission_create(&self, _ctx: &RequestContext, req: SessionPermissionCreateRequest) -> Result<SessionPermissionCreateData, ApiError> {
-        self.session_scope(&req.session_id).await?;
+        let (session, _) = self.session_scope(&req.session_id).await?;
+        // The rules are those of the session's own location, which may not have run anything yet.
+        if let Some(runner) = &self.runner {
+            runner.use_location_agents(&session.location.directory).await.map_err(|e| defect(format!("{e:?}")))?;
+        }
         let b = req.body;
         let input = oc_core::permission::AssertInput {
             id: b.id,

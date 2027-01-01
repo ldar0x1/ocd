@@ -103,4 +103,26 @@ async fn absolute_rules_and_policies_decide_relative_file_resources() {
     assert_eq!(app.permissions.ask(input("read", "secret.txt", AssertOptions::verbatim())).await.unwrap().1, Effect::Allow);
     let exact = AssertOptions { aliases: Some([("notes.txt".to_string(), vec![format!("{base}/secret.txt")])].into()), directory: None };
     assert_eq!(app.permissions.ask(input("read", "notes.txt", exact)).await.unwrap().1, Effect::Deny);
+
+    // A session is asked for by the config of its own project, whatever other project was worked in last.
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    #[cfg(unix)]
+    let other = other.canonicalize().unwrap();
+    std::fs::write(other.join("opencode.json"), json!({ "permission": { "*": "allow", "deploy": "deny" } }).to_string()).unwrap();
+    let second = app
+        .sessions
+        .create(CreateInput { location: Some(LocationRef { directory: other.display().to_string(), workspace_id: None }), ..Default::default() })
+        .await
+        .unwrap();
+    engine.use_location_agents(&second.location.directory).await.unwrap();
+    let of = |session_id: &str, action: &str| AssertInput { session_id: session_id.into(), ..input(action, "secret.txt", AssertOptions::default()) };
+    for (session_id, action, expected) in [
+        (&session.id, "read", Effect::Deny),
+        (&session.id, "deploy", Effect::Allow),
+        (&second.id, "read", Effect::Allow),
+        (&second.id, "deploy", Effect::Deny),
+    ] {
+        assert_eq!(app.permissions.ask(of(session_id, action)).await.unwrap().1, expected, "{session_id} {action}");
+    }
 }

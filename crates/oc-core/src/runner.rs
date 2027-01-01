@@ -577,30 +577,49 @@ impl Engine {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut watch = match crate::config_watch::ConfigWatch::new(tx) {
+        let (plugins_tx, mut plugins_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut watch = match crate::config_watch::ConfigWatch::new(tx, plugins_tx) {
             Ok(w) => w,
             Err(error) => {
                 tracing::warn!(error = %error, "config watcher unavailable");
                 return;
             }
         };
+        watch.plugin_sources(&location.entries);
         watch.reconcile(location.sources.watch_plan(), location.inputs.clone());
         let me = self.me.clone();
         let key = directory.to_string();
         let handle = tokio::spawn(async move {
-            while crate::config_watch::debounced(&mut rx).await.is_some() {
-                let Some(engine) = me.upgrade() else { break };
-                let reloaded = engine.reload_location(&key).await;
-                // A local location whose directory is gone watches nothing, rather than its ancestor and global
-                // roots (2.6.4, #72721).
-                if !std::path::Path::new(&key).is_dir() {
-                    watch.clear();
-                    continue;
+            // Plugin sources in the config directories: the plugins reload, the config does not.
+            let plugins = async {
+                while crate::config_watch::plugins_debounced(&mut plugins_rx).await.is_some() {
+                    let Some(engine) = me.upgrade() else { break };
+                    engine.app.plugins.sources_changed(&key).await;
                 }
-                match reloaded {
-                    Ok(location) => watch.reconcile(location.sources.watch_plan(), location.inputs.clone()),
-                    Err(error) => tracing::error!(directory = %key, error = %error, "failed to reload config"),
+            };
+            let config = async {
+                while crate::config_watch::debounced(&mut rx).await.is_some() {
+                    let Some(engine) = me.upgrade() else { break };
+                    let reloaded = engine.reload_location(&key).await;
+                    // A local location whose directory is gone watches nothing, rather than its ancestor and global
+                    // roots (2.6.4, #72721).
+                    if !std::path::Path::new(&key).is_dir() {
+                        watch.clear();
+                        continue;
+                    }
+                    match reloaded {
+                        Ok(location) => {
+                            watch.plugin_sources(&location.entries);
+                            watch.reconcile(location.sources.watch_plan(), location.inputs.clone());
+                        }
+                        Err(error) => tracing::error!(directory = %key, error = %error, "failed to reload config"),
+                    }
                 }
+            };
+            // Either loop ends when the engine is gone.
+            tokio::select! {
+                () = plugins => {}
+                () = config => {}
             }
         });
         self.watches.lock().insert(directory.to_string(), handle);
@@ -829,7 +848,7 @@ impl Engine {
         let location = self.location(&session.location.directory).await?;
         self.app.plugins.await_activation(&location.key).await;
         let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
-        *self.app.agents.write() = agents.clone();
+        self.app.agents.write().set(&session.location.directory, agents.clone());
         let agent_id = session.agent.clone();
         let agent = agents.select(agent_id.as_deref()).cloned().ok_or_else(|| agent_not_found(agent_id.as_deref().unwrap_or("build")))?;
         let permissions = crate::permission::merge(&[&agent.permissions, session.permissions.as_deref().unwrap_or(&[])]);
@@ -1577,6 +1596,32 @@ impl Engine {
         Ok(Some(tools.resume(call_id, run_id, state)))
     }
 
+    /// The configured formatters (`opencode.config.formatter`): `write`, `edit` and `patch` run them on what they wrote.
+    fn formatter(&self, key: &str, entries: &[oc_config::schema::Entry]) -> oc_tools::formatter::FormatterConfig {
+        use oc_tools::formatter::{FormatterConfig, FormatterEntry};
+        if !self.app.plugins.builtin_enabled(key, "opencode.config.formatter") {
+            return FormatterConfig::Disabled;
+        }
+        match oc_config::fold::formatter(entries) {
+            None | Some(oc_config::fold::FormatterConfig::Enabled(false)) => FormatterConfig::Disabled,
+            Some(oc_config::fold::FormatterConfig::Enabled(true)) => FormatterConfig::Enabled(Vec::new()),
+            Some(oc_config::fold::FormatterConfig::Entries(items)) => FormatterConfig::Enabled(
+                items
+                    .into_iter()
+                    .map(|(name, item)| {
+                        let entry = FormatterEntry {
+                            disabled: item.disabled == Some(true),
+                            command: item.command,
+                            environment: item.environment.unwrap_or_default().into_iter().collect(),
+                            extensions: item.extensions,
+                        };
+                        (name, entry)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
     fn local_tools(self: &Arc<Self>, sel: &Selected, assistant: &str, advertised: HashMap<String, String>) -> LocalTools {
         let entries = &sel.location.entries;
         // The location's web search registry with its config selection (`opencode.config.websearch`).
@@ -1610,6 +1655,7 @@ impl Engine {
                 }
                 _ => None,
             },
+            formatter: self.formatter(&sel.location.key, entries),
             ..Default::default()
         };
         LocalTools {
@@ -1875,9 +1921,11 @@ impl Engine {
         }
         let this = self.clone();
         let id = session_id.to_string();
+        // Read before the step records the model it runs on, which a `model.resolve` hook may have replaced.
+        let fallbacks = crate::models::Fallbacks::of(&self.app.db, session_id);
         // The forked fiber keeps the drain's trace.
         tokio::spawn(oc_util::trace::inherit(async move {
-            if let Err(e) = this.generate_title(&id).await {
+            if let Err(e) = this.generate_title_with(&id, &fallbacks).await {
                 tracing::warn!(sessionID = %id, error = %e, "title generation failed");
             }
             this.titles.lock().remove(&id);
@@ -2321,7 +2369,7 @@ impl Engine {
         let location = self.location(directory).await?;
         self.app.plugins.await_activation(&location.key).await;
         let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
-        *self.app.agents.write() = agents;
+        self.app.agents.write().set(directory, agents);
         Ok(())
     }
 
@@ -2331,7 +2379,7 @@ impl Engine {
         let location = self.location(directory).await?;
         self.app.plugins.await_activation(&location.key).await;
         let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
-        *self.app.agents.write() = agents.clone();
+        self.app.agents.write().set(directory, agents.clone());
         let agent = agents.select(session.agent.as_deref()).cloned();
         let agent_id = agent
             .as_ref()
@@ -2349,6 +2397,7 @@ impl Engine {
             subagent_depth: Some(oc_config::fold::subagent_depth(entries)),
             shell: oc_config::fold::shell(entries).map(str::to_string),
             instructions_claude: oc_config::discovery::instructions_claude(),
+            formatter: self.formatter(&location.key, entries),
             ..Default::default()
         };
         Ok(CheckEnv {
@@ -2455,6 +2504,7 @@ impl Engine {
             host,
         };
         let core_hooks = Arc::new(CoreHooks {
+            jobs: self.app.jobs.clone(),
             snapshot: snapshot.clone(),
             repair: self.app.plugins.builtin_enabled(&env.location.key, oc_tools::repair::PLUGIN_ID),
             plan: (agent == "plan").then(|| PlanHooks { dir: crate::agent::plan_dir(&self.app.global.home).display().to_string() }),
@@ -2549,6 +2599,7 @@ impl LocalTools {
             host: self.host(Some(run_id.to_string())),
         };
         let core_hooks = Arc::new(CoreHooks {
+            jobs: self.engine.app.jobs.clone(),
             snapshot: self.snapshot.clone(),
             repair: self.engine.app.plugins.builtin_enabled(&self.key, oc_tools::repair::PLUGIN_ID),
             plan: (self.agent == "plan").then(|| PlanHooks { dir: crate::agent::plan_dir(&self.engine.app.global.home).display().to_string() }),
@@ -2642,6 +2693,7 @@ impl ToolRunner for LocalTools {
         let data = self.engine.app.global.data.clone();
         let (max_lines, max_bytes) = (self.config.tool_output_max_lines.unwrap_or(2000), self.config.tool_output_max_bytes.unwrap_or(51200));
         let core_hooks = Arc::new(CoreHooks {
+            jobs: self.engine.app.jobs.clone(),
             snapshot: self.snapshot.clone(),
             repair: self.engine.app.plugins.builtin_enabled(&self.key, oc_tools::repair::PLUGIN_ID),
             plan: (self.agent == "plan").then(|| PlanHooks { dir: crate::agent::plan_dir(&self.engine.app.global.home).display().to_string() }),
@@ -2864,6 +2916,7 @@ struct CoreHooks {
     repair: bool,
     plan: Option<PlanHooks>,
     plugins: Arc<crate::plugins::Plugins>,
+    jobs: Arc<crate::job::Jobs>,
     key: String,
     /// The repair plugin's notes for calls that ran under another tool or inside Code Mode, by call id.
     notes: parking_lot::Mutex<HashMap<String, Misplaced>>,
@@ -3128,6 +3181,8 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
             // Declines, interrupts and defects are not `Tool.Error`s: no hook.
             Err(_) => return,
         }
+        // The call waits for the plugin here, so the end of the job it ran is announced now.
+        self.jobs.publish_resumed(&ctx.session_id);
         let out = match self.plugins.trigger(&self.key, "tool.execute.after", event.clone()).await {
             Ok(out) => out,
             Err(error) => {

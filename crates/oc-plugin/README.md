@@ -223,6 +223,9 @@ Behavior that matches upstream verbatim:
 - `Duplicate plugin ID: <id>`.
 - `Plugin disabled after <domain>.transform failed. Check server logs for details.`
 - Tool input errors: `Invalid arguments for tool "<name>": ...`.
+- Tool metadata is stored as JSON (2.7.0, upstream's `jsonMetadata`): undefined fields are dropped, and another value
+  that is not JSON fails the call with `Tool returned non-JSON metadata`, also when an `execute.after` hook sets it.
+  Progress updates and failures go without such metadata.
 - Tool registration errors: `Invalid tool name`, the reserved name `execute`, invalid namespace, and (2.2.7)
   `Invalid tool definition <id>: input must be a schema` for an `input` that is neither an object nor a function.
   A tool registered without `input` (or with `null`) takes `{}` (core/src/tool.ts `commit`). These are returned in

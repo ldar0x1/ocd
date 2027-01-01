@@ -560,6 +560,7 @@ pub fn plugin_operations_in(entries: &[Entry], location: &Path, worktree: Option
         .iter()
         .filter_map(Entry::directory)
         .flat_map(|d| discover_plugin_directory(d).into_iter().map(move |t| (d.to_path_buf(), t)))
+        .filter(|(_, target)| eligible_plugin(target))
         .collect();
     let discovered = match worktree {
         Some(worktree) => shadow_nested_worktree(discovered, worktree),
@@ -595,6 +596,12 @@ pub fn plugin_operations_in(entries: &[Entry], location: &Path, worktree: Option
                 && Path::new(target).is_file()
             {
                 tracing::warn!(target = %target, "configured plugin path must be a directory");
+                continue;
+            }
+            if let PluginOperation::Add { target, .. } = &operation
+                && Path::new(target).has_root()
+                && !eligible_plugin(Path::new(target))
+            {
                 continue;
             }
             out.push(operation);
@@ -652,11 +659,10 @@ fn shadow_nested_worktree(items: Vec<(PathBuf, PathBuf)>, worktree: GitWorktree)
         }
     }
     let relative = |root: &Path, target: &Path| target.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| target.to_path_buf());
-    // Only a plugin the worktree would load shadows the canonical copy: an empty directory or a package with no
-    // server or GUI part does not.
+    // Only a plugin the worktree would load is listed here, so an empty directory shadows no canonical copy.
     let shadowed: HashSet<PathBuf> = items
         .iter()
-        .filter(|(root, target)| roots.get(root).is_some_and(|parent| same_directory(parent, &directory)) && eligible_plugin(target))
+        .filter(|(root, _)| roots.get(root).is_some_and(|parent| same_directory(parent, &directory)))
         .map(|(root, target)| relative(root, target))
         .collect();
     items
@@ -670,51 +676,175 @@ fn shadow_nested_worktree(items: Vec<(PathBuf, PathBuf)>, worktree: GitWorktree)
 
 const MODULE_EXTENSIONS: [&str; 8] = ["tsx", "ts", "jsx", "js", "mjs", "cjs", "mts", "cts"];
 
-/// Whether a module specifier at `base` resolves: the file, the file with a module extension, or a directory's
+/// The file a module specifier at `base` resolves to: the file, the file with a module extension, or a directory's
 /// `package.json` `main` or `index` file.
-fn module_resolves(base: &Path) -> bool {
+fn module_file(base: &Path) -> Option<PathBuf> {
+    let with_extension = |base: &Path| {
+        let name = base.file_name()?.to_string_lossy().to_string();
+        MODULE_EXTENSIONS.iter().map(|ext| base.with_file_name(format!("{name}.{ext}"))).find(|file| file.is_file())
+    };
     if base.is_file() {
-        return true;
+        return Some(base.to_path_buf());
     }
-    let name = base.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    if MODULE_EXTENSIONS.iter().any(|ext| base.with_file_name(format!("{name}.{ext}")).is_file()) {
-        return true;
+    if let Some(file) = with_extension(base) {
+        return Some(file);
     }
     if !base.is_dir() {
-        return false;
+        return None;
     }
-    let main = std::fs::read_to_string(base.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v.get("main").and_then(Value::as_str).map(str::to_string));
-    if main.is_some_and(|main| base.join(&main).is_file() || MODULE_EXTENSIONS.iter().any(|ext| base.join(format!("{main}.{ext}")).is_file())) {
-        return true;
+    let main = package_manifest(base).and_then(|v| v.get("main").and_then(Value::as_str).map(|main| base.join(main)));
+    if let Some(main) = main {
+        if main.is_file() {
+            return Some(main);
+        }
+        if let Some(file) = with_extension(&main).or_else(|| with_extension(&main.join("index"))) {
+            return Some(file);
+        }
     }
-    MODULE_EXTENSIONS.iter().any(|ext| base.join(format!("index.{ext}")).is_file())
+    with_extension(&base.join("index"))
 }
 
-/// Whether a discovered plugin has a server or GUI part (`Host.resolve` as the scan uses it): a source file, a
-/// package whose `exports` name `.`, `./server` or `./gui-experimental`, or a local directory with a root `server`
-/// or `index` module, `plugin.toml` or a `gui-experimental` bundle. A missing target is kept as is.
+/// A `package.json` that is not a JSON object counts as missing.
+fn package_manifest(directory: &Path) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(directory.join("package.json")).ok()?;
+    serde_json::from_str::<Map<String, Value>>(&text).ok()
+}
+
+/// What an `exports` subpath (`.`, `./server`) leads to.
+#[derive(Debug, Clone, PartialEq)]
+enum Exported {
+    /// Not exported, or the file is missing.
+    Missing,
+    /// It is exported in a way this does not resolve (a pattern); loading decides.
+    Unknown,
+    File(PathBuf),
+}
+
+fn exported(directory: &Path, exports: &Value, subpath: &str) -> Exported {
+    let subpaths = match exports {
+        Value::Object(map) if map.keys().any(|k| k.starts_with('.')) => Some(map),
+        _ => None,
+    };
+    let value = match subpaths {
+        Some(map) => match map.get(subpath) {
+            Some(value) => value,
+            None if map.keys().any(|k| k.contains('*')) => return Exported::Unknown,
+            None => return Exported::Missing,
+        },
+        None if subpath == "." => exports,
+        None => return Exported::Missing,
+    };
+    match export_target(value) {
+        Some(target) if target.starts_with("./") => {
+            let file = directory.join(&target[2..]);
+            if file.is_file() { Exported::File(file) } else { Exported::Missing }
+        }
+        Some(_) => Exported::Unknown,
+        None => Exported::Missing,
+    }
+}
+
+/// The path an export's conditions select in Bun for an import.
+fn export_target(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(target) => Some(target),
+        Value::Array(list) => list.iter().find_map(export_target),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(condition, _)| matches!(condition.as_str(), "bun" | "node" | "node-addons" | "import" | "module-sync" | "default"))
+            .find_map(|(_, value)| export_target(value)),
+        _ => None,
+    }
+}
+
+/// Whether the plugin source at `target` is one the server lists (`ConfigPluginSource.scan` over `Host.resolve`): a
+/// source file, or a directory with a server or GUI part. A directory with only a TUI part is the TUI's own (since 2.7.0
+/// also one with a contract 2.x `plugin.toml`, #74971), and one whose server entry point resolves outside its real
+/// directory is ignored with a warning (2.7.0, #76149). A missing target is kept, and fails when it loads.
 fn eligible_plugin(target: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(target) else { return true };
     if !meta.is_dir() {
         return true;
     }
-    let manifest = std::fs::read_to_string(target.join("package.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    if let Some(manifest) = manifest.as_ref().filter(|m| m.get("name").is_some_and(Value::is_string))
-        && let Some(exports) = manifest.get("exports")
-    {
-        return match exports {
-            Value::Object(map) if map.keys().any(|k| k.starts_with('.')) => {
-                [".", "./server", "./gui-experimental"].iter().any(|k| map.get(*k).is_some_and(|v| !v.is_null()))
+    let root = real(target);
+    let manifest = package_manifest(&root);
+    let exports = manifest.as_ref().filter(|m| m.get("name").is_some_and(Value::is_string)).and_then(|m| m.get("exports")).filter(|e| !e.is_null());
+    let (server, gui) = match exports {
+        Some(exports) => {
+            let server = match exported(&root, exports, "./server") {
+                Exported::Missing => exported(&root, exports, "."),
+                found => found,
+            };
+            // A declared GUI part that does not resolve still lists, so loading can warn about it.
+            let gui = exports.get("./gui-experimental").is_some_and(|v| !v.is_null()) || exported(&root, exports, "./gui-experimental") != Exported::Missing;
+            (server, gui)
+        }
+        None => {
+            let server = module_file(&root.join("server")).or_else(|| module_file(&root.join("index")));
+            (server.map_or(Exported::Missing, Exported::File), local_gui(&root))
+        }
+    };
+    match server {
+        Exported::Missing => gui,
+        Exported::Unknown => true,
+        Exported::File(file) => {
+            let entrypoint = real(&file);
+            let inside = contains_directory(&root, &entrypoint);
+            if !inside {
+                tracing::warn!(
+                    target = %target.display(),
+                    root = %root.display(),
+                    entrypoint = %entrypoint.display(),
+                    "ignoring plugin whose server entrypoint resolves outside its directory"
+                );
             }
-            Value::Null => false,
-            _ => true,
-        };
+            inside
+        }
     }
-    module_resolves(&target.join("server"))
-        || module_resolves(&target.join("index"))
-        || target.join("plugin.toml").exists()
-        || ["gui-experimental.cjs", "gui-experimental.js"].iter().any(|f| target.join(f).is_file())
+}
+
+/// Whether a local directory without `exports` has a GUI part (`resolveGui`): a `plugin.toml` that is not the native
+/// TUI's, or a `gui-experimental` bundle.
+fn local_gui(root: &Path) -> bool {
+    let manifest = root.join("plugin.toml");
+    if manifest.is_file() && !native_tui_manifest(&manifest, root) {
+        return true;
+    }
+    ["gui-experimental.cjs", "gui-experimental.js"].iter().any(|f| root.join(f).is_file()) || (manifest.exists() && !manifest.is_file())
+}
+
+/// `isNativeTuiManifest`: a root `plugin.toml` of contract 2.x belongs to the native TUI, not to the desktop app.
+fn native_tui_manifest(manifest: &Path, root: &Path) -> bool {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let Ok(manifest) = oc_util::fs::canonicalize(manifest) else { return false };
+    if !contains_directory(root, &manifest) || !std::fs::metadata(&manifest).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&manifest) else { return false };
+    manifest_value(&String::from_utf8_lossy(&bytes), "contract")
+        .and_then(|contract| contract.strip_prefix("2.").map(str::to_string))
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `manifestValue`: a top-level string key before the first `[table]` header, in single or double quotes, with an
+/// optional `#` comment after it.
+fn manifest_value(text: &str, key: &str) -> Option<String> {
+    for line in text.split('\n').map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            return None;
+        }
+        let Some((name, value)) = line.split_once('=') else { continue };
+        if name.trim() != key {
+            continue;
+        }
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, rest) = value[1..].split_once(quote)?;
+        let rest = rest.trim_start();
+        return (rest.is_empty() || rest.starts_with('#')).then(|| value.to_string());
+    }
+    None
 }

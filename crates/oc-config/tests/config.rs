@@ -9,7 +9,7 @@ use oc_config::fold;
 use oc_config::load::{Loader, Patch, update, update_shell};
 use oc_config::schema::{Entry, Info};
 use oc_config::sources;
-use serde_json::json;
+use serde_json::{Value, json};
 
 struct Tmp(PathBuf);
 
@@ -955,7 +955,8 @@ fn plugin_directory_discovery_and_operations() {
     let root = tmp.mkdir("root");
     tmp.write("root/plugin/b.ts", "");
     tmp.write("root/plugin/readme.md", "");
-    tmp.mkdir("root/plugins/a-dir");
+    tmp.write("root/plugins/a-dir/index.ts", "");
+    tmp.mkdir("root/plugins/empty");
     tmp.write("root/plugins/c.js", "");
     let file_plugin = tmp.write("files/plugin.ts", "");
     let doc_path = tmp.write("project/opencode.json", "{}");
@@ -1043,8 +1044,6 @@ fn a_nested_git_worktree_plugin_shadows_the_canonical_copy() {
             at(repo.join(".opencode/plugins/empty-pkg")),
             at(repo.join(".opencode/plugins/tui-pkg")),
             at(worktree.join(".opencode/plugin/demo.ts")),
-            at(worktree.join(".opencode/plugins/empty-pkg")),
-            at(worktree.join(".opencode/plugins/tui-pkg")),
             at(sub.join(".opencode/plugin/demo.ts")),
             at(repo.join("explicit-plugin")),
         ]
@@ -1054,6 +1053,91 @@ fn a_nested_git_worktree_plugin_shadows_the_canonical_copy() {
     assert_eq!(targets(Some(sources::GitWorktree { canonical: &repo, directory: &repo })), all);
     let outside = tmp.mkdir("elsewhere");
     assert_eq!(targets(Some(sources::GitWorktree { canonical: &repo, directory: &outside })), all);
+}
+
+/// The directories `plugin_operations` lists of those named, which are written under `.opencode/plugins`.
+fn listed_plugins(tmp: &Tmp) -> Vec<String> {
+    sources::plugin_operations(&[Entry::Directory { path: tmp.path().join(".opencode") }], tmp.path())
+        .unwrap()
+        .into_iter()
+        .map(|op| match op {
+            sources::PluginOperation::Add { target, .. } => Path::new(&target).file_name().unwrap().to_string_lossy().to_string(),
+            sources::PluginOperation::Remove { target } => panic!("{target}"),
+        })
+        .collect()
+}
+
+// supervisor-reload.test.ts (2.7.0, #74971) "ignores standalone local contract 2.x native TUI plugin directories
+// without listing or failing them", and the GUI rules of host.test.ts.
+#[test]
+fn a_directory_without_a_server_or_gui_part_is_not_listed() {
+    let tmp = Tmp::new();
+    let at = |path: &str| format!(".opencode/plugins/{path}");
+    tmp.write(&at("a-native/plugin.toml"), "id = \"native\"\ncontract = \"2.0\"\n");
+    tmp.write(&at("a-native/init.js"), "export default {}\n");
+    tmp.write(&at("b-native/plugin.toml"), "# contract = \"1.0\"\ncontract = '2.13' # native\n[gui]\ncontract = \"1.0\"\n");
+    tmp.write(&at("c-native-server/plugin.toml"), "contract = \"2.0\"\n");
+    tmp.write(&at("c-native-server/index.ts"), "");
+    tmp.write(&at("d-native-legacy/plugin.toml"), "contract = \"2.0\"\n");
+    tmp.write(&at("d-native-legacy/gui-experimental.cjs"), "");
+    tmp.write(&at("e-desktop/plugin.toml"), "contract = \"1.0\"\n");
+    tmp.write(&at("f-table/plugin.toml"), "[gui]\ncontract = \"2.0\"\n");
+    tmp.write(&at("g-unquoted/plugin.toml"), "contract = 2.0\n");
+    tmp.write(&at("h-trailing/plugin.toml"), "contract = \"2.0\" x\n");
+    tmp.mkdir(&at("i-folder/plugin.toml"));
+    tmp.write(&at("j-tui/tui.ts"), "");
+    // Without `exports` only `server` and `index` count, not `main`.
+    tmp.write(&at("k-main/package.json"), r#"{ "main": "./lib/main" }"#);
+    tmp.write(&at("k-main/lib/main.js"), "");
+    tmp.write(&at("l-broken/package.json"), "{ not json");
+    tmp.write(&at("l-broken/server.ts"), "");
+    let package = |name: &str, exports: Value| tmp.write(&at(&format!("{name}/package.json")), &json!({ "name": name, "exports": exports }).to_string());
+    package("m-exports", json!({ "./server": { "types": "./x.d.ts", "import": "./out/server.js" } }));
+    tmp.write(&at("m-exports/out/server.js"), "");
+    package("n-exports-tui", json!({ "./tui": "./tui.js" }));
+    // With `exports` the file names at the root do not count.
+    tmp.write(&at("n-exports-tui/index.ts"), "");
+    package("o-exports-missing", json!({ "./server": "./gone.js" }));
+    package("p-exports-fallback", json!({ "./server": "./gone.js", ".": ["./index.js"] }));
+    tmp.write(&at("p-exports-fallback/index.js"), "");
+    // A declared GUI part that does not resolve is listed, so its loading can warn.
+    package("q-exports-gui", json!({ "./gui-experimental": "./gone/plugin.toml" }));
+    package("r-exports-pattern", json!({ "./*": "./src/*.ts" }));
+    tmp.mkdir(&at("s-empty"));
+    assert_eq!(
+        listed_plugins(&tmp),
+        [
+            "c-native-server",
+            "d-native-legacy",
+            "e-desktop",
+            "f-table",
+            "g-unquoted",
+            "h-trailing",
+            "i-folder",
+            "l-broken",
+            "m-exports",
+            "p-exports-fallback",
+            "q-exports-gui",
+            "r-exports-pattern"
+        ]
+    );
+}
+
+// supervisor-reload.test.ts (2.7.0, #76149) "warns and ignores a local plugin whose server entrypoint resolves outside
+// its directory"; a directory that is itself a link is judged by where it leads.
+#[cfg(unix)]
+#[test]
+fn a_plugin_whose_server_entrypoint_leaves_its_directory_is_not_listed() {
+    let tmp = Tmp::new();
+    tmp.write("outside/index.js", "export default {}\n");
+    tmp.write(".opencode/plugins/escaped/package.json", r#"{ "name": "escaped-plugin", "exports": { ".": "./sub/index.js" } }"#);
+    std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join(".opencode/plugins/escaped/sub")).unwrap();
+    tmp.mkdir(".opencode/plugins/escaped-file");
+    std::os::unix::fs::symlink(tmp.path().join("outside/index.js"), tmp.path().join(".opencode/plugins/escaped-file/index.js")).unwrap();
+    tmp.write(".opencode/plugins/inside/lib/index.js", "export default {}\n");
+    std::os::unix::fs::symlink("lib/index.js", tmp.path().join(".opencode/plugins/inside/index.js")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join(".opencode/plugins/linked")).unwrap();
+    assert_eq!(listed_plugins(&tmp), ["inside", "linked"]);
 }
 
 // --- Folds ------------------------------------------------------------------------------------------

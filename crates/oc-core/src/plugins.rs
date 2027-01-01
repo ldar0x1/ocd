@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 116] = [
+pub const BUILTIN_PLUGINS: [&str; 115] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -106,7 +106,6 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.tool.patch",
     "opencode.prompt.openai",
     "opencode.prompt.anthropic",
-    "opencode.prompt.arcee",
     "opencode.prompt.meta",
     // 2.6.4: appends Kimi's prompt for Kimi models.
     "opencode.prompt.kimi",
@@ -150,6 +149,11 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.tool.websearch",
     "opencode.tool.write",
     "opencode.warming",
+    // 2.7.0 (#76371): after the built-in skills and before external plugins, whose `skill.transform` sees the skills on
+    // disk and from MCP servers (2.4.3); `opencode.config.policy` still applies `skill.use` last.
+    "opencode.config.compatibility",
+    "opencode.config.skill",
+    "opencode.mcp.skill",
     "opencode.config.instruction",
     "opencode.config.reference",
     "opencode.config.agent",
@@ -164,10 +168,6 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.config.session-search",
     "opencode.config.snapshot",
     "opencode.config.tool-output",
-    "opencode.config.compatibility",
-    "opencode.config.skill",
-    // 2.4.3: skills from MCP servers (on in every build since 2.6.4 dropped the `mcp_skills` flag).
-    "opencode.mcp.skill",
     "opencode.config.identity",
     "opencode.config.provider",
     // 2.6.4: after config's plugin, so the providers it discovers for already carry their configured settings and
@@ -180,7 +180,7 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 94;
+const POST_START: usize = 96;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -1119,6 +1119,16 @@ impl Plugins {
         }
     }
 
+    /// Something changed in a `plugin` or `plugins` folder of location `key`'s config directories
+    /// (`ConfigPluginSource.changes`): a plugin was added, removed or, as a link, pointed elsewhere.
+    pub async fn sources_changed(&self, key: &str) {
+        let location = self.locations.lock().get(key).and_then(|s| s.location.clone());
+        if let Some(location) = location {
+            tracing::info!(location = %key, "plugin source changed; reloading plugins");
+            self.load(location, true).await;
+        }
+    }
+
     /// Activates the location's plugins when its configuration changed since the last load
     /// (`PluginSupervisor.activate`). Returns immediately; activation runs in the background and
     /// [`Plugins::await_activation`] waits for it.
@@ -1776,7 +1786,8 @@ impl Plugins {
         location.agents_from(builtin, home, browser)
     }
 
-    /// Skills: built-ins (`opencode.skill`) → plugins → compatibility roots and configuration.
+    /// Skills: built-ins (`opencode.skill`) → compatibility roots → configuration → MCP servers → plugins, which see
+    /// every skill before them (2.7.0, #76371) → the browser's → policy.
     pub async fn skills(&self, location: &Location, global: &oc_util::Global, version: &str) -> Vec<oc_config::sources::Skill> {
         let captured = self.locations.lock().get(&location.key).and_then(|s| s.report_plugins.clone());
         let mut builtin = crate::skills::builtin_with(
@@ -1799,45 +1810,56 @@ impl Plugins {
         if oc_config::flag::enabled(&location.entries, "codemode_agents") && self.builtin_enabled(&location.key, crate::codemode_agents::PLUGIN_ID) {
             crate::skills::add(&mut builtin, crate::codemode_agents::skill());
         }
-        let builtin = if self.host.get().is_some() {
+        let compat = self.builtin_enabled(&location.key, "opencode.config.compatibility");
+        let config = self.builtin_enabled(&location.key, "opencode.config.skill");
+        let mut skills = crate::skills::with_sources(builtin, location, global, compat, config).await;
+        // `opencode.mcp.skill` registers the skills MCP servers serve under IDs no skill before it has.
+        if self.builtin_enabled(&location.key, "opencode.mcp.skill")
+            && let Some(mcp) = crate::mcp_skills::get(&location.key)
+        {
+            let local: HashSet<String> = skills.iter().map(|s| s.id.clone()).collect();
+            skills.extend(mcp.skills(&|id| local.contains(id)));
+        }
+        if self.host.get().is_some() {
             // The files travel with the snapshot: a plugin's `add` (which takes no files) or `remove` drops a skill's
             // files, `update` keeps them (`Skill` editor).
-            let value = json!({ "skills": builtin.iter().map(skill_json).collect::<Vec<_>>(), "files": skill_files_json(&builtin) });
+            let value = json!({ "skills": skills.iter().map(skill_json).collect::<Vec<_>>(), "files": skill_files_json(&skills) });
             let out = self.transform(&location.key, "skill", value).await;
             let mut files = skill_files_from_json(out.get("files"));
-            out.get("skills")
+            let mut origins: HashMap<String, oc_config::sources::SkillOrigin> =
+                skills.into_iter().filter_map(|skill| Some((skill.id, skill.origin?))).collect();
+            skills = out
+                .get("skills")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default()
                 .iter()
                 .filter_map(skill_from_json)
                 .map(|mut skill| {
-                    skill.files = files.remove(&skill.id).unwrap_or_default();
+                    let mut kept = files.remove(&skill.id).unwrap_or_default();
+                    if let Some(mark) = kept.iter().position(|(path, _)| path == ORIGIN_MARK) {
+                        kept.remove(mark);
+                        skill.origin = origins.remove(&skill.id);
+                    }
+                    skill.files = kept;
                     skill
                 })
-                .collect()
-        } else {
-            builtin
-        };
-        // `opencode.browser` (a `post` plugin before the compatibility and skill config plugins) adds its skill.
-        let mut builtin = builtin;
-        if self.builtin_enabled(&location.key, "opencode.browser") {
-            crate::skills::add(&mut builtin, crate::skills::browser());
+                .collect();
         }
-        let compat = self.builtin_enabled(&location.key, "opencode.config.compatibility");
-        let config = self.builtin_enabled(&location.key, "opencode.config.skill");
-        let mut skills = crate::skills::with_sources(builtin, location, global, compat, config).await;
-        // `opencode.mcp.skill` registers the skills MCP servers serve after every other source,
-        // under IDs no other skill has.
-        if self.builtin_enabled(&location.key, "opencode.mcp.skill")
-            && let Some(mcp) = crate::mcp_skills::get(&location.key)
-        {
-            let local: std::collections::HashSet<String> = skills.iter().map(|s| s.id.clone()).collect();
-            skills.extend(mcp.skills(&|id| local.contains(id)));
+        // `opencode.browser` (a `post` plugin) adds its skill unless one on disk or a plugin's took its ID (2.7.0).
+        if self.builtin_enabled(&location.key, "opencode.browser") && !skills.iter().any(|s| s.id == "browser") {
+            skills.push(crate::skills::browser());
         }
         let policies = self.policies(location);
         skills.retain(|skill| crate::policy::skill_allowed(&policies, &skill.id));
         skills
+    }
+
+    /// The skill `id` as location `key` lists it now (`state.get().entries.get(id)` after a resolver registered it).
+    pub async fn skill_at(&self, key: &str, id: &str) -> Option<oc_config::sources::Skill> {
+        let location = self.locations.lock().get(key).and_then(|s| s.location.clone())?;
+        let version = self.app_info["version"].as_str().unwrap_or_default().to_string();
+        self.skills(&location, &self.global, &version).await.into_iter().find(|s| s.id == id)
     }
 
     /// References: plugins → configuration (`opencode.config.reference` is a `post` plugin).
@@ -2613,9 +2635,22 @@ fn skill_from_json(v: &Value) -> Option<oc_config::sources::Skill> {
     })
 }
 
+/// The path, which no file has, that marks an MCP server's skill among its files as they cross the sidecar: a plugin's
+/// `update` keeps it, and with it the skill's origin, while `add` and `remove` drop it, as they do upstream.
+const ORIGIN_MARK: &str = "";
+
 /// The skill domain's virtual files as they cross the sidecar: `[[id, [[path, text], ...]], ...]` (`Skill.Data.files`).
 fn skill_files_json(skills: &[oc_config::sources::Skill]) -> Value {
-    Value::Array(skills.iter().filter(|s| !s.files.is_empty()).map(|s| json!([s.id, s.files])).collect())
+    Value::Array(
+        skills
+            .iter()
+            .filter(|s| !s.files.is_empty() || s.origin.is_some())
+            .map(|s| {
+                let mark = s.origin.is_some().then(|| (ORIGIN_MARK.to_string(), String::new()));
+                json!([s.id, mark.iter().chain(&s.files).collect::<Vec<_>>()])
+            })
+            .collect(),
+    )
 }
 
 fn skill_files_from_json(v: Option<&Value>) -> HashMap<String, Vec<(String, String)>> {
@@ -3405,7 +3440,11 @@ mod tests {
     fn the_2_4_5_builtins_in_upstream_order() {
         let ids = super::internal_plugins();
         let after = |list: &[String], id: &str| list[list.iter().position(|x| x == id).unwrap() + 1].clone();
-        assert_eq!(ids.pre.last().unwrap(), "opencode.warming");
+        // 2.7.0: the skill plugins come before the external ones.
+        assert_eq!(after(&ids.pre, "opencode.warming"), "opencode.config.compatibility");
+        assert_eq!(after(&ids.pre, "opencode.config.compatibility"), "opencode.config.skill");
+        assert_eq!(after(&ids.pre, "opencode.config.skill"), "opencode.mcp.skill");
+        assert_eq!(ids.pre.last().unwrap(), "opencode.mcp.skill");
         assert_eq!(ids.post.first().unwrap(), "opencode.config.instruction");
         assert_eq!(after(&ids.pre, "opencode.tool.automation"), "opencode.tool.cancel");
         // 2.6.7: `wait` (2.6.4, between `cancel` and `cd`) is gone.
@@ -3421,8 +3460,6 @@ mod tests {
         assert_eq!(after(&ids.pre, "opencode.provider.kong"), "opencode.provider.litellm");
         assert_eq!(after(&ids.pre, "opencode.provider.litellm"), "opencode.provider.llmgateway");
         assert_eq!(after(&ids.pre, "opencode.tool.subagent"), "opencode.tool.codemode-agents");
-        assert_eq!(after(&ids.post, "opencode.config.skill"), "opencode.mcp.skill");
-        assert_eq!(after(&ids.post, "opencode.mcp.skill"), "opencode.config.identity");
         // 2.6.4: gateway discovery right after config's provider plugin.
         assert_eq!(after(&ids.post, "opencode.config.provider"), "opencode.provider.discovery");
         assert_eq!(after(&ids.post, "opencode.provider.discovery"), "opencode.provider.dynamic");
@@ -3444,6 +3481,12 @@ mod tests {
         };
         let json = skill_files_json(&[skill("deploy", vec![("a.md", "A"), ("b/c.sh", "C")]), skill("plain", vec![])]);
         assert_eq!(json, serde_json::json!([["deploy", [["a.md", "A"], ["b/c.sh", "C"]]]]));
+        // An MCP server's skill is marked, so a plugin that changes it keeps where it came from.
+        let served = oc_config::sources::Skill {
+            origin: Some(oc_config::sources::SkillOrigin { server: "docs".into(), version: "sha256:1".into() }),
+            ..skill("docs:deploy", vec![])
+        };
+        assert_eq!(skill_files_json(&[served]), serde_json::json!([["docs:deploy", [["", ""]]]]));
         let back = skill_files_from_json(Some(&json));
         assert_eq!(back.len(), 1);
         assert_eq!(back["deploy"], vec![("a.md".to_string(), "A".to_string()), ("b/c.sh".to_string(), "C".to_string())]);

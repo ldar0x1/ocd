@@ -194,10 +194,8 @@ impl Engine {
             metadata: body.metadata.map(conv).transpose()?,
             permissions: body.permissions.map(conv).transpose()?,
         };
+        // Creating a session loads nothing: its location boots with the first request that needs it.
         let session = self.app.sessions.create(input).await.map_err(session_error)?;
-        // Upstream activates the session's location right away (`project.updated` follows
-        // `session.created`); boot it here too so location events keep that order.
-        let _ = self.locations.get(&session.location.directory).await;
         self.session_api(&session)
     }
 

@@ -205,6 +205,52 @@ async fn plugin_tools_without_an_input_schema() {
     assert_eq!(result["content"], json!([{ "type": "text", "text": "pong {\"any\":1}" }]));
 }
 
+/// tool-execute.test.ts (2.7.0, #70267): undefined fields of a plugin tool's metadata are dropped and other values that
+/// are not JSON fail the call; progress and failures go without them, and an `execute.after` hook is held to the same.
+#[tokio::test]
+async fn plugin_tool_metadata_is_json() {
+    require_bun!();
+    let s = setup();
+    s.host.load(request(&s, vec![add(fixture("metadata-plugin"), json!({}))])).await;
+    let tools = s.host.transform(&s.location, "tool", json!({ "tools": [], "namespaces": [] })).await.unwrap();
+    let handle = oc_plugin::protocol::function_handle(&tools["tools"][0]["execute"]).unwrap().to_string();
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let call = async |kind: &str, place: &str| {
+        let sink = progress.clone();
+        let input = json!({ "kind": kind, "where": place });
+        s.host.execute_tool(&s.location, &handle, input, context("call_1"), Some(Arc::new(move |m| sink.lock().push(m)))).await
+    };
+    let after = async |kind: &str, status: &str| {
+        let mut event = json!({ "tool": "report", "sessionID": "ses_test", "agent": "build", "messageID": "msg_test", "id": "call_1", "input": { "kind": kind }, "status": status });
+        match status {
+            "error" => event["error"] = json!({ "message": "failed" }),
+            _ => event["result"] = json!({ "content": [{ "type": "text", "text": "ok" }] }),
+        }
+        s.host.trigger_hook(&s.location, "tool.execute.after", event).await
+    };
+    let sparse = json!({ "advisor": { "model": "x/y" }, "list": [1, null] });
+    assert_eq!(call("sparse", "result").await.unwrap()["metadata"], sparse);
+    assert_eq!(call("sparse", "error").await.unwrap_err().metadata, Some(sparse.clone()));
+    assert_eq!(after("sparse", "completed").await.unwrap()["result"]["metadata"], sparse);
+    assert_eq!(after("sparse", "error").await.unwrap()["error"], json!({ "message": "failed", "metadata": sparse }));
+    for kind in ["bigint", "cyclic", "getter", "date"] {
+        let error = call(kind, "result").await.unwrap_err();
+        assert!(error.tool_error, "{kind}: {error:?}");
+        assert_eq!(error.message, "Tool returned non-JSON metadata", "{kind}");
+        // `Tool.Error`'s own constructor refuses a field that throws.
+        if kind != "getter" {
+            let error = call(kind, "error").await.unwrap_err();
+            assert_eq!((error.message.as_str(), error.metadata), ("failed", None), "{kind}");
+        }
+        assert!(call(kind, "progress").await.unwrap().get("metadata").is_none(), "{kind}");
+        assert!(after(kind, "completed").await.unwrap_err().to_string().contains("Tool returned non-JSON metadata"), "{kind}");
+        assert_eq!(after(kind, "error").await.unwrap()["error"], json!({ "message": "failed" }), "{kind}");
+    }
+    assert!(progress.lock().is_empty());
+    call("sparse", "progress").await.unwrap();
+    assert_eq!(*progress.lock(), vec![sparse]);
+}
+
 #[tokio::test]
 async fn promise_plugin_tool_command_and_hook() {
     require_bun!();

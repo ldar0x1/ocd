@@ -41,7 +41,7 @@ Goal (user request): an exact behavioral replica of **opencode v2** in Rust — 
   window − max(10%,16k), keep 15k) are in spec 03.
 
 ## Assets copied verbatim (`assets/`)
-`prompt/system/*.txt` (default.txt = runner system.txt; anthropic/gpt/gpt-astra/kimi/meta/trinity),
+`prompt/system/*.txt` (default.txt = runner system.txt; anthropic/gpt/gpt-astra/kimi/meta),
 `prompt/command/{initialize,review}.txt`, `prompt/agent/{explore,title,summary}.txt`, `skill/{opencode,report}.md`,
 `tool/patch.txt`, `themes/` (34 incl. `v2/opencode.json`), `models-dev/snapshot.txt` (5.3 MB),
 `openapi.json`, `sql/schema.sql`, `sql/migration_ids.txt`, `sql/migration/*.sql` (49; statements split by
@@ -91,7 +91,7 @@ and `docs/PORTING.md`; tell it to continue from the existing code in its crate.
   Plan: `edit * deny`, `edit {home}/.opencode/plan/* allow`, plan reminders spec 03 §2.8.5.
 - Request assembly: system = [agent.system || system.txt with `${OPENCODE_TOOL_GUIDANCE}` lines, identity block
   `# Your Model` at index 1, instruction baseline]; model-family prompt overrides by catalog id substring
-  (gpt/gpt+astra override, claude append, kimi, trinity, muse=meta with `{{MODEL_NAME}}`).
+  (gpt/gpt+astra override, claude append, kimi, muse=meta with `{{MODEL_NAME}}`).
 - Headers: x-opencode-session-id, x-opencode-parent-session-id, x-session-affinity, X-Session-Id,
   x-parent-session-id, User-Agent, x-opencode-project, x-opencode-session, x-opencode-client.
 - Output limit formula, media rules, history lowering: spec 03 §2.8.6–2.8.7.
