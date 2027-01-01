@@ -86,8 +86,15 @@ log_lock = threading.Lock()
 def log(entry):
     if not LOG:
         return
-    with log_lock, open(LOG, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    # Two `claude`s of one scenario can be alive at once, and an append is a seek and a write on Windows: without a
+    # lock across processes their lines can land on top of each other.
+    with log_lock, open(LOG + ".lock", "a+") as guard:
+        lock(guard)
+        try:
+            with open(LOG, "a") as f:
+                f.write(json.dumps(entry) + "\n")
+        finally:
+            unlock(guard)
 
 
 ARGS = sys.argv[1:]

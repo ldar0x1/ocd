@@ -104,7 +104,10 @@ impl Env {
     }
 
     fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.path().join("log.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        // A line still being written has no newline yet; the next read has it whole.
+        let text = std::fs::read_to_string(self.dir.path().join("log.jsonl")).unwrap_or_default();
+        let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+        whole.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
     fn spawns(&self) -> Vec<Value> {
