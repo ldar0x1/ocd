@@ -55,9 +55,18 @@ fn report_with(reason: &str, pending: &[(String, Duration)]) -> String {
     lines.join("\n")
 }
 
-/// `Duration.format`: whole seconds as `10s`.
-fn format(d: Duration) -> String {
-    format!("{}s", d.as_secs())
+/// `Duration.format`, to the millisecond: `10s`, `1m`, `1m 30s`, `100ms`.
+pub fn format_duration(d: Duration) -> String {
+    let millis = d.as_millis();
+    let parts = [
+        (millis / 86_400_000, "d"),
+        (millis / 3_600_000 % 24, "h"),
+        (millis / 60_000 % 60, "m"),
+        (millis / 1000 % 60, "s"),
+        (millis % 1000, "ms"),
+    ];
+    let text: Vec<String> = parts.iter().filter(|(n, _)| *n != 0).map(|(n, unit)| format!("{n}{unit}")).collect();
+    if text.is_empty() { "0".into() } else { text.join(" ") }
 }
 
 /// A stop signal started the teardown: arm the deadline and exit on a second signal.
@@ -73,9 +82,9 @@ pub fn begin_with(signal: &str, deadline: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(deadline);
         let pending = pending();
-        crate::term::write_stderr(&report_with(&format!("shutdown did not finish within {}", format(deadline)), &pending));
+        crate::term::write_stderr(&report_with(&format!("shutdown did not finish within {}", format_duration(deadline)), &pending));
         let listed: Vec<String> = pending.iter().map(|(label, since)| format!("{label} for {}ms", since.as_millis())).collect();
-        tracing::error!(deadline = %format(deadline), pending = %listed.join(","), "shutdown deadline exceeded");
+        tracing::error!(deadline = %format_duration(deadline), pending = %listed.join(","), "shutdown deadline exceeded");
         std::thread::sleep(LOG_FLUSH);
         std::process::exit(1);
     });
@@ -107,7 +116,10 @@ mod tests {
             report_with("shutdown did not finish within 10s", &[]),
             "shutdown did not finish within 10s; exiting. Still pending:\n  nothing tracked; the stuck finalizer is outside any LayerNode layer\n"
         );
-        assert_eq!(format(DEADLINE), "10s");
+        assert_eq!(format_duration(DEADLINE), "10s");
+        for (millis, text) in [(0, "0"), (100, "100ms"), (5_000, "5s"), (60_000, "1m"), (90_500, "1m 30s 500ms"), (90_000_000, "1d 1h")] {
+            assert_eq!(format_duration(Duration::from_millis(millis)), text);
+        }
     }
 
     #[test]
@@ -119,7 +131,9 @@ mod tests {
         let a = track("a");
         let b = track("b");
         drop(a);
-        assert_eq!(pending().iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["b"]);
+        // Other tests of this process track their children meanwhile.
+        let labels: Vec<String> = pending().into_iter().map(|(l, _)| l).filter(|l| !l.starts_with("child ")).collect();
+        assert_eq!(labels, ["b"]);
         drop(b);
     }
 }

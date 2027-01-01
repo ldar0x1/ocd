@@ -102,14 +102,43 @@ pub fn show_help(path: &[&str], errors: Vec<CliError>) -> anyhow::Error {
 
 /// The arguments as the log records them (`loggedArgs`, `index.ts`): `service set <key> <value>` and
 /// `service set env <name> <value>` carry secrets such as the password or a provider key, so everything after the
-/// key (or the variable name) is `<redacted>`. Flags and their values may come first, so the pair is found anywhere.
+/// key (or the variable name) is `<redacted>`, and so are the values of `--answer`, `--header`, `--env` and `--data`
+/// (2.7.0, #72487). Flags and their values may come first, so the pair is found anywhere. URLs keep only their scheme,
+/// host and path.
 pub fn logged_args(args: &[String]) -> Vec<String> {
     let set = (0..args.len()).find(|&i| args[i] == "service" && args.get(i + 1).is_some_and(|a| a == "set"));
     let kept = match set {
         None => args.len(),
         Some(i) => i + if args.get(i + 2).is_some_and(|a| a == "env") { 4 } else { 3 },
     };
-    args.iter().enumerate().map(|(i, a)| if i < kept { a.clone() } else { "<redacted>".to_string() }).collect()
+    const SECRET: [&str; 8] = ["--answer", "--header", "--env", "--data", "-H", "-d", "--H", "--d"];
+    const URLS: [&str; 2] = ["--url", "--server"];
+    let log = |(i, arg): (usize, &String)| {
+        let previous = if i == 0 { "" } else { args[i - 1].as_str() };
+        if i >= kept || SECRET.contains(&previous) {
+            return "<redacted>".to_string();
+        }
+        if URLS.contains(&previous) {
+            return logged_url(arg);
+        }
+        match arg.split_once('=') {
+            Some((flag, _)) if SECRET.contains(&flag) => format!("{flag}=<redacted>"),
+            Some((flag, url)) if URLS.contains(&flag) => format!("{flag}={}", logged_url(url)),
+            _ => arg.clone(),
+        }
+    };
+    args.iter().enumerate().map(log).collect()
+}
+
+/// `loggedUrl`: the query is `<redacted>` and the credentials before the host are dropped.
+fn logged_url(url: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, _)) => (base, "?<redacted>"),
+        None => (url, ""),
+    };
+    static CREDENTIALS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^((?:[^/?]*://)?)[^/?]*@").expect("a valid pattern"));
+    format!("{}{query}", CREDENTIALS.replace(base, "$1"))
 }
 
 impl Invocation {
@@ -413,6 +442,42 @@ mod tests {
             (vec!["run", "service", "set"], vec!["run", "service", "set"]),
         ] {
             assert_eq!(logged_args(&strings(&args)), strings(&logged), "{args:?}");
+        }
+    }
+
+    // `secret_flags_keep_their_values_out_of_the_logged_arguments` (2.7.0's own vectors, #72487), then URLs that are
+    // no more than part of one.
+    #[test]
+    fn secret_flag_values_stay_out_of_the_log() {
+        let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cases: [(&[&str], &[&str]); 9] = [
+            (
+                &["auth", "login", "openai", "--answer", "key=sk-1", "--answer=org=org-2"],
+                &["auth", "login", "openai", "--answer", "<redacted>", "--answer=<redacted>"],
+            ),
+            (
+                &["mcp", "add", "s", "--url", "https://x", "--header", "Authorization=Bearer t", "--env=KEY=v"],
+                &["mcp", "add", "s", "--url", "https://x", "--header", "<redacted>", "--env=<redacted>"],
+            ),
+            (
+                &["api", "POST", "/session", "-H", "Authorization:Basic a", "-H=X:b", "-d", "{}", "--data={}"],
+                &["api", "POST", "/session", "-H", "<redacted>", "-H=<redacted>", "-d", "<redacted>", "--data=<redacted>"],
+            ),
+            (
+                &["api", "POST", "/session", "--H", "X:a", "--d={}"],
+                &["api", "POST", "/session", "--H", "<redacted>", "--d=<redacted>"],
+            ),
+            (
+                &["mcp", "add", "s", "--url", "https://u:p@x.dev/mcp?apiKey=k", "--server=http://u@127.0.0.1:9"],
+                &["mcp", "add", "s", "--url", "https://x.dev/mcp?<redacted>", "--server=http://127.0.0.1:9"],
+            ),
+            (&["--server", "u:p@host:1/a@b"], &["--server", "host:1/a@b"]),
+            (&["--url", "https://x.dev/a@b?u@c\nd"], &["--url", "https://x.dev/a@b?<redacted>"]),
+            (&["--url=https://a@b@x.dev", "--url=", "--url"], &["--url=https://x.dev", "--url=", "--url"]),
+            (&["--data", "--url", "https://u@x.dev"], &["--data", "<redacted>", "https://x.dev"]),
+        ];
+        for (args, logged) in cases {
+            assert_eq!(logged_args(&strings(args)), strings(logged), "{args:?}");
         }
     }
 

@@ -589,8 +589,11 @@ async fn execute(server: &connection::Resolved, input: &RunInput, exit: Arc<Atom
             Err(e) => return Err(e),
         },
     };
+    // A fork is a new session, so it takes an explicit title and archive flag; a plain resume keeps its own (2.7.0,
+    // #76368).
+    let fresh = !target.resume || input.fork;
     let title = match &input.title {
-        Some(title) if !target.resume => Some(if title.is_empty() {
+        Some(title) if fresh => Some(if title.is_empty() {
             let units: Vec<u16> = message.encode_utf16().collect();
             let head = String::from_utf16_lossy(&units[..units.len().min(50)]);
             format!("{head}{}", if units.len() > 50 { "..." } else { "" })
@@ -600,7 +603,7 @@ async fn execute(server: &connection::Resolved, input: &RunInput, exit: Arc<Atom
         _ => None,
     };
     // Archive before the first prompt is admitted, so the run never reaches an inbox as working or finished.
-    let archived = input.archived && (!target.resume || input.fork);
+    let archived = input.archived && fresh;
     if title.is_some() || archived {
         let mut body = Map::new();
         if let Some(title) = title {

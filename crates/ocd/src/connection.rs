@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use oc_util::Global;
@@ -36,23 +37,30 @@ pub struct Standalone {
     _tracked: crate::shutdown::Tracked,
 }
 
+/// `readyTimeout`: how long to wait for the server's ready line before giving up (2.7.0, #68571).
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl Standalone {
     /// `Standalone.start()`
     pub fn start(global_cwd: &std::path::Path) -> anyhow::Result<(Standalone, Endpoint)> {
+        Self::start_with(&[&service::self_exe(), "serve", "--stdio", "--port", "0"], global_cwd, READY_TIMEOUT)
+    }
+
+    fn start_with(command: &[&str], global_cwd: &std::path::Path, ready_timeout: Duration) -> anyhow::Result<(Standalone, Endpoint)> {
         let password = oc_server::service::generate_password();
-        let exe = service::self_exe();
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args(["serve", "--stdio", "--port", "0"])
+        let mut cmd = std::process::Command::new(command[0]);
+        cmd.args(&command[1..])
             .current_dir(global_cwd)
             .env("OPENCODE_PASSWORD", &password)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if std::env::var("OPENCODE_PRINT_LOGS").as_deref() == Ok("1") { Stdio::inherit() } else { Stdio::null() });
-        let mut child = cmd.spawn()?;
-        let label: Vec<u16> = format!("child {} running: {exe} serve --stdio --port 0", child.id()).encode_utf16().take(200).collect();
+        let child = cmd.spawn()?;
+        let label: Vec<u16> = format!("child {} running: {}", child.id(), command.join(" ")).encode_utf16().take(200).collect();
         let label = String::from_utf16_lossy(&label);
-        let tracked = crate::shutdown::track(label);
-        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Standalone server exited before reporting readiness"))?;
+        // Owned from here on, so every failure below stops the child.
+        let mut server = Standalone { child, _tracked: crate::shutdown::track(label) };
+        let stdout = server.child.stdout.take().ok_or_else(|| anyhow::anyhow!("Standalone server exited before reporting readiness"))?;
         let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -74,14 +82,18 @@ impl Standalone {
                 let _ = tx.send(None);
             }
         });
-        let line = rx.recv().ok().flatten();
-        let Some(line) = line else {
-            let _ = child.kill();
-            anyhow::bail!("Standalone server exited before reporting readiness");
+        // A child that stalls without exiting would otherwise leave the caller waiting forever.
+        let line = match rx.recv_timeout(ready_timeout) {
+            Ok(Some(line)) => line,
+            Err(RecvTimeoutError::Timeout) => anyhow::bail!(
+                "Standalone server did not report readiness within {}; set OPENCODE_PRINT_LOGS=1 to see its logs",
+                crate::shutdown::format_duration(ready_timeout)
+            ),
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => anyhow::bail!("Standalone server exited before reporting readiness"),
         };
         let ready: serde_json::Value = serde_json::from_str(&line)?;
         let url = ready.get("url").and_then(|u| u.as_str()).ok_or_else(|| anyhow::anyhow!("Invalid standalone readiness line"))?;
-        Ok((Standalone { child, _tracked: tracked }, Endpoint { url: url.to_string(), password: Some(password) }))
+        Ok((server, Endpoint { url: url.to_string(), password: Some(password) }))
     }
 
     /// Wait for the child to exit (blocking); `(code, signal)`.
@@ -230,4 +242,46 @@ pub async fn resolve(global: &Global, args: Args<'_>) -> anyhow::Result<Resolved
         },
     };
     Ok(Resolved { endpoint, service: Some(options), standalone: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// standalone.test.ts (2.7.0): "standalone start fails when the server never reports readiness".
+    #[test]
+    fn start_fails_and_stops_a_server_that_never_reports_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let command: &[&str] = if cfg!(windows) {
+            &["powershell", "-NoProfile", "-Command", "Set-Content pid.tmp $PID; Move-Item pid.tmp pid; Start-Sleep 600"]
+        } else {
+            &["sh", "-c", "echo $$ > pid.tmp && mv pid.tmp pid && exec sleep 600"]
+        };
+        // A loaded machine may not have started the child within the first limit; then a longer one tells.
+        for (seconds, text) in [(2, "2s"), (20, "20s"), (60, "1m")] {
+            let Err(error) = Standalone::start_with(command, dir.path(), Duration::from_secs(seconds)) else { panic!("the child reported readiness") };
+            assert_eq!(
+                error.to_string(),
+                format!("Standalone server did not report readiness within {text}; set OPENCODE_PRINT_LOGS=1 to see its logs")
+            );
+            let Ok(pid) = std::fs::read_to_string(&pid) else { continue };
+            #[cfg(unix)]
+            {
+                let pid: i32 = pid.trim().parse().unwrap();
+                // SAFETY: signal 0 only asks whether the process is there.
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the child {pid} still runs");
+            }
+            let _ = pid;
+            return;
+        }
+        panic!("the child never started");
+    }
+
+    #[test]
+    fn start_fails_when_the_server_exits_first() {
+        let command: &[&str] = if cfg!(windows) { &["cmd", "/c", "exit 3"] } else { &["sh", "-c", "exit 3"] };
+        let Err(error) = Standalone::start_with(command, &std::env::temp_dir(), READY_TIMEOUT) else { panic!("started") };
+        assert_eq!(error.to_string(), "Standalone server exited before reporting readiness");
+    }
 }

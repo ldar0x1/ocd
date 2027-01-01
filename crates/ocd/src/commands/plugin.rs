@@ -155,8 +155,11 @@ async fn tui_items(global: &Global, selected: Option<&str>) -> Vec<Item> {
     let bun = oc_plugin::bun::BunResolver::new(global.bin.clone()).resolve().await;
     let mut out = Vec::new();
     for target in targets {
-        let (installed, _) = npm.resolve(&target);
+        let (installed, present) = npm.resolve(&target);
+        // An install that never completed (interrupted at startup) leaves nothing to check, so updating installs it
+        // (2.7.0, #69760).
         let checked = match &bun {
+            _ if !present => Ok(true),
             Ok(bun) => npm.check(bun, &target).await.map_err(|e| e.to_string()),
             Err(e) => Err(e.clone()),
         };

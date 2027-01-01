@@ -3,57 +3,10 @@
 
 mod common;
 
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-use axum::{Router, body::Body, response::Response};
-use serde_json::{Value, json};
-
-type Reply = Arc<dyn Fn(&str, &str, &str) -> Option<Value> + Send + Sync>;
-
-/// A fake API: `/api/info` answers, `reply(method, path, query)` decides the rest (`None` is a 204), and every
-/// request is logged as `METHOD path?query`.
-fn start(reply: Reply) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let log = requests.clone();
-    let app = Router::new().fallback(move |request: axum::extract::Request| {
-        let reply = reply.clone();
-        let log = log.clone();
-        async move {
-            let path = request.uri().path().to_string();
-            let query = request.uri().query().map(|q| urlencoding_decode(q)).unwrap_or_default();
-            let method = request.method().to_string();
-            log.lock().unwrap().push(format!("{method} {path}?{query}"));
-            let json = |v: Value| Response::builder().header("content-type", "application/json").body(Body::from(v.to_string())).unwrap();
-            if path == "/api/info" {
-                return json(json!({"version": "test", "pid": 0, "urls": [], "paths": {"tmp": "/tmp"}}));
-            }
-            match reply(&method, &path, &query) {
-                Some(v) => json(v),
-                None => Response::builder().status(204).body(Body::empty()).unwrap(),
-            }
-        }
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async move {
-            let l = tokio::net::TcpListener::from_std(listener).unwrap();
-            axum::serve(l, app).await.unwrap();
-        });
-    });
-    (port, requests)
-}
-
-fn urlencoding_decode(q: &str) -> String {
-    url::form_urlencoded::parse(q.as_bytes()).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
-}
-
-fn located(data: Value) -> Value {
-    json!({"location": {"directory": "/workspace", "project": {"id": "proj_test", "directory": "/workspace"}}, "data": data})
-}
+use common::api::{located, start};
+use serde_json::json;
 
 /// `auth.test.ts` "removes a selected stored credential once the global config Location's plugins are loaded".
 #[test]

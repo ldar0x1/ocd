@@ -179,8 +179,16 @@ fn style(v: &str, code: &str, color: bool) -> String {
     if color { format!("\x1b[{code}m{v}\x1b[0m") } else { v.to_string() }
 }
 
+/// `Number.prototype.toFixed` of a non-negative number: a value halfway between two results goes up (`1.25` is `1.3`),
+/// where `format!` takes the even digit.
+fn to_fixed(v: f64, digits: usize) -> String {
+    // Halfway means an odd multiple of `2^-(digits + 1)`; scaling by a power of two is exact.
+    let halfway = (v * 2f64.powi(digits as i32 + 1)) % 2.0 == 1.0;
+    format!("{:.digits$}", if halfway { v.next_up() } else { v })
+}
+
 fn trim_decimal(v: f64) -> String {
-    let s = format!("{v:.1}");
+    let s = to_fixed(v, 1);
     s.strip_suffix(".0").map(String::from).unwrap_or(s)
 }
 
@@ -198,19 +206,20 @@ pub fn grouped(n: i64) -> String {
 }
 
 pub fn format_number(v: f64) -> String {
-    if v >= 1e9 {
-        format!("{}b", trim_decimal(v / 1e9))
-    } else if v >= 1e6 {
-        format!("{}m", trim_decimal(v / 1e6))
-    } else if v >= 1e3 {
-        format!("{}k", trim_decimal(v / 1e3))
-    } else {
-        grouped(v.round() as i64)
+    if v < 1e3 {
+        return grouped(v.round() as i64);
     }
+    // The unit is picked after rounding, so 999,960 is 1m rather than 1000k (2.7.0, #76493).
+    for (scale, unit) in [(1e3, "k"), (1e6, "m")] {
+        if to_fixed(v / scale, 1).parse::<f64>().is_ok_and(|n| n < 1e3) {
+            return format!("{}{unit}", trim_decimal(v / scale));
+        }
+    }
+    format!("{}b", trim_decimal(v / 1e9))
 }
 
 pub fn format_percent(v: f64) -> String {
-    if v >= 10.0 { format!("{v:.1}%") } else { format!("{v:.2}%") }
+    format!("{}%", to_fixed(v, if v >= 10.0 { 1 } else { 2 }))
 }
 
 fn format_duration(v: f64) -> String {
@@ -302,7 +311,7 @@ pub fn render(stats: &Value, o: &Options) -> String {
         let cached = if input == 0.0 { 0.0 } else { n(stats, "/tokens/cache/read") / input * 100.0 };
         let row = |l: &str, v: String| format!("  {l:<20}{v}");
         lines.push("COST & TOKENS".into());
-        lines.push(row("cost", format!("${:.2}", n(stats, "/cost"))));
+        lines.push(row("cost", format!("${}", to_fixed(n(stats, "/cost"), 2))));
         lines.push(row("input", format_number(n(stats, "/tokens/input"))));
         lines.push(row("output", format_number(n(stats, "/tokens/output"))));
         lines.push(row("reasoning", format_number(n(stats, "/tokens/reasoning"))));
@@ -332,10 +341,10 @@ pub fn render(stats: &Value, o: &Options) -> String {
                 for m in shown {
                     lines.push(truncate(&label(m), o.width));
                     lines.push(format!(
-                        "  {} tokens · {} steps · ${:.2}",
+                        "  {} tokens · {} steps · ${}",
                         format_number(total_tokens(m.get("tokens").unwrap_or(&Value::Null))),
                         format_number(n(m, "/steps")),
-                        n(m, "/cost")
+                        to_fixed(n(m, "/cost"), 2)
                     ));
                 }
             } else {
@@ -345,7 +354,7 @@ pub fn render(stats: &Value, o: &Options) -> String {
                         &label(m),
                         &format_number(total_tokens(m.get("tokens").unwrap_or(&Value::Null))),
                         &format_number(n(m, "/steps")),
-                        &format!("${:.2}", n(m, "/cost")),
+                        &format!("${}", to_fixed(n(m, "/cost"), 2)),
                     ));
                 }
             }
@@ -527,6 +536,28 @@ mod tests {
         assert_eq!(format_percent(32.258), "32.3%");
         assert_eq!(format_percent(3.0), "3.00%");
         assert_eq!(grouped(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn halves_round_up_as_to_fixed_does() {
+        for (v, digits, text) in [(1.25, 1, "1.3"), (1.75, 1, "1.8"), (1.05, 1, "1.1"), (1.15, 1, "1.1"), (0.125, 2, "0.13"), (0.375, 2, "0.38"), (1.005, 2, "1.00"), (0.0, 2, "0.00"), (3.0, 1, "3.0")] {
+            assert_eq!(to_fixed(v, digits), text, "{v}");
+        }
+    }
+
+    // stats.test.ts (2.7.0): "moves to the next unit when rounding reaches it"
+    #[test]
+    fn moves_to_the_next_unit_when_rounding_reaches_it() {
+        let stats = json!({
+            "sessions": 1, "prompts": 1, "steps": 1, "subagents": 0, "cost": 0,
+            "tokens": {"input": 999_949, "output": 999_960, "reasoning": 999_960_000, "cache": {"read": 999_500, "write": 1_250_000}},
+            "tools": {"mode": "none"},
+        });
+        let o = Options { label: "2026 so far".into(), scope: "all projects".into(), models: false, tools: false, cost: true, limit: 5, color: false, width: 80 };
+        let output = render(&stats, &o);
+        for row in ["input               999.9k", "output              1m", "reasoning           1b", "cache read          999.5k", "cache write         1.3m"] {
+            assert!(output.contains(row), "{row}\n{output}");
+        }
     }
 
     #[test]

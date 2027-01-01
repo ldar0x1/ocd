@@ -463,28 +463,59 @@ async fn debug_config(global: &Global) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// `PluginsNotLoadedError` (2.7.0, #67954).
+#[derive(Debug)]
+pub struct PluginsNotLoaded {
+    directory: String,
+    timeout: std::time::Duration,
+}
+
+impl std::fmt::Display for PluginsNotLoaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let timeout = crate::shutdown::format_duration(self.timeout);
+        write!(f, "No plugins were active in {} after {timeout}, so the result would be incomplete", self.directory)
+    }
+}
+
+impl std::error::Error for PluginsNotLoaded {}
+
+const PLUGINS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `waitForPlugins` (`services/plugin-startup.ts`): catalog reads return whatever is loaded, and a cold location
 /// lists no plugins until its first activation. One-shot commands read once and exit, so they give that activation
-/// a moment: `plugin.list` every 25 ms until it lists any, for up to 5 seconds; errors are ignored.
-pub async fn wait_for_plugins(client: &crate::client::Client, directory: &str) {
+/// a moment: `plugin.list` every 25 ms until it lists any, for up to 5 seconds, then an error (2.7.0), which `models`
+/// and `debug agents` report and the `auth` commands ignore. A failed request is left to the read that follows.
+pub async fn wait_for_plugins(client: &crate::client::Client, directory: &str) -> Result<(), PluginsNotLoaded> {
+    wait_for_plugins_within(client, directory, PLUGINS_TIMEOUT).await
+}
+
+async fn wait_for_plugins_within(client: &crate::client::Client, directory: &str, timeout: std::time::Duration) -> Result<(), PluginsNotLoaded> {
     let start = std::time::Instant::now();
     loop {
         match client.call("plugin.list", Req::new().location(directory)).await {
-            Ok(v) if v.get("data").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) => return,
-            Err(_) => return,
+            Ok(v) if v.get("data").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) => return Ok(()),
+            Err(_) => return Ok(()),
             _ => {}
         }
         let next = std::time::Duration::from_millis(25);
-        if start.elapsed() + next > std::time::Duration::from_secs(5) {
-            return;
+        if start.elapsed() + next > timeout {
+            return Err(PluginsNotLoaded { directory: directory.to_string(), timeout });
         }
         tokio::time::sleep(next).await;
     }
 }
 
+/// `reportPluginsNotLoaded`: for commands that print a catalog for scripts, the message on stderr and exit code 1.
+fn report_plugins_not_loaded(error: PluginsNotLoaded) -> i32 {
+    write_stderr(&format!("{error}{EOL}"));
+    1
+}
+
 async fn debug_agents(global: &Global) -> anyhow::Result<i32> {
     let server = connection::resolve(global, Args::default()).await?;
-    wait_for_plugins(&server.client(), &cwd()).await;
+    if let Err(e) = wait_for_plugins(&server.client(), &cwd()).await {
+        return Ok(report_plugins_not_loaded(e));
+    }
     let response = server.client().call("agent.list", Req::new().location(&cwd())).await?;
     let mut agents = response.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
     agents.sort_by(|a, b| {
@@ -499,7 +530,9 @@ async fn debug_agents(global: &Global) -> anyhow::Result<i32> {
 
 async fn models(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let server = connection::resolve(global, server_args(input)).await?;
-    wait_for_plugins(&server.client(), &cwd()).await;
+    if let Err(e) = wait_for_plugins(&server.client(), &cwd()).await {
+        return Ok(report_plugins_not_loaded(e));
+    }
     let response = server.client().call("model.list", Req::new().location(&cwd())).await?;
     let mut models: Vec<String> = response
         .get("data")
@@ -599,7 +632,7 @@ async fn api(global: &Global, input: &Input) -> anyhow::Result<i32> {
         headers.insert("authorization".into(), ("authorization".into(), a));
     }
     for h in input.list("header") {
-        let index = h.find(':').filter(|i| *i >= 1).ok_or_else(|| anyhow::anyhow!("Invalid header, expected name:value: {h}"))?;
+        let index = h.find(':').filter(|i| *i >= 1).ok_or_else(|| anyhow::anyhow!("Invalid header, expected name:value"))?;
         let name = h[..index].trim().to_string();
         headers.insert(name.to_lowercase(), (name, h[index + 1..].trim().to_string()));
     }
@@ -610,7 +643,9 @@ async fn api(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let list: Vec<(String, String)> = headers.into_values().collect();
     let response = client.raw(&method, &path, &list, body).await?;
     let status = response.status();
-    write_body(response.bytes_stream(), &mut std::io::stdout()).await;
+    let mut stdout = std::io::stdout();
+    let newline = std::io::IsTerminal::is_terminal(&stdout);
+    write_body(response.bytes_stream(), &mut stdout, newline).await;
     if !status.is_success() {
         write_stderr(&format!("HTTP {} {}{EOL}", status.as_u16(), status.canonical_reason().unwrap_or("")));
         return Ok(1);
@@ -620,8 +655,9 @@ async fn api(global: &Global, input: &Input) -> anyhow::Result<i32> {
 
 /// `writeBody` (2.4.5, #67856): each chunk is written as it arrives, so a streaming response such as `/api/event`
 /// shows up before it ends. A stream like that never ends on its own, so reading stops once the output closes
-/// (`| head -1`). A newline follows unless the last byte written was one.
-pub async fn write_body<S, B, E, W>(body: S, output: &mut W)
+/// (`| head -1`). With `newline` (stdout is a terminal), one follows unless the last byte written was one; output to a
+/// file or pipe is written byte for byte (2.7.0, #75796).
+pub async fn write_body<S, B, E, W>(body: S, output: &mut W, newline: bool)
 where
     S: futures::Stream<Item = Result<B, E>>,
     B: AsRef<[u8]>,
@@ -643,7 +679,7 @@ where
         }
         last = chunk.last().copied();
     }
-    if last.is_some_and(|b| b != b'\n') {
+    if newline && last.is_some_and(|b| b != b'\n') {
         let _ = output.write_all(EOL.as_bytes()).and_then(|()| output.flush());
     }
 }
@@ -1190,7 +1226,7 @@ mod tests {
                 Ok(b"data: two".to_vec())
             }),
         );
-        write_body(body, &mut out).await;
+        write_body(body, &mut out, true).await;
         assert_eq!(String::from_utf8(data.borrow().clone()).unwrap(), format!("data: one\ndata: two{EOL}"));
     }
 
@@ -1198,11 +1234,66 @@ mod tests {
     async fn api_adds_no_newline_after_one_and_nothing_for_an_empty_body() {
         let data = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut out = Out { data: data.clone(), writes_left: usize::MAX };
-        write_body(futures::stream::iter([Ok::<_, ()>(b"{}\n".to_vec())]), &mut out).await;
+        write_body(futures::stream::iter([Ok::<_, ()>(b"{}\n".to_vec())]), &mut out, true).await;
         assert_eq!(data.borrow().as_slice(), b"{}\n");
         data.borrow_mut().clear();
-        write_body(futures::stream::iter([Ok::<_, ()>(Vec::new())]), &mut out).await;
+        write_body(futures::stream::iter([Ok::<_, ()>(Vec::new())]), &mut out, true).await;
         assert!(data.borrow().is_empty());
+    }
+
+    /// A server answering every request with `reply(call number)`, and its client; counts the calls.
+    async fn plugin_server(reply: fn(usize) -> (u16, Value)) -> (crate::client::Client, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().fallback(move || {
+            let (status, body) = reply(seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            async move { (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body)) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (crate::client::Client::new(&crate::client::Endpoint { url, password: None }), calls)
+    }
+
+    fn plugins(data: Value) -> Value {
+        serde_json::json!({"location": {"directory": "/project"}, "data": data})
+    }
+
+    // plugin-startup.test.ts (2.7.0): "waits until plugins are listed"
+    #[tokio::test]
+    async fn waits_until_plugins_are_listed() {
+        let (client, calls) = plugin_server(|call| (200, plugins(if call < 3 { serde_json::json!([]) } else { serde_json::json!([{}]) }))).await;
+        // A wide limit: only the calls are of interest here.
+        wait_for_plugins_within(&client, "/project", std::time::Duration::from_secs(60)).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    // "fails instead of returning silently when plugins never finish loading"
+    #[tokio::test]
+    async fn fails_when_plugins_never_finish_loading() {
+        let (client, _) = plugin_server(|_| (200, plugins(serde_json::json!([])))).await;
+        let error = wait_for_plugins_within(&client, "/project", std::time::Duration::from_millis(100)).await.unwrap_err();
+        assert_eq!(error.to_string(), "No plugins were active in /project after 100ms, so the result would be incomplete");
+    }
+
+    // "leaves a failed request to the read that follows"
+    #[tokio::test]
+    async fn leaves_a_failed_plugin_request_to_the_read_that_follows() {
+        let (client, calls) = plugin_server(|_| (500, serde_json::json!({"message": "offline"}))).await;
+        wait_for_plugins(&client, "/project").await.unwrap();
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    // api.test.ts (2.7.0): "writes binary output byte for byte", "writes text without a final newline unchanged when
+    // not adding one".
+    #[tokio::test]
+    async fn api_writes_a_body_unchanged_when_not_adding_a_newline() {
+        for body in [&[0x00u8, 0x01, 0xff][..], b"no final newline"] {
+            let data = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut out = Out { data: data.clone(), writes_left: usize::MAX };
+            write_body(futures::stream::iter([Ok::<_, ()>(body.to_vec())]), &mut out, false).await;
+            assert_eq!(data.borrow().as_slice(), body);
+        }
     }
 
     // api.test.ts (2.4.5): "stops reading when the output closes".
@@ -1217,7 +1308,7 @@ mod tests {
             count.set(count.get() + 1);
             Ok::<_, ()>(b"x".to_vec())
         });
-        write_body(body, &mut out).await;
+        write_body(body, &mut out, true).await;
         assert_eq!(data.borrow().as_slice(), b"x");
         assert_eq!(pulled.get(), 2);
     }

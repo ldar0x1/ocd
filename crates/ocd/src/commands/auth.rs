@@ -74,7 +74,8 @@ fn arr(v: &Value, k: &str) -> Vec<Value> {
 /// `loadIntegrations`: the first plugin generation (`waitForPlugins`), then integrations with `opencode-go` first.
 pub async fn load_integrations(client: &Client) -> anyhow::Result<Vec<Value>> {
     let dir = cwd();
-    super::wait_for_plugins(client, &dir).await;
+    // Auth flows work with the integrations loaded so far rather than failing on a slow plugin.
+    let _ = super::wait_for_plugins(client, &dir).await;
     let mut list = arr(&client.call("integration.list", Req::new().location(&dir)).await?, "data");
     list.sort_by_key(|i| if s(i, "id") == "opencode-go" { 0 } else { 1 });
     Ok(list)
@@ -362,8 +363,8 @@ async fn account(global: &Global, input: &Input, switch: bool) -> Result<(), Flo
     } else {
         let sp = ui::Spinner::start("Removing credential...");
         // Credentials are global, so removal runs in the global config location; its plugins must be loaded for a
-        // sign-in method to revoke the credential remotely first (2.6.4, #70935).
-        super::wait_for_plugins(&client, &global.config.display().to_string()).await;
+        // sign-in method to revoke the credential remotely first (2.6.4, #70935). A slow plugin doesn't fail the logout.
+        let _ = super::wait_for_plugins(&client, &global.config.display().to_string()).await;
         match client.call("credential.remove", Req::new().path("credentialID", &id)).await {
             Ok(_) => sp.stop(&format!("Removed account from {name}"), 0),
             Err(e) => {

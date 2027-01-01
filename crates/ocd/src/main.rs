@@ -86,8 +86,8 @@ fn main() {
         },
         other => other,
     };
-    // Every invocation is logged, a parse failure or `--help` too (upstream logs before parsing); `service set`
-    // values stay out of the log.
+    // Every invocation is logged, a parse failure or `--help` too (upstream logs before parsing); secrets
+    // stay out of the log (`logged_args`).
     let logged = serde_json::to_string(&cli::logged_args(&argv)).unwrap_or_default();
     let (log_level, print_logs, role) = match &outcome {
         Outcome::Run(inv) => (inv.log_level.as_deref(), inv.print_logs, if inv.name == "serve" { "server" } else { "cli" }),
