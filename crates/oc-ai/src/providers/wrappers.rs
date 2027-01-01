@@ -10,6 +10,7 @@ use crate::protocols::shared::{claude_version, fit_thinking_budget};
 use crate::protocols::native_keys as nk;
 use crate::protocols::{Protocol, Step, StreamParser};
 use crate::route::framing::Frame;
+use crate::tool_updates::ToolUpdateEncoding;
 use crate::types::*;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -291,6 +292,9 @@ impl Protocol for MantleMessages {
         }
         claude_version(&request.model.id).map(|v| v.major > 5 || (v.major == 5 && v.minor >= 1)).unwrap_or(false)
     }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&am::TOOL_UPDATES)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -413,6 +417,9 @@ impl Protocol for Gateway {
     }
     fn supports_effort_updates(&self, request: &LLMRequest) -> bool {
         self.inner.supports_effort_updates(request)
+    }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        self.inner.tool_updates()
     }
     fn sanitizer(&self) -> Option<&'static str> {
         self.inner.sanitizer()

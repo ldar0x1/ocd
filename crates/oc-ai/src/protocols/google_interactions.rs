@@ -9,10 +9,11 @@ use crate::json::{encode, num, Object};
 use crate::media::{MediaAsset, MediaKind, MediaSource};
 use crate::route::framing::{Frame, Framing};
 use crate::route::{Endpoint, Headers, Route};
+use crate::tool_updates::{fold_tools, tools_update, ToolUpdateEncoding};
 use crate::types::*;
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 pub const ADAPTER: &str = "google-interactions";
@@ -93,20 +94,53 @@ fn place_system_input(steps: &mut Vec<Value>, update: Value) {
     steps.splice(at..at, inserted);
 }
 
-/// `lowerSystemInput`: the held system updates as one `system_input` step (Google accepts one per turn). Core only
-/// sends text updates, so no tool is added or removed here.
-fn release_system_input(steps: &mut Vec<Value>, held: &mut Vec<&Message>) -> Result<(), AIError> {
+fn lower_tool(tool: &ToolDefinition) -> Value {
+    json!({"type": "function", "name": tool.name, "description": tool.description, "parameters": Value::Object(tool.input_schema.clone())})
+}
+
+/// Only function tools can be added or removed in place; changing a hosted one folds.
+static TOOL_UPDATES: ToolUpdateEncoding = ToolUpdateEncoding {
+    kinds: crate::tool_updates::ALL,
+    placeable: |request, _| supports_system_updates(request),
+    declarable: |tool| shared::flatten_tools(std::slice::from_ref(tool)).iter().all(|definition| definition.native.is_none()),
+};
+
+/// `lowerSystemInput`: the held system updates as one `system_input` step (Google accepts one per turn). `tools` are
+/// the tools before them, advanced to the ones after. Google processes `removed_tools` before `added_tools`, and
+/// re-adding an active name fails, so a redefinition is a removal plus an addition. Merged updates send their net
+/// change.
+fn release_system_input(steps: &mut Vec<Value>, held: &mut Vec<&Message>, tools: &mut Vec<ToolEntry>) -> Result<(), AIError> {
     if held.is_empty() {
         return Ok(());
     }
     let mut content = vec![];
+    let mut added: HashSet<String> = HashSet::new();
+    let mut after = tools.clone();
     for update in held.drain(..) {
         for part in shared::system_update_text("Google Interactions", update)? {
             content.push(json!({"type": "text", "text": part.text}));
         }
+        if let Some(changes) = tools_update(update) {
+            after = fold_tools(&after, &changes.add, &changes.remove);
+            added.extend(changes.add.iter().map(|tool| tool.name().to_string()));
+        }
     }
-    if !content.is_empty() {
-        place_system_input(steps, json!({"type": "system_input", "content": content}));
+    let before = std::mem::replace(tools, after);
+    let removed: Vec<Value> = shared::flatten_tools(&before)
+        .iter()
+        .filter(|tool| added.contains(&tool.name) || !tools.iter().any(|next| next.name() == tool.name))
+        .map(|tool| json!({"type": "function", "name": tool.name}))
+        .collect();
+    let additions: Vec<Value> = shared::flatten_tools(tools).iter().filter(|tool| added.contains(&tool.name)).map(lower_tool).collect();
+    let mut step = Object::new();
+    for (key, items) in [("content", content), ("removed_tools", removed), ("added_tools", additions)] {
+        if !items.is_empty() {
+            step.insert(key.into(), Value::Array(items));
+        }
+    }
+    if !step.is_empty() {
+        step.shift_insert(0, "type".into(), json!("system_input"));
+        place_system_input(steps, Value::Object(step));
     }
     Ok(())
 }
@@ -117,6 +151,7 @@ fn lower_messages(request: &LLMRequest) -> Result<Vec<Value>, AIError> {
     let native = supports_system_updates(request);
     // Updates since the last model step go out as one `system_input`.
     let mut held: Vec<&Message> = vec![];
+    let mut tools = request.tools.clone();
     for message in &request.messages {
         if message.role == Role::System {
             if native {
@@ -128,7 +163,7 @@ fn lower_messages(request: &LLMRequest) -> Result<Vec<Value>, AIError> {
             continue;
         }
         if message.role == Role::Assistant && !message.content.is_empty() {
-            release_system_input(&mut steps, &mut held)?;
+            release_system_input(&mut steps, &mut held, &mut tools)?;
         }
         let start = steps.len();
         let step_type = if message.role == Role::Assistant { "model_output" } else { "user_input" };
@@ -211,7 +246,7 @@ fn lower_messages(request: &LLMRequest) -> Result<Vec<Value>, AIError> {
             }
         }
     }
-    release_system_input(&mut steps, &mut held)?;
+    release_system_input(&mut steps, &mut held, &mut tools)?;
     Ok(steps)
 }
 
@@ -286,9 +321,7 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
         if tools.is_empty() {
             None
         } else {
-            Some(Value::Array(
-                tools.iter().map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": Value::Object(t.input_schema.clone())})).collect(),
-            ))
+            Some(Value::Array(tools.iter().map(lower_tool).collect()))
         },
     );
     f.insert("generation_config".into(), Some(Value::Object(gc)));
@@ -448,6 +481,9 @@ impl Protocol for GoogleInteractions {
     }
     fn sanitizer(&self) -> Option<&'static str> {
         Some("gemini")
+    }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&TOOL_UPDATES)
     }
 }
 

@@ -109,6 +109,8 @@ pub struct Loaded {
     pub sel: Selected,
     pub resolved: oc_ai::catalog::ResolvedModel,
     pub messages: Vec<Message>,
+    /// The stored sequence number of each message by ID (`messageSeqs`): what in-place tool updates are anchored to.
+    pub seqs: Arc<HashMap<String, i64>>,
     pub initial: String,
     /// `initial` per instruction source (key, text).
     pub rendered: Vec<(String, String)>,
@@ -1268,7 +1270,13 @@ impl Engine {
             .await
             .map_err(|e| crate::errors::StepFailed(SessionError::new(crate::models::ModelError::session_error_type(&e), e.to_string())))?;
         crate::thinking_signature::apply(&mut resolved);
-        let messages = history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref(), resolved.credential_id.as_deref())?;
+        let history = crate::history::entries(
+            self.app.bus.db(),
+            &sel.session.id,
+            crate::history::Boundary::Model(&resolved.model_ref(), resolved.credential_id.as_deref()),
+        )?;
+        let seqs = Arc::new(history.iter().map(|(seq, message)| (message.id().to_string(), *seq)).collect());
+        let messages: Vec<Message> = history.into_iter().map(|(_, message)| message).collect();
         // `session.generate` previews the history: it runs on sessions no prompt has prepared yet.
         let rendered = if kind == crate::plugin_request::Kind::Generate {
             crate::instruction_state::preview_initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?
@@ -1287,7 +1295,7 @@ impl Engine {
             sel.snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
         }
         let attachment_paths = self.attachment_paths(&sel.location.entries, &messages);
-        Ok(Loaded { sel, resolved, messages, initial, rendered, websearch_disabled, policy_model, attachment_paths })
+        Ok(Loaded { sel, resolved, messages, seqs, initial, rendered, websearch_disabled, policy_model, attachment_paths })
     }
 
     /// `SessionContext.attachmentPaths` (2.6.4): while `media_blob` is on, where the stored file of each pasted
@@ -1499,34 +1507,34 @@ impl Engine {
             req,
             None,
             loaded.sel.agent.system.as_deref(),
+            Some(&loaded.seqs),
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// The tools a primary request adds partway through (`SessionContext.Selection.added`, 2.7.0 #69799): a `/btw`
-    /// side thread's `handoff`. Upstream offers them in a `Message.tools({ add })` marker at the thread's own start
-    /// ([`crate::side::own_start`]), which a route that cannot change tools in place folds into the request's tools:
-    /// appended after the leading list, whatever the session hooks made of that list (they never see the added
-    /// tools). ocd sends no tool changes in place yet, so the fold is what every route gets; calls to an added tool
-    /// run like any offered one.
-    pub fn offer_added(&self, loaded: &Loaded, request: &mut LLMRequest, shaped: &mut crate::plugin_request::Shaped) {
+    /// side thread's `handoff`, offered in a [`LlmMessage::tools`] marker at the thread's own start
+    /// ([`crate::side::own_start`]), after the history it shares with the main session. Session hooks see the marker,
+    /// not the tools as leading ones. A route that can't change tools in place, or one with `tool_updates` off, folds
+    /// it: the tools are then appended to the request's. Returns the added names.
+    pub fn offer_added(&self, loaded: &Loaded, request: &mut LLMRequest) -> Vec<String> {
         if loaded.sel.snapshot.added.is_empty() {
-            return;
+            return vec![];
         }
-        let ctx = self.definition_context(loaded);
-        for definition in loaded.sel.snapshot.added_definitions(&ctx) {
-            let name = definition.name.clone();
-            // `foldTools`: an addition replaces a same-named tool where it is, or is appended.
-            let entry = ToolEntry::Tool(request_tool(definition));
-            match request.tools.iter_mut().find(|tool| matches!(tool, ToolEntry::Tool(existing) if existing.name == name)) {
-                Some(existing) => *existing = entry,
-                None => request.tools.push(entry),
-            }
-            if let Some(renamed) = shaped.tools.as_mut() {
-                renamed.insert(name.clone(), name);
-            }
+        let definitions = loaded.sel.snapshot.added_definitions(&self.definition_context(loaded));
+        let names = definitions.iter().map(|definition| definition.name.clone()).collect();
+        // A thread without messages has nowhere to offer them, as in 2.7.0.
+        let start = crate::side::own_start(&loaded.messages);
+        if let Some(own) = loaded.messages.get(start) {
+            let at = match start {
+                0 => Some(0),
+                _ => request.messages.iter().position(|message| message.id.as_deref() == Some(own.id())),
+            };
+            let add = definitions.into_iter().map(|definition| ToolEntry::Tool(request_tool(definition))).collect();
+            request.messages.insert(at.unwrap_or(0), LlmMessage::tools(add, vec![]));
         }
+        names
     }
 
     fn tool_runner(self: &Arc<Self>, loaded: &Loaded, assistant: &str, renamed: Option<HashMap<String, String>>) -> Arc<dyn ToolRunner> {
@@ -1921,8 +1929,12 @@ impl Engine {
             self.precompute(&loaded, false).await.map_err(DrainError::Failed)?;
             let step_limit = loaded.sel.agent.steps.is_some_and(|s| step >= s);
             let (mut request, _) = self.request(&loaded, step_limit);
+            let added = self.offer_added(&loaded, &mut request);
             let mut shaped = self.shape_primary(&loaded, &mut request).await.map_err(DrainError::Failed)?;
-            self.offer_added(&loaded, &mut request, &mut shaped);
+            // `executable`: the tools the request adds partway through run besides the leading ones.
+            if let Some(renamed) = shaped.tools.as_mut() {
+                renamed.extend(added.into_iter().map(|name| (name.clone(), name)));
+            }
             let key = loaded.sel.location.key.clone();
             // `webSocket: "session"` + `model.transport === "websocket"` (model-request.ts): the session's socket
             // carries the step when the route offers one; HTTP hooks still wrap any HTTP fallback.
@@ -3347,9 +3359,12 @@ pub(crate) fn request_cache(model: &oc_ai::catalog::ResolvedModel) -> Option<oc_
 
 /// A tool definition as the model request carries it (`SessionModelRequest.prepare`). Its declared `freeform`
 /// format goes along: the AI package matches it against the formats the model takes, so other models get the
-/// tool's JSON form.
+/// tool's JSON form. So does the output schema, which no provider is sent: it is part of the definition `tool_updates`
+/// compares and stores.
 pub(crate) fn request_tool(definition: oc_tools::ToolDefinition) -> ToolDefinition {
-    ToolDefinition::new(definition.name, definition.description, definition.input_schema).with_freeform(definition.freeform)
+    let mut tool = ToolDefinition::new(definition.name, definition.description, definition.input_schema).with_freeform(definition.freeform);
+    tool.output_schema = definition.output_schema.as_ref().and_then(|schema| schema.as_object()).cloned();
+    tool
 }
 
 #[cfg(test)]

@@ -297,6 +297,7 @@ impl Engine {
             &mut req,
             None,
             loaded.sel.agent.system.as_deref(),
+            None,
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;

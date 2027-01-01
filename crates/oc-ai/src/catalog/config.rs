@@ -686,9 +686,6 @@ fn apply_limit(model: &mut ModelInfo, limit: &ConfigLimit) {
 /// Overlay one configured model onto a model definition: the identity, overlay, capability, limit, cost and
 /// `disabled` fields (the first model update of `opencode.config.provider`; cost and `disabled` moved here from the
 /// variant update in 2.7.0, so a sibling's `enabled` flag is settled before any default package is picked).
-///
-/// `compatibility.supportsToolUpdates` merges like every other compatibility key once the config schema decodes it
-/// (`oc_config::schema::Compatibility`): that key belongs to the opt-in `tool_updates` work.
 pub fn apply_model_config(model: &mut ModelInfo, config: &ConfigModel) {
     if let Some(kind) = &config.kind {
         model.kind = Some(kind.clone());

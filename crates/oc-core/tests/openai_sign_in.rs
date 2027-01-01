@@ -105,7 +105,7 @@ async fn request(env: &Env, config: &[Entry], provider: &str, model: &str, kind:
     headers.insert("x-session-affinity".to_string(), "ses_parent".to_string());
     req.http = Some(oc_ai::types::HttpOptions { headers: Some(headers), ..Default::default() });
     req.generation = Some(GenerationOptions { max_tokens: Some(128_000.0), ..Default::default() });
-    plugin_request::shape(&env.plugins, KEY, kind, "ses_child", "build", &resolved.model_ref(), &mut req, None, None).await.unwrap();
+    plugin_request::shape(&env.plugins, KEY, kind, "ses_child", "build", &resolved.model_ref(), &mut req, None, None, None).await.unwrap();
     req
 }
 

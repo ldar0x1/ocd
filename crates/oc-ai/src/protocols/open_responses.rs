@@ -337,7 +337,10 @@ fn attach_tool_media(items: Vec<Value>) -> Vec<Value> {
     input
 }
 
-fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>, AIError> {
+/// `adapter.lowerToolChanges`: the input items a `Message::tools` marker becomes, called in message order.
+pub type LowerToolChanges<'a> = &'a mut dyn FnMut(&ToolChanges) -> Result<Vec<Value>, AIError>;
+
+fn lower_messages(request: &LLMRequest, adapter: &Adapter, mut tool_changes: Option<LowerToolChanges>) -> Result<Vec<Value>, AIError> {
     let mut input: Vec<Value> = vec![];
     let key = metadata_key(request);
     let custom = freeform::tools(request);
@@ -369,6 +372,14 @@ fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>,
                     }
                     input.push(json!({"type": "configuration_update", "reasoning": {"effort": update.effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.into())}}));
                     continue;
+                }
+                // Planning folds every marker on routes whose protocol has no `tool_updates`, so only adapters that
+                // lower tool changes see one.
+                if let (Some(changes), Some(lower)) = (crate::tool_updates::tools_update(message), tool_changes.as_mut()) {
+                    input.extend(lower(changes)?);
+                    if message.content.is_empty() {
+                        continue;
+                    }
                 }
                 let texts = shared::system_update_text(adapter.name, message)?;
                 input.push(json!({"type": "message", "role": "developer", "content": shared::join_text(texts.iter().map(|t| t.text.as_str()))}));
@@ -606,13 +617,13 @@ fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>,
 
 /// `lowerConversation`: `model` and `input`. The system prompt leads `input` as a developer message (2.3.2):
 /// GPT-6.2 models never cache top-level `instructions`.
-pub fn lower_conversation(request: &LLMRequest, adapter: &Adapter) -> Result<Fields, AIError> {
+pub fn lower_conversation(request: &LLMRequest, adapter: &Adapter, tool_changes: Option<LowerToolChanges>) -> Result<Fields, AIError> {
     let system = shared::join_text(request.system.iter().map(|p| p.text.as_str()));
     let mut input = Vec::new();
     if !system.is_empty() {
         input.push(json!({"type": "message", "role": "developer", "content": system}));
     }
-    let messages = lower_messages(request, adapter)?;
+    let messages = lower_messages(request, adapter, tool_changes)?;
     input.extend(if served_by_meta(request) { attach_tool_media(messages) } else { messages });
     let mut f = Fields::new();
     f.insert("model".into(), Some(json!(request.model.id)));
@@ -705,7 +716,7 @@ pub fn body_fields(request: &LLMRequest, adapter: &Adapter) -> Result<Fields, AI
     let (messages, effort) = crate::compile::resolve_effort_updates(&projected, options.reasoning_effort.clone());
     projected.messages = messages;
     options.reasoning_effort = effort;
-    let mut f = lower_conversation(&projected, adapter)?;
+    let mut f = lower_conversation(&projected, adapter, None)?;
     let custom = freeform::tools(request);
     lower_generation(request, &options, &mut f);
     f.insert("tools".into(), if tools.is_empty() { None } else { Some(Value::Array(lower_tools(&tools, adapter, &custom)?)) });

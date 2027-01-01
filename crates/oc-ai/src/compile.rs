@@ -321,6 +321,11 @@ fn select_policy(request: &LLMRequest) -> CachePolicyObject {
     auto_policy()
 }
 
+/// `isMarker`: a message that only changes the effort or the tools, which takes no breakpoint.
+fn is_marker(message: &Message) -> bool {
+    effort_update(message).is_some() || crate::tool_updates::tools_update(message).is_some()
+}
+
 /// `applyCachePolicy`.
 pub fn apply_cache_policy(request: &mut LLMRequest) {
     let policy = select_policy(request);
@@ -365,12 +370,12 @@ pub fn apply_cache_policy(request: &mut LLMRequest) {
                 let mut remaining = *tail;
                 while remaining > 0 && start > 0 {
                     start -= 1;
-                    if effort_update(&messages[start]).is_none() {
+                    if !is_marker(&messages[start]) {
                         remaining -= 1;
                     }
                 }
                 for i in start..messages.len() {
-                    if effort_update(&messages[i]).is_none() {
+                    if !is_marker(&messages[i]) {
                         mark_message_at(messages, Some(i), &hint, &mut budget);
                     }
                 }
@@ -812,7 +817,10 @@ pub fn reject_local_file_references(request: &LLMRequest) -> Result<(), AIError>
 pub fn prepare_request(request: &LLMRequest) -> LLMRequest {
     let mut req = resolve_request_options(request);
     let sanitizer = sanitizer_for(&req);
-    req.tools = project_tools(&dedupe_tools(&req.tools), sanitizer.as_deref());
+    crate::tool_updates::plan_tool_updates(&mut req);
+    let project = |tools: &[ToolEntry]| project_tools(&dedupe_tools(tools), sanitizer.as_deref());
+    req.tools = project(&req.tools);
+    crate::tool_updates::map_tool_updates(&mut req.messages, project);
     if !req.model.route.protocol.supports_effort_updates(&req) {
         req.messages = strip_effort_updates(&req.messages);
     }

@@ -315,14 +315,24 @@ pub fn flatten_tools(tools: &[ToolEntry]) -> Vec<ToolDefinition> {
     map.into_values().collect()
 }
 
-/// `flattenRequest`: the request as a protocol without native namespaces sees it. Tools, past calls and a forced
-/// choice all use flattened names. Every adapter of such a protocol applies it before lowering (upstream's
+/// `flattenRequest`: the request as a protocol without native namespaces sees it. Tools, tool updates, past calls and
+/// a forced choice all use flattened names. Every adapter of such a protocol applies it before lowering (upstream's
 /// `Protocol.make` does it once before `body.from`); it is a no-op on a request it already flattened.
-/// (ocd has no mid-conversation tool updates, so there are no `Message.tools` markers to flatten.)
 pub fn flatten_request(request: &LLMRequest) -> LLMRequest {
-    let declared: HashSet<String> = flatten_tools(&request.tools).into_iter().map(|tool| tool.name).collect();
+    let all = crate::tool_updates::declared_tools(request);
+    let declared: HashSet<String> = flatten_tools(&all).into_iter().map(|tool| tool.name).collect();
     let mut req = request.clone();
+    // A tool update that redefines a namespace drops the tools it leaves out, which only the namespace shows, so name
+    // them as explicit removals.
+    let mut tools = request.tools.clone();
     for message in &mut req.messages {
+        if let Some(changes) = message.tools.as_mut().filter(|_| message.role == Role::System) {
+            let next = crate::tool_updates::fold_tools(&tools, &changes.add, &changes.remove);
+            changes.remove = crate::tool_updates::withdrawn_tools(&tools, &next);
+            changes.add = flatten_tools(&changes.add).into_iter().map(ToolEntry::Tool).collect();
+            tools = next;
+            continue;
+        }
         if !matches!(message.role, Role::Assistant | Role::Tool) {
             continue;
         }
@@ -335,7 +345,7 @@ pub fn flatten_request(request: &LLMRequest) -> LLMRequest {
         }
     }
     req.tools = flatten_tools(&request.tools).into_iter().map(ToolEntry::Tool).collect();
-    req.tool_choice = flatten_tool_choice(request.tool_choice.as_ref(), &request.tools, &declared);
+    req.tool_choice = flatten_tool_choice(request.tool_choice.as_ref(), &all, &declared);
     req
 }
 

@@ -112,6 +112,9 @@ pub struct ResolveOptions {
     /// What the Location's identities put on this resolve (2.5.1; no flag since 2.6.4): read on every resolve, so
     /// each request carries the identity's current token.
     pub identity: Option<IdentityAuth>,
+    /// Whether the opt-in `tool_updates` is on (2.7.0). Off drops `supportsToolUpdates` from the built model
+    /// (`withoutToolUpdates`), so protocols keep declaring tools at the top level.
+    pub tool_updates: bool,
 }
 
 /// An identity's part in one resolve (`ModelResolver.prepare`, 2.5.1).
@@ -903,7 +906,12 @@ pub fn resolve_model(
     {
         settings.shift_remove("apiKey");
     }
-    let model = from_catalog_model(&built_info, credential, options)?;
+    let mut model = from_catalog_model(&built_info, credential, options)?;
+    if !options.tool_updates
+        && let Some(compatibility) = model.compatibility.as_mut()
+    {
+        compatibility.supports_tool_updates = None;
+    }
     let keyless = provider.map(|p| p.activation == Activation::Enabled).unwrap_or(false)
         && credential.is_none()
         && !has_configured_auth(&runtime_info)

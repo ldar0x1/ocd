@@ -95,7 +95,8 @@ fn model_json(model: &ModelRef) -> Value {
 }
 
 /// Runs the flow's shaping hook on `req` (system, messages, options and, except for titles, the
-/// tool definitions) and then `session.model.request`.
+/// tool definitions) and then `session.model.request`. `seqs` are the stored sequence numbers by message ID
+/// (`messageSeqs`), which only the runner passes: with them, in-place tool updates are tracked between the two.
 pub async fn shape(
     plugins: &Arc<Plugins>,
     key: &str,
@@ -106,6 +107,7 @@ pub async fn shape(
     req: &mut LLMRequest,
     preset: Option<String>,
     agent_system: Option<&str>,
+    seqs: Option<&HashMap<String, i64>>,
 ) -> Result<Shaped, HookError> {
     let mut shaped = Shaped::default();
     let hook = kind.hook();
@@ -219,13 +221,26 @@ pub async fn shape(
     } else if kind == Kind::Title {
         shaped.result = preset;
     }
-    // With full Code Mode and `execute` offered (after the hooks, under its real name), the system prompt's parallel
-    // tool line becomes the Code Mode batching line (2.6.4, #69826).
-    if plugins.entries(key).is_some_and(|entries| crate::runner::full_codemode(&entries)) && offers_execute(&req.tools, shaped.tools.as_ref()) {
-        replace_codemode_parallel(&mut req.system);
-    }
     // Strip the stored metadata hooks could read, so it never reaches the provider (#63590).
     crate::lower::strip_metadata(&mut req.messages);
+    // The resolver leaves the model's list only while `tool_updates` is on.
+    let updates = req.model.compatibility.as_ref().and_then(|c| c.supports_tool_updates.as_ref()).is_some_and(|kinds| !kinds.is_empty());
+    let tracked = match seqs {
+        Some(seqs) if updates && kind == Kind::Primary => {
+            let model = format!("{}/{}", model.provider_id, model.id);
+            let input = crate::tool_state::Input { db: plugins.db(), session: session_id, model: &model, seqs };
+            crate::tool_state::apply(input, &mut req.tools, &mut req.messages).map_err(|e| HookError::Failed(e.to_string()))?;
+            true
+        }
+        _ => false,
+    };
+    // With full Code Mode and `execute` offered, the system prompt's parallel tool line becomes the Code Mode batching
+    // line (2.6.4, #69826). A tracked request follows its baseline, so adding, removing or renaming `execute` doesn't
+    // change the cached prompt; any other follows the tools after the hooks, by their real names.
+    let renames = if tracked { None } else { shaped.tools.as_ref() };
+    if plugins.entries(key).is_some_and(|entries| crate::runner::full_codemode(&entries)) && offers_execute(&req.tools, renames) {
+        replace_codemode_parallel(&mut req.system);
+    }
     model_request(plugins, key, kind, session_id, agent, model, req).await?;
     shaped.http = http_hooks(plugins, key, kind, session_id, agent, model);
     Ok(shaped)

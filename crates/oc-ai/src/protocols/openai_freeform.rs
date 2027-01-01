@@ -225,9 +225,9 @@ fn escape_class(c: char) -> String {
     if "\\]^-/".contains(c) { format!("\\{c}") } else { c.to_string() }
 }
 
-/// Custom tools in this request, by flattened tool name.
+/// Custom tools in this request, including ones added mid-conversation, by flattened tool name.
 pub fn tools(request: &LLMRequest) -> IndexMap<String, Custom> {
-    flatten_tools(&request.tools)
+    flatten_tools(&crate::tool_updates::declared_tools(request))
         .iter()
         .filter_map(|tool| resolve(tool, &request.model.freeform).map(|custom| (tool.name.clone(), custom)))
         .collect()

@@ -68,6 +68,11 @@ pub trait Protocol: Send + Sync {
     fn supports_effort_updates(&self, _request: &LLMRequest) -> bool {
         false
     }
+    /// `toolUpdates`: the tool changes `body` can send in place of `Message::tools` markers (2.7.0). `None` folds every
+    /// marker into the request's tools before `body` sees it.
+    fn tool_updates(&self) -> Option<&'static crate::tool_updates::ToolUpdateEncoding> {
+        None
+    }
     /// Tool schema sanitizer for every model on this protocol (`"gemini"`, `"moonshot"`).
     fn sanitizer(&self) -> Option<&'static str> {
         None

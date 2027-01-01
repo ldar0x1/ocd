@@ -246,6 +246,24 @@ fn freeform_capabilities_accepted() {
     assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["providers", "demo"]]));
 }
 
+/// 2.7.0: `compatibility.supportsToolUpdates` lists the tool changes a model takes mid-conversation. It is a model's
+/// own: a provider default doesn't carry it, and an unknown kind makes the provider entry invalid.
+#[test]
+fn supports_tool_updates_accepted_on_models() {
+    let models = json!({ "m": { "compatibility": { "supportsToolUpdates": ["add", "remove", "replace"] } }, "off": { "compatibility": { "supportsToolUpdates": [] } } });
+    let (encoded, d) = normalized(json!({ "providers": { "demo": { "compatibility": { "supportsToolUpdates": ["add"], "streamUsage": false }, "models": models } } }));
+    assert!(d.is_empty());
+    assert_eq!(encoded["providers"]["demo"]["models"], models);
+    let info = Info::decode(&encoded).unwrap();
+    let provider = &info.providers.as_ref().unwrap()["demo"];
+    assert_eq!(serde_json::to_value(provider.compatibility.as_ref().unwrap()).unwrap(), json!({ "streamUsage": false }));
+
+    let invalid = json!({ "providers": { "demo": { "models": { "m": { "compatibility": { "supportsToolUpdates": ["rename"] } } } } } });
+    let (encoded, d) = normalized(invalid);
+    assert!(encoded.get("providers").is_none() || encoded["providers"].get("demo").is_none());
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["providers", "demo"]]));
+}
+
 #[test]
 fn retired_alias_used_when_canonical_malformed() {
     let (encoded, d) = normalized(json!({

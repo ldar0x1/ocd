@@ -10,6 +10,7 @@ use super::shared::{
 use super::tool_stream::{PendingTool, ToolStream};
 use super::{decode_json_frame, route_label, Protocol, Step, StreamParser};
 use crate::compile::{effort_update, resolve_effort_updates};
+use crate::tool_updates::{adds_tools, tools_update, ToolUpdateEncoding};
 use crate::error::{classify_provider_failure, AIError, ProviderFailure};
 use crate::json::{encode, num, Object};
 use crate::route::framing::{Frame, Framing};
@@ -579,6 +580,31 @@ fn splits_local_tool_results(messages: &[Message], index: usize) -> bool {
     !pending.is_empty()
 }
 
+fn lower_tool(tool: &ToolDefinition, bp: &mut Breakpoints) -> Value {
+    let mut o = Object::new();
+    o.insert("name".into(), json!(tool.name));
+    o.insert("description".into(), json!(tool.description));
+    o.insert("input_schema".into(), Value::Object(tool.input_schema.clone()));
+    with_cc(o, cache_control(bp, tool.cache.as_ref()))
+}
+
+fn native_text_blocks(update: &Message, bp: &mut Breakpoints) -> Result<Vec<Value>, AIError> {
+    let content = shared::system_update_text(NAME, update)?;
+    Ok(content.iter().map(|p| text_block(&p.text, cache_control(bp, p.cache.as_ref()))).collect())
+}
+
+/// `lowerToolsUpdate`: a marker's additions, then its removals, then its own text.
+fn lower_tools_update(update: &Message, tools: &ToolChanges, bp: &mut Breakpoints) -> Result<Vec<Value>, AIError> {
+    let text = native_text_blocks(update, bp)?;
+    let mut content: Vec<Value> = shared::flatten_tools(&tools.add)
+        .iter()
+        .map(|tool| json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition": lower_tool(tool, bp)}}))
+        .collect();
+    content.extend(tools.remove.iter().map(|name| json!({"type": "tool_removal", "tool": {"type": "tool_reference", "name": name}})));
+    content.extend(text);
+    Ok(content)
+}
+
 fn append_to_user_turn(messages: &mut Vec<Value>, block: Value) {
     if let Some(last) = messages.last_mut() {
         if last.get("role").and_then(Value::as_str) == Some("user") {
@@ -600,10 +626,18 @@ fn lower_messages(request: &LLMRequest, bp: &mut Breakpoints) -> Result<Vec<Valu
     fn release(held: &mut Vec<&Message>, messages: &mut Vec<Value>, bp: &mut Breakpoints) -> Result<(), AIError> {
         let native = accepts_native_system_after(messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) != Some("system")));
         for update in held.drain(..) {
+            if let Some(tools) = tools_update(update) {
+                if !native {
+                    return Err(invalid("Anthropic Messages tool updates must follow a user message or tool result"));
+                }
+                let content = lower_tools_update(update, tools, bp)?;
+                if !content.is_empty() {
+                    messages.push(json!({"role": "system", "content": content}));
+                }
+                continue;
+            }
             if native {
-                let content = shared::system_update_text(NAME, update)?;
-                let blocks: Vec<Value> = content.iter().map(|p| text_block(&p.text, cache_control(bp, p.cache.as_ref()))).collect();
-                messages.push(json!({"role": "system", "content": blocks}));
+                messages.push(json!({"role": "system", "content": native_text_blocks(update, bp)?}));
             } else {
                 let part = wrapped_system_update(NAME, update)?;
                 let block = text_block(&part.text, cache_control(bp, part.cache.as_ref()));
@@ -618,6 +652,12 @@ fn lower_messages(request: &LLMRequest, bp: &mut Breakpoints) -> Result<Vec<Valu
             Role::System => {
                 if let Some(update) = effort_update(message) {
                     messages.push(json!({"role": "system", "content": [], "output_config": {"effort": update.effort.clone().unwrap_or_else(|| default_claude_effort(&request.model.id).into())}}));
+                    continue;
+                }
+                // Held like text updates, so one between a tool call and its result lands after the result. Planning
+                // keeps a marker in place only on models that take native system messages.
+                if tools_update(message).is_some() {
+                    held.push(message);
                     continue;
                 }
                 if splits_local_tool_results(&request.messages, index) {
@@ -796,6 +836,58 @@ pub fn supports_effort_updates(request: &LLMRequest) -> bool {
     }
 }
 
+/// `emitsMessage`: whether `lower_messages` sends anything for this message.
+fn emits_message(request: &LLMRequest, message: &Message) -> bool {
+    match message.role {
+        Role::System => false,
+        Role::User => message.content.iter().any(|part| match part {
+            ContentPart::Text(t) => !t.text.trim().is_empty(),
+            ContentPart::Media(_) => true,
+            _ => false,
+        }),
+        Role::Tool => !message.content.is_empty(),
+        Role::Assistant => {
+            let key = request.metadata_key();
+            message.content.iter().any(|part| match part {
+                ContentPart::Text(t) => !t.text.trim().is_empty(),
+                ContentPart::Reasoning(r) => {
+                    let signature = r.encrypted.clone().or_else(|| metadata_signature(r.provider_metadata.as_ref(), &key, "signature"));
+                    if signature.is_none() && metadata_signature(r.provider_metadata.as_ref(), &key, "redactedData").is_some() {
+                        return true;
+                    }
+                    signature.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || (!r.text.trim().is_empty() && !require_thinking_signature(request, signature.as_deref()))
+                }
+                _ => true,
+            })
+        }
+    }
+}
+
+/// `tool_addition` adds a tool, or redefines one with the same name; `tool_removal` removes one. A held marker is
+/// released just before the next assistant message, where Anthropic only accepts a native system message after a user
+/// message or tool result; a marker that would land elsewhere folds.
+fn places_tool_update(request: &LLMRequest, index: usize) -> bool {
+    if !supports_native_system_updates(request) {
+        return false;
+    }
+    let end = request
+        .messages
+        .iter()
+        .enumerate()
+        .position(|(at, next)| at > index && next.role == Role::Assistant && emits_message(request, next))
+        .unwrap_or(request.messages.len());
+    request.messages[..end]
+        .iter()
+        .rev()
+        .find(|next| emits_message(request, next))
+        .is_some_and(|last| matches!(last.role, Role::User | Role::Tool))
+}
+
+/// What every Anthropic Messages route can send in place (`AnthropicMessages.protocol.toolUpdates`).
+pub static TOOL_UPDATES: ToolUpdateEncoding =
+    ToolUpdateEncoding { kinds: crate::tool_updates::ALL, placeable: places_tool_update, declarable: |_| true };
+
 fn thinking_off_obj(t: &Object) -> bool {
     matches!(t.get("type").and_then(Value::as_str), Some("disabled" | "between_tools"))
 }
@@ -877,21 +969,11 @@ pub fn body_fields(request: &LLMRequest) -> Result<Fields, AIError> {
     let tools: Option<Vec<Value>> = if tools_flat.is_empty() {
         None
     } else {
-        Some(
-            tools_flat
-                .iter()
-                .map(|t| {
-                    let mut o = Object::new();
-                    o.insert("name".into(), json!(t.name));
-                    o.insert("description".into(), json!(t.description));
-                    o.insert("input_schema".into(), Value::Object(t.input_schema.clone()));
-                    with_cc(o, cache_control(&mut bp, t.cache.as_ref()))
-                })
-                .collect(),
-        )
+        Some(tools_flat.iter().map(|t| lower_tool(t, &mut bp)).collect())
     };
-    let tool_choice = match (&tools, &request.tool_choice) {
-        (Some(_), Some(choice)) => Some(lower_tool_choice(choice)?),
+    // Anthropic rejects `tool_choice` when no tool is declared, at the top level or in place.
+    let tool_choice = match &request.tool_choice {
+        Some(choice) if tools.is_some() || adds_tools(request) => Some(lower_tool_choice(choice)?),
         _ => None,
     };
     let system_parts: Vec<&SystemPart> = request.system.iter().filter(|p| !p.text.is_empty()).collect();
@@ -963,6 +1045,15 @@ pub fn required_betas(body: &Value) -> Vec<&'static str> {
     if messages.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("system") && m.get("output_config").is_some()) {
         betas.push("mid-conversation-output-config-2026-07-01");
     }
+    let changes_tools = |m: &Value| {
+        m.get("role").and_then(Value::as_str) == Some("system")
+            && m.get("content").and_then(Value::as_array).is_some_and(|content| {
+                content.iter().any(|block| matches!(block.get("type").and_then(Value::as_str), Some("tool_addition" | "tool_removal")))
+            })
+    };
+    if messages.iter().any(changes_tools) {
+        betas.push("inline-tools-2026-09-15");
+    }
     // Opus 5.5 accepts `speed` without this header; earlier fast-mode models reject `speed` without it.
     if body.get("speed").is_some_and(|s| !s.is_null()) {
         betas.push("fast-mode-2026-02-01");
@@ -1031,6 +1122,9 @@ impl Protocol for AnthropicMessages {
     }
     fn supports_effort_updates(&self, request: &LLMRequest) -> bool {
         supports_effort_updates(request)
+    }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&TOOL_UPDATES)
     }
 }
 
@@ -1113,6 +1207,9 @@ impl Protocol for AlibabaMessages {
     fn supports_effort_updates(&self, request: &LLMRequest) -> bool {
         supports_effort_updates(request)
     }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&TOOL_UPDATES)
+    }
 }
 
 pub fn alibaba_protocol() -> Arc<dyn Protocol> {
@@ -1146,6 +1243,9 @@ impl Protocol for ZaiMessages {
     }
     fn supports_effort_updates(&self, request: &LLMRequest) -> bool {
         supports_effort_updates(request)
+    }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&TOOL_UPDATES)
     }
 }
 
@@ -1214,6 +1314,9 @@ impl Protocol for MetaMessages {
     fn supports_effort_updates(&self, request: &LLMRequest) -> bool {
         supports_effort_updates(request)
     }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&TOOL_UPDATES)
+    }
 }
 
 pub fn meta_protocol() -> Arc<dyn Protocol> {
@@ -1243,6 +1346,9 @@ impl Protocol for VertexMessages {
     }
     fn supports_effort_updates(&self, request: &LLMRequest) -> bool {
         supports_effort_updates(request)
+    }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&TOOL_UPDATES)
     }
 }
 

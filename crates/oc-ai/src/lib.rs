@@ -8,6 +8,7 @@ pub mod media;
 pub mod types;
 pub mod compile;
 pub mod response;
+pub mod tool_updates;
 pub mod route;
 pub mod protocols;
 pub mod client;

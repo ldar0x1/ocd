@@ -1422,6 +1422,7 @@ impl Models {
     pub fn resolve_options(&self, key: Option<&str>) -> catalog::resolve::ResolveOptions {
         let mut options = catalog::resolve::ResolveOptions::default();
         if let (Some(plugins), Some(key)) = (self.plugins.read().clone(), key) {
+            options.tool_updates = plugins.entries(key).is_some_and(|entries| oc_config::flag::enabled(&entries, "tool_updates"));
             let claude = plugins.claude.clone();
             let inner: Arc<dyn oc_ai::aisdk::AiSdkBridge> = Arc::new(crate::aisdk::LocationBridge::new(plugins, key));
             // The Claude Agent provider's language model is served natively in front of the sidecar.

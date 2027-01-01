@@ -429,7 +429,7 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str, credential: Option<&str
     if meaningful.is_empty() {
         return results;
     }
-    let mut out = vec![Message { id: Some(m.id.clone()), role: Role::Assistant, content: meaningful, metadata: None, provider_metadata: None, native: None }];
+    let mut out = vec![Message { id: Some(m.id.clone()), role: Role::Assistant, content: meaningful, metadata: None, provider_metadata: None, native: None, tools: None }];
     out.extend(results);
     out
 }
@@ -445,7 +445,7 @@ fn variant_effort(v: &Option<String>) -> Option<Option<String>> {
 }
 
 fn msg(id: &str, role: Role, text: String) -> Message {
-    Message { id: Some(id.into()), role, content: vec![ContentPart::text(text)], metadata: None, provider_metadata: None, native: None }
+    Message { id: Some(id.into()), role, content: vec![ContentPart::text(text)], metadata: None, provider_metadata: None, native: None, tools: None }
 }
 
 pub fn to_llm_message(message: &SessionMessage, model: &ModelRef, key: &str) -> Vec<Message> {
@@ -486,7 +486,7 @@ fn to_llm_message_with(
             if content.is_empty() {
                 return vec![];
             }
-            vec![Message { id: Some(id.clone()), role: Role::User, content, metadata: None, provider_metadata: None, native: None }]
+            vec![Message { id: Some(id.clone()), role: Role::User, content, metadata: None, provider_metadata: None, native: None, tools: None }]
         }
         SessionMessage::Synthetic { id, text, .. } => vec![msg(id, Role::User, text.clone())],
         SessionMessage::Skill { id, text, .. } => vec![msg(id, Role::User, text.clone())],

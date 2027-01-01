@@ -518,7 +518,7 @@ fn configured_cost_and_disabled_apply_with_the_fields_and_an_alias_keeps_its_typ
 }
 
 /// The tool-list changes a route applies to a running conversation pass through the overlay like any other
-/// compatibility key (the config schema itself doesn't decode the key yet: that is the opt-in `tool_updates` work).
+/// compatibility key.
 #[test]
 fn the_overlay_carries_tool_updates_with_the_other_compatibility_keys() {
     let catalog = build(vec![
@@ -528,7 +528,7 @@ fn the_overlay_carries_tool_updates_with_the_other_compatibility_keys() {
                 m.compatibility = Some(serde_json::from_value(json!({"supportsToolUpdates": ["add", "remove", "replace"], "streamUsage": false})).unwrap())
             });
         }),
-        Box::new(ConfigProviders::from_value(&json!({"acme": {"models": {
+        Box::new(ConfigProviders::from_value(&json!({"acme": {"settings": {"baseURL": "https://acme.test/v1", "apiKey": "test"}, "models": {
             "base": {"compatibility": {"supportsPromptCacheKey": true}},
             "narrow": {"modelID": "base", "compatibility": {"supportsToolUpdates": ["add"]}},
             "none": {"modelID": "base", "compatibility": {"supportsToolUpdates": []}}
@@ -538,6 +538,15 @@ fn the_overlay_carries_tool_updates_with_the_other_compatibility_keys() {
     assert_eq!(compatibility("base"), json!({"supportsPromptCacheKey": true, "streamUsage": false, "supportsToolUpdates": ["add", "remove", "replace"]}));
     assert_eq!(compatibility("narrow")["supportsToolUpdates"], json!(["add"]));
     assert_eq!(compatibility("none")["supportsToolUpdates"], json!([]));
+
+    // `withoutToolUpdates`: a resolved model only has the list while the opt-in `tool_updates` is on.
+    for tool_updates in [false, true] {
+        let options = oc_ai::catalog::resolve::ResolveOptions { tool_updates, ..Default::default() };
+        let resolved = catalog.resolve_with("acme", "base", None, None, &options).unwrap();
+        let compatibility = resolved.language_model.compatibility.unwrap();
+        assert_eq!(compatibility.supports_tool_updates.is_some(), tool_updates);
+        assert_eq!(compatibility.stream_usage, Some(false));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

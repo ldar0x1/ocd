@@ -99,6 +99,7 @@ pub mod cross_session;
 pub mod session_search;
 pub mod shell_cmd;
 pub mod side;
+pub mod tool_state;
 pub mod handoff_tool;
 pub mod skill_discovery;
 pub mod skills;

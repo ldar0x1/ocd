@@ -90,6 +90,10 @@ literal_enum!(
     CacheFormat { Anthropic = "anthropic", Alibaba = "alibaba" }
 );
 literal_enum!(
+    /// `Model.Compatibility.supportsToolUpdates`: a kind of tool change an endpoint accepts mid-conversation.
+    ToolUpdate { Add = "add", Remove = "remove", Replace = "replace" }
+);
+literal_enum!(
     /// `Model.MediaInput`: where a System One decision host reads media.
     MediaInput { Assets = "assets", State = "state", Root = "root" }
 );
@@ -1314,11 +1318,6 @@ impl Decode for VariantSettings {
 }
 
 /// `Model.Compatibility`
-///
-/// 2.7.0's `supportsToolUpdates` (the tool-list changes a route applies to a running conversation: `add`, `remove`,
-/// `replace`) is not decoded here yet, so a config can't set it: the opt-in `tool_updates` batch adds the field and
-/// its decoding. The catalog side is ready for it: `oc_ai::Compatibility::supports_tool_updates` is merged by the
-/// config overlay (`oc_ai::catalog::config::apply_model_config`) as soon as this struct serializes the key.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Compatibility {
     #[serde(rename = "reasoningField", skip_serializing_if = "Option::is_none")]
@@ -1352,6 +1351,10 @@ pub struct Compatibility {
     /// detection.
     #[serde(rename = "supportsSystemUpdates", skip_serializing_if = "Option::is_none")]
     pub supports_system_updates: Option<bool>,
+    /// Mid-conversation tool changes the endpoint accepts in place without breaking the prompt cache (2.7.0). Read by
+    /// the opt-in `tool_updates`.
+    #[serde(rename = "supportsToolUpdates", skip_serializing_if = "Option::is_none")]
+    pub supports_tool_updates: Option<Vec<ToolUpdate>>,
     /// System One: where the decision host reads media. Unset keeps the route default.
     #[serde(rename = "mediaInput", skip_serializing_if = "Option::is_none")]
     pub media_input: Option<MediaInput>,
@@ -1373,13 +1376,15 @@ impl Decode for Compatibility {
             supports_thinking_block_binding: opt(o, "supportsThinkingBlockBinding")?,
             supports_effort_updates: opt(o, "supportsEffortUpdates")?,
             supports_system_updates: opt(o, "supportsSystemUpdates")?,
+            supports_tool_updates: opt(o, "supportsToolUpdates")?,
             media_input: opt(o, "mediaInput")?,
         })
     }
 }
 
 /// `Provider.Compatibility`: provider defaults inherited by its models. Model-version features
-/// (`supportsThinkingBlockBinding`, `supportsEffortUpdates`, `supportsSystemUpdates`) stay model-only.
+/// (`supportsThinkingBlockBinding`, `supportsEffortUpdates`, `supportsSystemUpdates`, `supportsToolUpdates`) stay
+/// model-only.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(transparent)]
 pub struct ProviderCompatibility(pub Compatibility);
@@ -1390,6 +1395,7 @@ impl Decode for ProviderCompatibility {
         decoded.supports_thinking_block_binding = None;
         decoded.supports_effort_updates = None;
         decoded.supports_system_updates = None;
+        decoded.supports_tool_updates = None;
         Some(ProviderCompatibility(decoded))
     }
 }
@@ -1413,6 +1419,7 @@ impl Compatibility {
             supports_thinking_block_binding,
             supports_effort_updates,
             supports_system_updates,
+            supports_tool_updates,
             media_input
         );
     }

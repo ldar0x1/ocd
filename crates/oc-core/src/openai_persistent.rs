@@ -225,6 +225,7 @@ pub fn as_developer(messages: &mut [LlmMessage]) {
             metadata: None,
             provider_metadata: None,
             native: None,
+            tools: None,
         };
     }
 }

@@ -1041,6 +1041,7 @@ impl Run<'_> {
             &mut req,
             None,
             self.loaded.sel.agent.system.as_deref(),
+            None,
         )
         .await
         .map_err(|e| Fail::Failure(SessionError::new("unknown", e.to_string())))?;

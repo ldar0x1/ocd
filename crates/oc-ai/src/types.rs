@@ -343,8 +343,8 @@ pub struct Compatibility {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_system_updates: Option<bool>,
     /// `"add" | "remove" | "replace"`: mid-conversation tool changes the endpoint accepts in place without breaking
-    /// the prompt cache (2.7.0, `Model.ToolUpdate`). The catalog carries the list; the opt-in `tool_updates`
-    /// feature is what reads it.
+    /// the prompt cache (2.7.0, `Model.ToolUpdate`). The catalog carries the list; the model resolver drops it
+    /// unless the opt-in `tool_updates` is on. Read by [`crate::tool_updates`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tool_updates: Option<Vec<String>>,
     /// `"assets" | "state" | "root"`: where a System One decision host reads media (models.dev
@@ -717,11 +717,25 @@ pub struct Message {
     pub provider_metadata: Option<ProviderMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<Object>,
+    /// A system message's tool changes from that point on (`Message.tools`, 2.7.0); see [`crate::tool_updates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolChanges>,
+}
+
+/// `ToolChanges`: the tools a marker adds (or redefines by name) and the names it removes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolChanges {
+    pub add: Vec<ToolEntry>,
+    pub remove: Vec<String>,
 }
 
 impl Message {
     pub fn new(role: Role, content: Vec<ContentPart>) -> Self {
-        Self { id: None, role, content, metadata: None, provider_metadata: None, native: None }
+        Self { id: None, role, content, metadata: None, provider_metadata: None, native: None, tools: None }
+    }
+    /// `Message.tools({ add, remove })`: an empty system message that changes the tools from here on.
+    pub fn tools(add: Vec<ToolEntry>, remove: Vec<String>) -> Self {
+        Self { tools: Some(ToolChanges { add, remove }), ..Self::new(Role::System, vec![]) }
     }
     pub fn user(content: Vec<ContentPart>) -> Self {
         Self::new(Role::User, content)

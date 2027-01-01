@@ -246,6 +246,7 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                 "UPDATE session_v2 SET model = ?, time_updated = ? WHERE id = ?",
                 params![serde_json::to_string(model)?, created as i64, session_id],
             )?;
+            crate::tool_state::clear_if_model_changed(c, session_id, &format!("{}/{}", model.provider_id, model.id))?;
         }
         E::Renamed { session_id, title } => {
             c.execute("UPDATE session_v2 SET title = ?, time_updated = ? WHERE id = ?", params![title, created as i64, session_id])?;
@@ -422,6 +423,7 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                 "UPDATE instruction_state SET epoch_start = ?1, through_seq = ?1, initial_values = current_values WHERE session_id = ?2",
                 params![seq, session_id],
             )?;
+            crate::tool_state::clear(c, session_id)?;
         }
         E::RevertStaged { session_id, revert } => {
             c.execute(
@@ -456,6 +458,7 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             // ones, keeping the baseline and the prompt cache; it clears the state only when it removed the epoch
             // start or the surviving updates can't be rebuilt.
             crate::instruction_state::rewind(c, session_id, boundary)?;
+            crate::tool_state::rewind(c, session_id, boundary)?;
             crate::stored::release_from(c, session_id, boundary)?;
             // `CodeModeRepl.releaseFrom` (2.4.6): a REPL state saved at or after the boundary goes too.
             crate::codemode_repl::release_from(c, session_id, boundary)?;
@@ -660,6 +663,9 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
     }
     // `CodeModeRepl.fork` (2.4.6): the fork shares the parent's REPL state when its latest cell was copied.
     crate::codemode_repl::fork(c, parent_id, session_id, copied)?;
+    if let Some(copied) = copied {
+        crate::tool_state::fork(c, parent_id, session_id, copied)?;
+    }
     if let Some(values) = instructions {
         // The parent's state through the copied history keeps the fork's prompt identical to the parent's, so it
         // reuses the parent's prompt cache (2.5.1, #69000). Before the parent's last compaction that state is gone;

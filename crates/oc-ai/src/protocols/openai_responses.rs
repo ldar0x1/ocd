@@ -11,9 +11,10 @@ use crate::error::AIError;
 use crate::json::Object;
 use crate::route::framing::Framing;
 use crate::route::{Endpoint, Route};
+use crate::tool_updates::{adds_tools, tool_update_kinds, ToolUpdateEncoding};
 use crate::types::*;
 use base64::Engine;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -210,15 +211,82 @@ fn lower_tool(tool: &ToolDefinition, custom: &IndexMap<String, Custom>) -> Resul
     base::lower_tool(NAME, tool)
 }
 
+fn is_hosted_tool(tool: &ToolEntry) -> bool {
+    matches!(tool, ToolEntry::Tool(definition) if definition.native.is_some())
+}
+
+/// Automatic `context_management` compaction drops developer messages, removal notices included, while the tools stay
+/// declared, so tool changes fold alongside it.
+fn declares_in_place(request: &LLMRequest) -> bool {
+    request.po("contextManagement").is_none() && tool_update_kinds(request).contains(&crate::tool_updates::ADD)
+}
+
+/// `additional_tools` adds tools, and redefines one by name only when that one was declared through `additional_tools`
+/// too. So a model whose `supportsToolUpdates` includes "add" gets every tool the request declares in a leading
+/// `additional_tools` item instead of top-level `tools`; without "add" nothing goes in place. Later additions and
+/// redefinitions ("replace") are later items. The API can't withdraw a tool, so a removal ("remove") is announced in a
+/// developer message and the tool stays declared. Hosted tools stay in `tools`, since the model doesn't use one
+/// declared in `additional_tools`, and changing one folds.
+static TOOL_UPDATES: ToolUpdateEncoding = ToolUpdateEncoding {
+    kinds: crate::tool_updates::ALL,
+    placeable: |request, _| declares_in_place(request),
+    declarable: |tool| !is_hosted_tool(tool),
+};
+
+fn developer(content: String) -> Value {
+    json!({"type": "message", "role": "developer", "content": content})
+}
+
+fn additional_tools(tools: Vec<Value>) -> Value {
+    json!({"type": "additional_tools", "role": "developer", "tools": tools})
+}
+
+fn incremental_notice<'a>(unavailable: impl Iterator<Item = &'a String>) -> String {
+    let names: Vec<&str> = unavailable.map(String::as_str).collect();
+    let notice = "Tool update: the tools below are added to the ones you already have. Earlier tools stay available unless marked unavailable, and a tool declared again replaces its earlier definition.";
+    if names.is_empty() { notice.into() } else { format!("{notice}\nStill unavailable: {}.", names.join(", ")) }
+}
+
+fn removal_notice(names: &[String]) -> String {
+    format!("These tools are no longer available. Do not call them: {}.", names.join(", "))
+}
+
+/// `toolChangeLowering`: one request's tool updates, in message order. Every `additional_tools` item after the first is
+/// preceded by a hint that it adds to the tools declared before it, naming tools removed and not declared again since.
+/// Without it, models can read the latest item as the whole set.
+fn tool_change_lowering<'a>(
+    declared_in_place: bool,
+    custom: &'a IndexMap<String, Custom>,
+) -> impl FnMut(&ToolChanges) -> Result<Vec<Value>, AIError> + 'a {
+    let mut declared = declared_in_place;
+    let mut unavailable: IndexSet<String> = IndexSet::new();
+    move |changes| {
+        for tool in &changes.add {
+            unavailable.shift_remove(tool.name());
+        }
+        let mut items = vec![];
+        if !changes.add.is_empty() {
+            if declared {
+                items.push(developer(incremental_notice(unavailable.iter())));
+            }
+            items.push(additional_tools(lower_entries(&changes.add, custom)?));
+            declared = true;
+        }
+        unavailable.extend(changes.remove.iter().cloned());
+        if !changes.remove.is_empty() {
+            items.push(developer(removal_notice(&changes.remove)));
+        }
+        Ok(items)
+    }
+}
+
 /// Native namespaces hold only function tools, so deeper levels flatten into the leaf names the same way
 /// non-native protocols flatten the whole tree.
-pub fn lower_tools(request: &LLMRequest) -> Result<Vec<Value>, AIError> {
-    let custom = freeform::tools(request);
-    request
-        .tools
-        .iter()
+fn lower_entries<'a>(tools: impl IntoIterator<Item = &'a ToolEntry>, custom: &IndexMap<String, Custom>) -> Result<Vec<Value>, AIError> {
+    tools
+        .into_iter()
         .map(|entry| match entry {
-            ToolEntry::Tool(t) => lower_tool(t, &custom),
+            ToolEntry::Tool(t) => lower_tool(t, custom),
             ToolEntry::Namespace(ns) => Ok(json!({
                 "type": "namespace",
                 "name": ns.name,
@@ -272,7 +340,18 @@ pub fn body_fields(request: &LLMRequest) -> Result<base::Fields, AIError> {
     let mut updated = request.clone();
     updated.messages = messages;
     let adapter = adapter();
-    let mut f = base::lower_conversation(&updated, &adapter)?;
+    let custom = freeform::tools(request);
+    // `lowerToolLayout`: the leading declaration goes in top-level `tools`, or in a leading `additional_tools` item on
+    // models that add tools in place.
+    let in_place = declares_in_place(request);
+    let (top, declared): (Vec<&ToolEntry>, Vec<&ToolEntry>) = request.tools.iter().partition(|tool| !in_place || is_hosted_tool(tool));
+    let mut changes = tool_change_lowering(!declared.is_empty(), &custom);
+    let mut f = base::lower_conversation(&updated, &adapter, Some(&mut changes))?;
+    if !declared.is_empty()
+        && let Some(Some(Value::Array(input))) = f.get_mut("input")
+    {
+        input.insert(0, additional_tools(lower_entries(declared, &custom)?));
+    }
     options.reasoning_effort = effort;
     base::lower_generation(request, &options, &mut f);
     if let Some((key, value)) = crate::compile::openai_request_ttl(crate::compile::request_ttl(request)) {
@@ -294,12 +373,10 @@ pub fn body_fields(request: &LLMRequest) -> Result<base::Fields, AIError> {
         f.insert("reasoning".into(), Some(Value::Object(reasoning)));
     }
     f.insert("context_management".into(), management);
-    if request.tools.is_empty() {
-        f.insert("tools".into(), None);
+    f.insert("tools".into(), if top.is_empty() { None } else { Some(Value::Array(lower_entries(top, &custom)?)) });
+    if request.tools.is_empty() && !adds_tools(request) {
         f.insert("tool_choice".into(), None);
     } else {
-        let custom = freeform::tools(request);
-        f.insert("tools".into(), Some(Value::Array(lower_tools(request)?)));
         let choice = match base::allowed_tool_choice(&options::resolve(request), &custom) {
             Some(c) => Some(c),
             None => request.tool_choice.as_ref().map(|c| lower_tool_choice(c, &request.tools, &custom)).transpose()?,
@@ -326,6 +403,9 @@ impl Protocol for OpenAIResponses {
     }
     fn supports_effort_updates(&self, request: &LLMRequest) -> bool {
         supports_effort_updates(request)
+    }
+    fn tool_updates(&self) -> Option<&'static ToolUpdateEncoding> {
+        Some(&TOOL_UPDATES)
     }
 }
 
