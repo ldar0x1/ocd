@@ -815,7 +815,8 @@ async fn settles_a_durable_handoff_whose_wake_fails() {
 async fn stops_the_stream_and_notifies_only_on_auto_pause() {
     for stop in ["terminated", "permission revoked", "expired"] {
         let h = harness().await;
-        let a = h.create(json!({"expires": "in 3 seconds"})).await.unwrap();
+        // Only the last case waits for the expiry; a slow machine must not reach it in the others.
+        let a = h.create(json!({"expires": if stop == "expired" { "in 3 seconds" } else { "in 5 minutes" }})).await.unwrap();
         h.start();
         let first = h.server.next_stream().await;
         match stop {
