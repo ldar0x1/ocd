@@ -81,8 +81,8 @@ Wherever it has to look like opencode, ocd reports version 2.6.7. The catch-up w
     Persistent mode (`catalog267`), the AI wire (`ai267`), LiteLLM (`litellm267`), MCP OAuth refresh (`mcpauth267`),
     the local agent CLI (`agentcli267`), `run` (`run267`) and the editor integration (`acp267` in `acp`);
   - the 2.7.0 changes, as its batches land ([UPGRADE-2.7.0.md](UPGRADE-2.7.0.md)): the flags, migration, API and
-    removed scratch route (`foundation270`), the terminal UI, driven in a pty (`tui270`), and the core and server side
-    of `/btw` side threads (`side270`).
+    removed scratch route (`foundation270`), the terminal UI, driven in a pty (`tui270`), the core and server side
+    of `/btw` side threads (`side270`), and the session runner (`runner270`).
 - **Model requests:** every request ocd sends to the model is compared too: system prompt, tool definitions,
   headers and prompt-cache markers.
 - **Result:** 617 of the 642 scenarios run against the official 2.6.7 binary are identical (a release build of ocd,
@@ -91,7 +91,7 @@ Wherever it has to look like opencode, ocd reports version 2.6.7. The catch-up w
   expected or recorded as gaps ([PARITY.md](PARITY.md)):
   - the intended renames;
   - the order of an `experimental.job.updated` against the step's `session.usage.updated` when a foreground shell
-    command or Code Mode script ends;
+    command or Code Mode script ends (matched since, with the 2.7.0 runner: `runner270`);
   - after a planned restart, `seq` numbers one lower in ocd (2.6.7 writes one more event while the old service shuts
     down);
   - the completion order of parallel tool results;

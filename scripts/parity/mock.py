@@ -27,7 +27,7 @@ Turn fields (all optional):
   raw: [dict | str]          chat completions / Anthropic Messages / Responses over HTTP: send exactly these SSE
                              payloads (a dict as JSON; on `.../messages` and `.../responses` a dict with a `type` also
                              gets its `event:` line), then end the response (no finish chunk, no [DONE] unless
-                             listed); `stall` applies after the first
+                             listed); a number is a pause in seconds; `stall` applies after the first
   aws: [[event, dict]]       any path but `.../responses` and `.../messages`: answer an AWS event stream
                              (`application/vnd.amazon.eventstream`, as Bedrock Converse streams), one message per
                              entry with the entry's `:event-type` and JSON payload, then end the response
@@ -477,6 +477,9 @@ class Mock:
 
     def _send_raw(self, h, turn, messages):
         for i, item in enumerate(turn["raw"]):
+            if isinstance(item, (int, float)):
+                time.sleep(item)
+                continue
             if isinstance(item, dict):
                 line = "data: " + json.dumps(item) + "\n\n"
                 if messages and item.get("type"):

@@ -111,7 +111,8 @@ def media246_media_count_limit_then_success(ctx):
     ], before=lambda ctx, sid: write(ctx, images), race_sort=("session.tool.success", "session.tool.failed"))
 
 
-@scenario("media246", hold_for_title=0)
+# The title is held for: one that commits while the step writes its events is dropped, and asked for again next turn.
+@scenario("media246")
 def media246_payload_too_large_compacts(ctx):
     """A 413 "Request Entity Too Large" before any output: the session compacts as for a context overflow and the
     turn continues after the summary; the 413 is not retried as is."""
