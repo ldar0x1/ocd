@@ -1,0 +1,105 @@
+# Builds just the ocd binary (with the TUI) for Linux ARM64 and uploads it as an artifact.
+# No web UI archive is built or embedded, so the binary's `ocd serve` web pages answer 404.
+name: TUI only
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.99.0"
+  # sccache over the GitHub Actions cache (installed below); only the Rust
+  # compiler is wrapped - the aarch64 gcc linker/archiver stay direct.
+  SCCACHE_GHA_ENABLED: "true"
+  RUSTC_WRAPPER: "sccache"
+
+jobs:
+  build:
+    name: build (linux-arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Clean up disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          rm_cmd: "rmz"
+          rmz_version: "3.1.1"
+          testing: false
+
+      - name: Setup swap for LTO link
+        run: |
+          sudo fallocate -l 32G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          swapon --show
+          free -h
+          df -h /mnt
+
+      - name: Install AArch64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default "$RUST_VERSION"
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - name: Install wild linker
+        shell: bash
+        run: |
+          cargo binstall -y wild-linker
+          # The cross gcc invokes <dir>/ld; point it at wild (see the Build env).
+          mkdir -p "$RUNNER_TEMP/wild-ld"
+          ln -s "$(command -v wild)" "$RUNNER_TEMP/wild-ld/ld"
+      - name: Build
+        shell: bash
+        env:
+          # The link driver stays aarch64 gcc (rustc's host cc rejects the AArch64-only
+          # --fix-cortex-a53-843419 flag; wild accepts it), but the linking itself is
+          # wild's: -B makes gcc invoke the ld symlink staged above (ubuntu's cross gcc
+          # predates -fuse-ld=wild, which needs GCC 16.1+). The cc crate already finds
+          # aarch64-linux-gnu-gcc on its own, so only the linker and the archiver need
+          # pointing at the cross tools explicitly.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          # Cortex-A78 scheduling/features for the target only (plain RUSTFLAGS would also hit the
+          # host build scripts and proc-macros). -spe/-ssbs are the only features A78 has over A55,
+          # so the binary still runs on A55 little cores; it does need ARMv8.2-class hardware.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-cpu=cortex-a78 -C target-feature=-spe,-ssbs -C link-arg=-B${{ runner.temp }}/wild-ld"
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked -p ocd --target aarch64-unknown-linux-gnu
+      - name: Package
+        shell: bash
+        run: |
+          name="ocd-tui-linux-arm64"
+          bin="target/aarch64-unknown-linux-gnu/release/ocd"
+          # Cross-built binary cannot run on this x86_64 runner (Exec format error).
+          file "$bin"
+          mkdir -p "dist/$name"
+          cp "$bin" LICENSE LICENSE-opencode README.md "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          rm -rf "dist/$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ocd-tui-linux-arm64
+          path: dist/*
+          retention-days: 7
