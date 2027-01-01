@@ -28,12 +28,11 @@ MIGRATION = "20261228052453_tool_state"
 
 # MASK: the flags 2.7.0 graduates. ocd keeps each as a flag (in the registry, the config schema and the
 # OpenAPI document) until the batch that makes its behaviour unconditional removes it, and its entry here
-# (`compaction_jobs` went with S3 and is compared again):
+# (`compaction_jobs` went with S3, `litellm_gateways` with S15; both are compared again):
 PENDING_FLAGS = {
     "subagent_join": "S2",
     "codemode_shell_timeout": "S2",
     "opencode_api": "S10",
-    "litellm_gateways": "S15",
 }
 
 

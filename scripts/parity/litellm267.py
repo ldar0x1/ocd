@@ -247,8 +247,9 @@ def _gateways(ctx, staging, production):
 
 @scenario("litellm267", timeout=120)
 def litellm267_gateways_off(ctx):
-    """Without `litellm_gateways` (a release build): providers config gives `canonical: "litellm"` are ordinary
-    providers, connected by config's own key method, and no gateway proxy is asked for its models."""
+    """Without `litellm_gateways`: in 2.6.7 (a release build) providers config gives `canonical: "litellm"` are ordinary
+    providers, connected by config's own key method, and no gateway proxy is asked for its models. 2.7.0 has no such
+    flag, so both are gateways here too (see `litellm270`)."""
     staging = Proxy(ctx.mock.port)
     production = Proxy(ctx.mock.port, name="litellm267_other")
     try:
