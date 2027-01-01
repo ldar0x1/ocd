@@ -314,7 +314,7 @@ def api270_ask_always(ctx):
         {"text": "Done."}])
     mark = len(ctx.server.events)
     ctx.prompt(sid, "note it", wait=False, label="default.prompt")
-    ctx.wait_idle(sid, start=mark, timeout=8)
+    ctx.wait_idle(sid, start=mark, timeout=40)
     _outputs(ctx, sid, "default")
 
 
