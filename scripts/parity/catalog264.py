@@ -4,8 +4,10 @@ snapshot the 2.6.4 binary embeds with the provider plugins over it (the Claude a
 variant), the `models-dev:v9` row with the `v7` and `v8` rows freed at boot, and a malformed row repaired despite
 fresh check metadata.
 
-From the 2.6.7 catch-up the row is 2.6.7's `models-dev:v10` (`ROW`), and `v9` is seeded and freed with `v7` and `v8`,
-so the group compares against the 2.6.7 binary; from S10 the bundled catalog is the one the 2.6.7 binary embeds.
+From the 2.6.7 catch-up the row was 2.6.7's `models-dev:v10`, and `v9` was seeded and freed with `v7` and `v8`. From
+the 2.7.0 catch-up (batch S13) the row is 2.7.0's `models-dev:v11` (`ROW`), `v10` is seeded and freed with the older
+ones, and the bundled catalog is the one the 2.7.0 binary embeds, so the group compares against the 2.7.0 binary:
+Claude's 1M windows are capped on `input` (432k) with the reply's room kept in `context`.
 
 Every fetch goes to the harness's mock: `OPENCODE_MODELS_URL` names it, and the dead proxy stays in front of
 everything else. No scenario turns on `machines`."""
@@ -20,13 +22,13 @@ from parity.registry import scenario
 
 CATALOG_PATH = ("/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech"
                 "&include=openai-codex,openai-chatgpt")
-ROW = "models-dev:v10:catalog"
+ROW = "models-dev:v11:catalog"
 CLAUDE = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
 
 
 def _catalog264():
     """catalog251's catalog plus what 2.6.4 reads from it: Anthropic's models that declare a default effort (and have
-    1M windows, which the Claude caps cut to 432k), OpenAI's `gpt-6.3-astra` (the Persistent variant), a model whose
+    1M windows, whose input the Claude caps cut to 432k), OpenAI's `gpt-6.3-astra` (the Persistent variant), a model whose
     declared default its API doesn't offer, a speech model, and a transcription model on Chat Completions."""
     out = _catalog()
     snap = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -75,12 +77,13 @@ def _focus(models):
 
 
 def _seed_v7_v8(ctx, source):
-    """Rows as 2.5.1 (`v7`), a 2.6.x build before v9 (`v8`) and 2.6.4 (`v9`) cached them, for the default source and
-    this one."""
+    """Rows as 2.5.1 (`v7`), a 2.6.x build before v9 (`v8`), 2.6.4 (`v9`) and 2.6.7 (`v10`) cached them, for the
+    default source and this one."""
     con = sqlite3.connect(database(ctx))
     now = int(time.time() * 1000)
     try:
-        for prefix in ("models-dev:v7:catalog", "models-dev:v8:catalog", "models-dev:v9:catalog"):
+        for prefix in ("models-dev:v7:catalog", "models-dev:v8:catalog", "models-dev:v9:catalog",
+                       "models-dev:v10:catalog"):
             for key in (prefix, f"{prefix}:{source}"):
                 for k, v in ((key, {"updatedAt": now, "digest": "old", "version": "old", "base": "", "dateCosts": []}),
                              (f"{key}:meta", {"updatedAt": now, "digest": "old", "version": "old"})):
@@ -112,7 +115,7 @@ def _start_fetching(ctx, catalog):
 @scenario("catalog264", timeout=240)
 def catalog264_bundled(ctx):
     """The compiled catalog the 2.6.4 binary embeds, with keys for six providers: `/api/model`, `/api/provider` and
-    `/api/model/default`, then the models 2.6.4 changes (Claude's capped at 432k, the declared default variants,
+    `/api/model/default`, then the models 2.6.4 changes (Claude's input capped at 432k, the declared default variants,
     OpenAI's Persistent variant and context caps under an API key) and the models of each type."""
     ctx.set_script([])
     ctx.make_project()
@@ -130,8 +133,8 @@ def catalog264_bundled(ctx):
 @scenario("catalog264", timeout=300)
 def catalog264_fetch_and_cache(ctx):
     """A catalog fetched from a mock models.dev with the v9 request (`speech` among the types): the models listed
-    once it arrives, the one fetch without `If-None-Match`, and the `models-dev:v10:catalog:<hash>` row and its check
-    row (the ChatGPT plan lists with modalities, the default variants). Then `v7`, `v8` and `v9` rows put beside it for this
+    once it arrives, the one fetch without `If-None-Match`, and the `models-dev:v11:catalog:<hash>` row and its check
+    row (the ChatGPT plan lists with modalities, the default variants). Then `v7` to `v10` rows put beside it for this
     source and the default one: the next start frees this source's, keeps the default source's, and reads its own row
     without fetching."""
     ctx.set_script([])

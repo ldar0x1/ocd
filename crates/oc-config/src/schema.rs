@@ -1314,6 +1314,11 @@ impl Decode for VariantSettings {
 }
 
 /// `Model.Compatibility`
+///
+/// 2.7.0's `supportsToolUpdates` (the tool-list changes a route applies to a running conversation: `add`, `remove`,
+/// `replace`) is not decoded here yet, so a config can't set it: the opt-in `tool_updates` batch adds the field and
+/// its decoding. The catalog side is ready for it: `oc_ai::Compatibility::supports_tool_updates` is merged by the
+/// config overlay (`oc_ai::catalog::config::apply_model_config`) as soon as this struct serializes the key.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Compatibility {
     #[serde(rename = "reasoningField", skip_serializing_if = "Option::is_none")]

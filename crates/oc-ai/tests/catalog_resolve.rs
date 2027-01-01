@@ -307,6 +307,15 @@ fn package_errors() {
     assert_eq!(failure.to_string(), "Cannot initialize test-provider/test-model: Provider package file:///custom.js is not installed");
     assert_eq!(failure.tag(), "SessionRunnerModel.ModelInitializationError");
 
+    // A bundled entrypoint that builds another kind of model can't run a conversation (2.7.0, #75357).
+    for package in ["@opencode/ai/providers/openai/images", "@opencode/ai/providers/openai-compatible/embeddings"] {
+        let failure = from_catalog_model(&model(package, json!({})), None, &opts).unwrap_err();
+        assert!(matches!(failure, ResolveError::UnsupportedPackage { .. }), "{package}: {failure}");
+        assert_eq!(failure.to_string(), format!("Unsupported package for test-provider/test-model: {package}"));
+        assert_eq!(failure.tag(), "SessionRunnerModel.UnsupportedPackageError");
+        assert!(from_catalog_model(&model(package, json!({})), None, &ResolveOptions::default()).is_err_and(|e| matches!(e, ResolveError::UnsupportedPackage { .. })));
+    }
+
     let failure = from_catalog_model(&model("@opencode/ai/providers/openai", json!({"fail": "Azure requires resourceName or baseURL"})), None, &opts).unwrap_err();
     assert_eq!(failure.to_string(), "Cannot initialize test-provider/test-model: Azure requires resourceName or baseURL");
     assert_eq!(failure.tag(), "SessionRunnerModel.ModelConfigurationError");

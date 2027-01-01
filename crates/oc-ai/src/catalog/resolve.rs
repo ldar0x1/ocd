@@ -424,6 +424,11 @@ pub fn from_catalog_model(
         return Err(unsupported());
     }
     let mapped = prepare_provider_settings(&resolved, native_settings(&configured), options)?;
+    // A bundled entrypoint that builds another kind of model (images, embeddings…) can't run a conversation
+    // (2.7.0, #75357: `built.kind !== "language"`; before, it read as a package that is not installed).
+    if super::packages::package_kind(&specifier).is_some_and(|kind| kind != "language") {
+        return Err(unsupported());
+    }
     let loader: Arc<dyn PackageLoader> = options.loader.clone().unwrap_or_else(|| Arc::new(NativePackages));
     if !loader.has(&specifier) {
         return Err(ResolveError::ModelInitialization {
