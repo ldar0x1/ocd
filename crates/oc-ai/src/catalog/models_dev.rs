@@ -2185,6 +2185,10 @@ pub struct ModelsDev {
     this: parking_lot::Mutex<Option<std::sync::Weak<ModelsDev>>>,
     /// A cache repair waiting for the read that found the malformed row to serve the bundled catalog first.
     repair: std::sync::atomic::AtomicBool,
+    /// How many catalog rows this service has written, and the count when the row to repair was evicted: a refresh
+    /// that wrote a row in between has repaired it already.
+    writes: std::sync::atomic::AtomicU64,
+    repair_mark: std::sync::atomic::AtomicU64,
 }
 
 impl ModelsDev {
@@ -2211,6 +2215,8 @@ impl ModelsDev {
             skew: std::sync::atomic::AtomicU64::new(0),
             this: parking_lot::Mutex::new(None),
             repair: std::sync::atomic::AtomicBool::new(false),
+            writes: std::sync::atomic::AtomicU64::new(0),
+            repair_mark: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -2305,8 +2311,11 @@ impl ModelsDev {
                 if !present && meta.is_none() {
                     return None;
                 }
+                // Counted before the eviction: a refresh can find the rows gone while they are being removed.
+                let written = self.writes.load(std::sync::atomic::Ordering::SeqCst);
                 self.evict().await;
                 if meta.is_some() && self.options.fetch && self.options.snapshot {
+                    self.repair_mark.store(written, std::sync::atomic::Ordering::SeqCst);
                     self.repair.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 None
@@ -2381,6 +2390,7 @@ impl ModelsDev {
             self.cache.set(&self.meta_key, meta_value(&entry)).await
         }
         .await;
+        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.meta.lock() = match result {
             Ok(()) => None,
             Err(cause) => {
@@ -2508,8 +2518,18 @@ impl ModelsDev {
     /// another version is ignored. Errors are logged (`"Failed to fetch models.dev"`) and ignored. Returns whether
     /// the catalog changed.
     pub async fn refresh(&self, force: bool) -> bool {
+        self.refresh_unless(force, None).await
+    }
+
+    /// [`ModelsDev::refresh`], given up when the service has written a catalog row since it had written `written`
+    /// of them: the refresh loop's own first check can come between a malformed row's eviction and its repair, find
+    /// nothing stored and fetch the catalog, and the repair would only fetch it again.
+    async fn refresh_unless(&self, force: bool, written: Option<u64>) -> bool {
         self.start().await;
         let _guard = self.lock.lock().await;
+        if written.is_some_and(|mark| self.writes.load(std::sync::atomic::Ordering::SeqCst) != mark) {
+            return false;
+        }
         let result: Result<bool, ModelsDevError> = async {
             let memory = self.meta.lock().clone();
             let stored = match memory {
@@ -2600,8 +2620,9 @@ impl ModelsDev {
         }
         let this = self.this.lock().as_ref().and_then(std::sync::Weak::upgrade);
         if let Some(this) = this {
+            let mark = self.repair_mark.load(std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
-                this.refresh(true).await;
+                this.refresh_unless(true, Some(mark)).await;
             });
         }
     }

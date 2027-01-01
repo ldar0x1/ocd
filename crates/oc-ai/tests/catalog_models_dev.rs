@@ -2069,8 +2069,10 @@ async fn serves_the_bundled_catalog_and_repairs_a_malformed_row_despite_fresh_me
         assert!(service.get().await.unwrap().len() > 1);
         tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
         assert_eq!(to_json(&service.get().await.unwrap()), fixture_snapshot());
+        // One fetch, whichever of the repair and the refresh loop's first check made it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let calls = http.calls();
-        assert!(!calls.is_empty());
+        assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(calls.iter().all(|c| c.if_none_match.is_none()), "{calls:?}");
         let row = cache.get(DEFAULT_CACHE_KEY).await.unwrap();
         assert_eq!(row["digest"], json!(digest));
@@ -2079,4 +2081,54 @@ async fn serves_the_bundled_catalog_and_repairs_a_malformed_row_despite_fresh_me
         assert_eq!(meta["digest"], json!(digest));
         assert_eq!(meta["etag"], "new");
     }
+}
+
+/// A cache whose removal of the check row is followed, before it returns, by the refresh loop's check.
+struct CheckAfterEviction {
+    rows: MemoryCache,
+    service: Mutex<Option<std::sync::Weak<ModelsDev>>>,
+}
+
+#[async_trait]
+impl CatalogCache for CheckAfterEviction {
+    async fn get(&self, key: &str) -> Option<Value> {
+        self.rows.get(key).await
+    }
+    async fn set(&self, key: &str, value: Value) -> Result<(), String> {
+        self.rows.set(key, value).await
+    }
+    async fn remove(&self, key: &str) {
+        self.rows.remove(key).await;
+        if key != META_KEY {
+            return;
+        }
+        let service = self.service.lock().take().and_then(|service| service.upgrade());
+        if let Some(service) = service {
+            assert!(service.refresh(false).await);
+        }
+    }
+}
+
+/// The refresh loop's first check can come between a malformed row's eviction and its repair: it finds nothing stored
+/// and fetches the catalog. The repair then has nothing left to do. Upstream never sees this order (its loop has
+/// checked, and trusted the fresh metadata, before the row is read), so it fetches once; so does this.
+#[tokio::test]
+async fn a_refresh_that_rewrote_an_evicted_row_stands_for_its_repair() {
+    let digest = body_digest(&fixture().to_string());
+    let cache = Arc::new(CheckAfterEviction { rows: MemoryCache::default(), service: Mutex::new(None) });
+    cache.set(DEFAULT_CACHE_KEY, Value::Null).await.unwrap();
+    cache.set(META_KEY, json!({"updatedAt": now(), "digest": digest, "version": "unknown", "etag": "old"})).await.unwrap();
+    let http = MockHttp::new(&fixture(), 200);
+    let service = Arc::new(ModelsDev::new(options(true, true), cache.clone(), http.clone()));
+    service.refresh_on_first_use();
+    *cache.service.lock() = Some(Arc::downgrade(&service));
+    // The read evicts the row; the check that follows the eviction has fetched the catalog by the time it returns.
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture_snapshot());
+    assert!(cache.service.lock().is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let calls = http.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].if_none_match.is_none());
+    assert_eq!(cache.get(DEFAULT_CACHE_KEY).await.unwrap()["digest"], json!(digest));
+    assert_eq!(cache.get(META_KEY).await.unwrap()["digest"], json!(digest));
 }

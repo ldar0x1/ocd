@@ -24,8 +24,9 @@ from parity.registry import scenario
 OTHER_TYPES = ("decision", "embedding", "image", "realtime", "speech", "transcription", "video")
 SOL_TERRA = re.compile(r"(?:^|[/.])gpt-\d+(?:\.\d+)?-(sol|terra)\b")
 # No `AZURE_RESOURCE_NAME`: upstream's Azure plugin writes the resource it names into the provider's and each model's
-# listed settings (`resourceName`, the base URL's `${AZURE_RESOURCE_NAME}` filled in), which ocd does only when it
-# builds a request. That difference is older than 2.7.0 and would hide everything else about Azure here.
+# listed settings (`resourceName`, the base URL's `${AZURE_RESOURCE_NAME}` filled in); ocd lists them as the catalog
+# has them and fills the URL in when it resolves a model. That difference is older than 2.7.0 (`azure.ts` is the same
+# in 2.6.7) and would hide everything else about Azure here.
 BUNDLED_KEYS = {**KEYS, "AZURE_API_KEY": "test", "OPENCODE_API_KEY": "test", "OPENROUTER_API_KEY": "test",
                 "MINIMAX_API_KEY": "test"}
 
