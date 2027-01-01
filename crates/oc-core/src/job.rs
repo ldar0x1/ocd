@@ -744,8 +744,14 @@ impl Jobs {
 
     /// The end of a cancel (2.6.4, #71464): the job's acknowledgement and hold resolve once its work is interrupted,
     /// then its cancel hook runs and, for a quiet or teardown cancel, which sends no notice of its own, the settled
-    /// listeners hear of it (held ancestors recheck whether it was their last blocking work).
-    fn cancelled(&self, info: &JobInfo, mode: CancelMode, released: (CancellationToken, Option<CancellationToken>, Option<CancelHook>)) {
+    /// listeners hear of it (held ancestors recheck whether it was their last blocking work). Both run on their own
+    /// task, which the caller can wait for.
+    fn cancelled(
+        &self,
+        info: &JobInfo,
+        mode: CancelMode,
+        released: (CancellationToken, Option<CancellationToken>, Option<CancelHook>),
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let (acknowledged, held, hook) = released;
         acknowledged.cancel();
         if let Some(held) = held {
@@ -753,18 +759,18 @@ impl Jobs {
         }
         let listeners = if mode == CancelMode::Caller { vec![] } else { self.settled_listeners.read().clone() };
         if hook.is_none() && listeners.is_empty() {
-            return;
+            return None;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
         let info = info.clone();
-        runtime.spawn(async move {
+        Some(runtime.spawn(async move {
             if let Some(hook) = hook {
                 hook(mode).await;
             }
             for listener in listeners {
                 listener(info.clone()).await;
             }
-        });
+        }))
     }
 
     /// `cancel(id, {quiet: true})` (2.4.5, #68207): cancels a running job whose caller reports the cancel itself, so
@@ -772,7 +778,7 @@ impl Jobs {
     /// when it was cancelled so; false when it had already finished or is settling (reporting its outcome), so its
     /// notice still follows.
     pub fn cancel_quiet(&self, id: &str) -> bool {
-        self.cancel_quiet_at(id, true)
+        self.cancel_quiet_at(id, true).is_some()
     }
 
     /// `POST /api/experimental/job/{id}/cancel?quiet=true` (2.6.4, #71528): [`Jobs::cancel_quiet`] for a global
@@ -791,11 +797,12 @@ impl Jobs {
         }
     }
 
-    fn cancel_quiet_at(&self, id: &str, located: bool) -> bool {
+    /// The task [`Jobs::cancelled`] started for the job, once it is cancelled.
+    fn cancel_quiet_at(&self, id: &str, located: bool) -> Option<Option<tokio::task::JoinHandle<()>>> {
         let mut jobs = self.jobs.lock();
-        let Some(job) = jobs.get_mut(id) else { return false };
+        let job = jobs.get_mut(id)?;
         if job.info.status != JobStatus::Running || job.settling {
-            return false;
+            return None;
         }
         job.blocking.clear();
         let waiting = job.step_waits.keys().next().cloned();
@@ -818,13 +825,14 @@ impl Jobs {
         let _ = done.send_replace(Some(info.clone()));
         self.publish_updated_at(ended, located);
         cancel.cancel();
-        self.cancelled(&info, CancelMode::Quiet, released);
-        true
+        Some(self.cancelled(&info, CancelMode::Quiet, released))
     }
 
     /// `cancelSession(sessionID, {quiet: true})`: like [`Jobs::cancel_quiet`] for each running job of the session, then
     /// as [`Jobs::cancel_session`]: its rows deleted and its jobs forgotten.
-    pub fn cancel_session_quiet(&self, session: &str) {
+    /// Waits for what the cancels start (cancel hooks and settled listeners), as upstream's do: a caller that marked
+    /// the session stopping must not unmark it before the held reports have rechecked.
+    pub async fn cancel_session_quiet(&self, session: &str) {
         let ids: Vec<String> = self
             .jobs
             .lock()
@@ -832,9 +840,8 @@ impl Jobs {
             .filter(|j| j.info.status == JobStatus::Running && matches_session(j, session))
             .map(|j| j.info.id.clone())
             .collect();
-        for id in &ids {
-            self.cancel_quiet(id);
-        }
+        let started: Vec<_> = ids.iter().filter_map(|id| self.cancel_quiet_at(id, true).flatten()).collect();
+        futures::future::join_all(started).await;
         self.cancel_session(session);
     }
 

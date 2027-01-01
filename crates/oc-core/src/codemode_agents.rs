@@ -768,12 +768,12 @@ pub fn stop_tree<'a>(app: &'a App, session: &'a str) -> BoxFuture<'a, ()> {
             }
             {
                 let _children = Unmark(known);
-                app.jobs.cancel_session_quiet(session);
+                app.jobs.cancel_session_quiet(session).await;
                 app.stop_execution(session, crate::coordinator::Reason::User).await;
                 if let Some(coordinator) = app.coordinator.get() {
                     coordinator.await_idle(session).await;
                 }
-                app.jobs.cancel_session_quiet(session);
+                app.jobs.cancel_session_quiet(session).await;
                 for child in children(app, session) {
                     stopped.insert(child.clone());
                     stop_tree(app, &child).await;

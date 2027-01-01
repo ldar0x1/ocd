@@ -132,7 +132,7 @@ async fn a_quiet_cancel_stops_the_work_and_leaves_no_entry_row_or_notice() {
     let second = start(&jobs, "cm_s2", codemode("ses_many", "cm_s2"), true);
     let _other = start(&jobs, "cm_other", codemode("ses_else", "cm_other"), true);
     tokio::task::yield_now().await;
-    jobs.cancel_session_quiet("ses_many");
+    jobs.cancel_session_quiet("ses_many").await;
     tokio::time::timeout(Duration::from_secs(30), first).await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(30), second).await.unwrap().unwrap();
     assert!(jobs.get("cm_s1").is_none() && jobs.get("cm_s2").is_none());

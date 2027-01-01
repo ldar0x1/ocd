@@ -488,6 +488,33 @@ async fn subagent_join() {
     std::fs::write(&release, "go").unwrap();
     settled(&h, &child).await;
 
+    // ---- stopping a held child's tree (`cancel`): its job's settled listeners are heard while the child still counts
+    // as stopping, so the recheck they start can't find it idle and report it as completed
+    let p = h.session("Parent", None).await;
+    let child = child_with_task(&h, &p, "Stop held").await;
+    owned(&h, "sh_join_stop", &child, false);
+    turns(&h, &["Will be stopped"]);
+    oc_core::job::start_subagent(&h.app, subagent(&p, &child, "Stop held"), None, false);
+    h.idle(&child).await;
+    quiet(&h, &p).await;
+    let heard: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let (log, stopped) = (heard.clone(), child.clone());
+    h.app.jobs.on_settled(Arc::new(move |info| {
+        let (log, stopped) = (log.clone(), stopped.clone());
+        Box::pin(async move {
+            if info.id == "sh_join_stop" {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                log.lock().push(oc_core::codemode_agents::is_stopping(&stopped));
+            }
+        })
+    }));
+    oc_core::codemode_agents::stop_tree(&h.app, &child).await;
+    assert!(!oc_core::codemode_agents::is_stopping(&child));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(*heard.lock(), [true], "the listener ran while the child was stopping");
+    settled(&h, &child).await;
+    assert_eq!(h.reports(&p), [], "a stopped child reports nothing");
+
     // ---- "cancelling an idle held subagent via Job.cancel stops its work and settles the cancelled report"
     let p = h.session("Parent", None).await;
     let child = child_with_task(&h, &p, "Cancel held").await;
