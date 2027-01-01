@@ -40,11 +40,6 @@ def _system(body):
     return "\n".join(parts)
 
 
-# Left out of the tools a request offers: the free OpenCode provider of 2.7.0's bundled catalog has no image or video
-# models, so 2.7.0 offers neither tool here; ocd still bundles 2.6.7's catalog until batch S13 of the catch-up.
-_S13_MEDIA_TOOLS = ("generate_image", "generate_video")
-
-
 def _offer(ctx, label, request=0):
     """What one model request offered: the tool names, the `execute` tool as defined, and the frame of the Code Mode
     catalog instruction (its header up to `search`'s signature and the titles of its sections; the tools listed under
@@ -73,7 +68,7 @@ def _offer(ctx, label, request=0):
                        "sections": [line for line in rest[:stop]
                                     if line in ("## Runtime API", "## Tools", "## Namespaces")]}
     ctx.rec(label, {
-        "tools": sorted(t.get("name", "?") for t in tools if t.get("name") not in _S13_MEDIA_TOOLS),
+        "tools": sorted(t.get("name", "?") for t in tools),
         "execute": next((t for t in tools if t.get("name") == "execute"), None),
         "catalog": catalog,
     })
@@ -87,8 +82,7 @@ def _conversation(ctx, label, only=None):
         if not isinstance(body, dict) or (only and not only(body)):
             continue
         out.append({"messages": [m for m in body.get("messages", []) if m.get("role") != "system"],
-                    "tools": sorted(t.get("function", {}).get("name", "?") for t in body.get("tools") or []
-                                    if t.get("function", {}).get("name") not in _S13_MEDIA_TOOLS)})
+                    "tools": sorted(t.get("function", {}).get("name", "?") for t in body.get("tools") or [])})
     ctx.rec(label, out)
 
 

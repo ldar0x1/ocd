@@ -464,9 +464,8 @@ that reads `inputs` without an input block gets the hint after the error's own f
 session stored by an older release with `webfetch` calls reads, exports, replays to the model, forks and reverts the
 same in both; no change was needed for it, and a real 2.6.7-level database with six such calls opened by both
 binaries gave the same lists, messages, context, export, new prompt, fork and re-import. `generate_image` and
-`generate_video` are left out of the group's tool lists: 2.7.0's bundled catalog has no image or video model for its
-free provider, so 2.7.0 does not offer them without credentials and ocd still does (batch S13, the catalog). The
-older groups that list tools, rerun against 2.7.0: `loop_trace_headers` (its page now fetched by a script),
+`generate_video` were left out of the group's tool lists until batch S13 (the catalog): 2.7.0's bundled catalog has no
+image or video model for its free provider, so 2.7.0 does not offer them without credentials. The older groups that list tools, rerun against 2.7.0: `loop_trace_headers` (its page now fetched by a script),
 `errors267_fetch_skill`, `optin264_media_blob_store`, `tools22_command_dollar_zero` and `s243_agents_and_git` are
 identical; `stop_finish_reasons`, `stop_anthropic_finish`, `tools22_patch_moves`, `tools22_repair_disabled`,
 `tools227_codemode`, `tools227_session_move`, `tools227_job_list`, `s243_read_grep_patch` and `fcm231_slow_script`
