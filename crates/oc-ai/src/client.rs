@@ -196,11 +196,30 @@ impl StreamDriver {
     }
 }
 
+/// Resolves the Bun sidecar base URL for anonymous Zen free requests: Zen only serves free
+/// models to a genuine OpenCode (Bun) transport, so the server (which owns the Bun binary it
+/// already downloads for plugins) offers a loopback sidecar and the client rewrites those
+/// requests to it at send time (see `route::transport::zen_proxy_rewrite`). The client asks
+/// once and remembers the result (see `Client::zen_url`); a `None` resolution keeps the
+/// direct connection thereafter.
+#[async_trait::async_trait]
+pub trait ZenProxyResolver: Send + Sync {
+    async fn zen_proxy_url(&self) -> Option<String>;
+}
+
 /// The LLM client.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     middleware: Vec<Arc<dyn HttpMiddleware>>,
+    zen_resolver: Option<Arc<dyn ZenProxyResolver>>,
+    /// The sidecar resolution, remembered for this client's lifetime: `Some(None)` after a
+    /// failure (not retried: a missing Bun would otherwise be re-probed on every request) and
+    /// `Some(Some(url))` after a success, so steady-state Zen requests pay neither a resolver
+    /// round-trip nor a log line. The success is dropped when a send through it fails
+    /// (`forget_zen_proxy`), so a dead sidecar's possibly-stale port is re-resolved (and the
+    /// sidecar respawned) on the next request instead of being reused forever.
+    zen_url: Arc<parking_lot::Mutex<Option<Option<String>>>>,
 }
 
 impl Default for Client {
@@ -212,11 +231,53 @@ impl Default for Client {
 impl Client {
     pub fn new() -> Self {
         let http = oc_util::http::client();
-        Self { http, middleware: vec![] }
+        Self { http, middleware: vec![], zen_resolver: None, zen_url: Default::default() }
     }
 
     pub fn with_http_client(http: reqwest::Client) -> Self {
-        Self { http, middleware: vec![] }
+        Self { http, middleware: vec![], zen_resolver: None, zen_url: Default::default() }
+    }
+
+    /// Send anonymous Zen free requests through the sidecar `resolver` offers (lazily, on the
+    /// first such request; every other request is untouched).
+    pub fn with_zen_proxy_resolver(mut self, resolver: Arc<dyn ZenProxyResolver>) -> Self {
+        self.zen_resolver = Some(resolver);
+        self
+    }
+
+    /// The sidecar base URL for a prepared anonymous Zen request, resolving (once) on first use
+    /// and serving the remembered resolution on every request after that.
+    async fn zen_proxy_for(&self, prepared: &PreparedRequest) -> Option<String> {
+        let resolver = self.zen_resolver.as_ref()?;
+        if !transport::is_zen_public(&prepared.url, &prepared.headers) {
+            return None;
+        }
+        match self.zen_url.lock().clone() {
+            Some(Some(url)) => return Some(url),
+            Some(None) => return None,
+            None => {}
+        }
+        let url = resolver.zen_proxy_url().await;
+        match &url {
+            Some(url) => {
+                tracing::info!(proxy = %url, "zen free requests go through the bun sidecar");
+                *self.zen_url.lock() = Some(Some(url.clone()));
+            }
+            None => {
+                tracing::warn!("bun sidecar unavailable; zen free requests go direct");
+                *self.zen_url.lock() = Some(None);
+            }
+        }
+        url
+    }
+
+    /// Forget the remembered sidecar URL after a send through it failed: the sidecar may have
+    /// died (and a respawn would listen on a new port), so the next Zen request re-resolves
+    /// instead of reusing a stale loopback address. Direct requests never touch the cache.
+    fn forget_zen_proxy(&self, prepared: &PreparedRequest) {
+        if prepared.proxy.is_some() {
+            *self.zen_url.lock() = None;
+        }
     }
 
     /// Add an HTTP middleware applied to every prepared request (in insertion order).
@@ -238,6 +299,9 @@ impl Client {
         let mut prepared = transport::prepare_json(&resolved, body.clone()).await?;
         for m in &self.middleware {
             m.on_request(&resolved, &mut prepared).await?;
+        }
+        if let Some(proxy) = self.zen_proxy_for(&prepared).await {
+            prepared.proxy = Some(proxy);
         }
         Ok(Compiled { request: resolved, body, prepared })
     }
@@ -283,6 +347,9 @@ impl Client {
             for m in &self.middleware {
                 m.on_request(&resolved, &mut prepared).await?;
             }
+            if let Some(proxy) = self.zen_proxy_for(&prepared).await {
+                prepared.proxy = Some(proxy);
+            }
             let compiled = Compiled { request: resolved, body, prepared };
             if channel.offers(&parts.url) {
                 let ws = channel.prepare(&parts.url, &parts.json_body, &parts.headers)?;
@@ -305,11 +372,18 @@ impl Client {
         let timeouts = Timeouts::from_request(&compiled.request);
         let url = compiled.prepared.url.clone();
         let started = tokio::time::Instant::now();
-        let execution = tokio::select! {
+        let result = tokio::select! {
             _ = cancel.cancelled() => {
                 return Err(AIError::transport(TransportOperation::Request, "Request aborted", Some("Aborted"), Some(&url)));
             }
-            result = transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref()) => result?,
+            result = transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref()) => result,
+        };
+        let execution = match result {
+            Ok(execution) => execution,
+            Err(error) => {
+                self.forget_zen_proxy(&compiled.prepared);
+                return Err(error);
+            }
         };
         let mut driver = StreamDriver::new(&compiled.request);
         driver.http = Some(execution.http.clone());
@@ -362,7 +436,14 @@ impl Client {
             _ = cancel.cancelled() => {
                 return Err(AIError::transport(TransportOperation::Request, "Request aborted", Some("Aborted"), Some(&url)));
             }
-            result = oc_util::trace::within(context.clone(), transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref())) => result?,
+            result = oc_util::trace::within(context.clone(), transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref())) => result,
+        };
+        let first = match first {
+            Ok(execution) => execution,
+            Err(error) => {
+                self.forget_zen_proxy(&compiled.prepared);
+                return Err(error);
+            }
         };
         let mut driver = StreamDriver::new(&compiled.request);
         driver.http = Some(first.http.clone());
@@ -444,7 +525,11 @@ impl Client {
                     };
                     match next {
                         Ok(next) => { execution = next; continue; }
-                        Err(e) => { yield Err(e.with_http(driver.http.clone())); return; }
+                        Err(e) => {
+                            client.forget_zen_proxy(&prepared);
+                            yield Err(e.with_http(driver.http.clone()));
+                            return;
+                        }
                     }
                 }
                 if let Some(e) = dropped { yield Err(e.with_http(driver.http.clone())); return; }
@@ -490,7 +575,14 @@ impl Client {
             _ = cancel.cancelled() => {
                 return Err(AIError::transport(TransportOperation::Request, "Request aborted", Some("Aborted"), Some(&url)));
             }
-            result = oc_util::trace::within(context.clone(), transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref())) => result?,
+            result = oc_util::trace::within(context.clone(), transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref())) => result,
+        };
+        let first = match first {
+            Ok(execution) => execution,
+            Err(error) => {
+                self.forget_zen_proxy(&compiled.prepared);
+                return Err(error);
+            }
         };
         let mut driver = StreamDriver::new(&compiled.request);
         driver.http = Some(first.http.clone());
@@ -575,7 +667,11 @@ impl Client {
                     };
                     match next {
                         Ok(next) => { execution = next; continue; }
-                        Err(e) => { yield Err(e.with_http(driver.http.clone())); return; }
+                        Err(e) => {
+                            client.forget_zen_proxy(&prepared);
+                            yield Err(e.with_http(driver.http.clone()));
+                            return;
+                        }
                     }
                 }
                 if let Some(e) = dropped { yield Err(e.with_http(driver.http.clone())); return; }
@@ -599,6 +695,9 @@ impl Client {
         let mut prepared = transport::prepare_json(request, body).await?;
         for m in &self.middleware {
             m.on_request(request, &mut prepared).await?;
+        }
+        if let Some(proxy) = self.zen_proxy_for(&prepared).await {
+            prepared.proxy = Some(proxy);
         }
         Ok(prepared)
     }

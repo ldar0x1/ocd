@@ -27,6 +27,10 @@ pub struct PreparedRequest {
     /// `http.tls`: the client certificate presented when the request goes to an `https:` URL
     /// (`RequestExecutor.withTls`).
     pub tls: Option<crate::types::ClientTls>,
+    /// Bun sidecar base URL (`http://127.0.0.1:<port>`) for anonymous Zen free requests: the send
+    /// rewrites an `opencode.ai` URL carrying the `public` key to it (see [`zen_proxy_rewrite`]),
+    /// leaving `url` itself untouched for hooks and error messages.
+    pub proxy: Option<String>,
 }
 
 /// Bodies over this many characters (UTF-16 units) are gzipped at level 1 (`fastGzipThreshold`).
@@ -119,6 +123,31 @@ impl WireRequest {
     }
 }
 
+/// The Zen inference origin the free (`public`-key) tier is served from.
+pub const ZEN_ORIGIN: &str = "https://opencode.ai";
+
+/// Whether `url` is an anonymous Zen request: the `opencode.ai` origin carrying the literal
+/// `public` credential (the keyless mode the catalog's `OpencodeZen` plugin enables). Zen only
+/// serves free models to a genuine OpenCode (Bun) transport, so ocd sends these through its Bun
+/// sidecar instead of rustls (see [`zen_proxy_rewrite`]); a real key never takes this path.
+pub fn is_zen_public(url: &str, headers: &Headers) -> bool {
+    (url == ZEN_ORIGIN || url.starts_with("https://opencode.ai/"))
+        && headers.iter().any(|(k, v)| {
+            let key = k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key") || k.eq_ignore_ascii_case("x-goog-api-key");
+            let v = v.trim();
+            key && (v == "public" || v.eq_ignore_ascii_case("Bearer public"))
+        })
+}
+
+/// The cover URL for an anonymous Zen request sent through the sidecar base `proxy`: same path
+/// and query, sidecar authority. `None` when the request is not anonymous Zen.
+pub fn zen_proxy_rewrite(url: &str, headers: &Headers, proxy: &str) -> Option<String> {
+    if !is_zen_public(url, headers) {
+        return None;
+    }
+    Some(format!("{}{}", proxy.trim_end_matches('/'), &url[ZEN_ORIGIN.len()..]))
+}
+
 /// `bodyWithOverlay`.
 pub fn body_with_overlay(body: Value, request: &LLMRequest) -> Result<(Value, String), AIError> {
     let Some(overlay) = request.http.as_ref().and_then(|h| h.body.as_ref()) else {
@@ -172,7 +201,7 @@ pub async fn json_request_parts(request: &LLMRequest, body: Value) -> Result<Pre
         auth::AuthInput::new("POST", &url, &body_text, headers).with_caller(&caller),
     )
     .await?;
-    Ok(PreparedRequest { method: "POST".into(), url, headers, body: body_text, json_body, encoding: None, tls: None })
+    Ok(PreparedRequest { method: "POST".into(), url, headers, body: body_text, json_body, encoding: None, tls: None, proxy: None })
 }
 
 /// Executed response: HTTP context and raw byte stream.
@@ -455,10 +484,23 @@ pub async fn execute_with(
         Some(w) => (w.method.as_str(), w.url.as_str()),
         None => (prepared.method.as_str(), prepared.url.as_str()),
     };
-    let (client, certified) = certified(client, prepared.tls.as_ref(), url)?;
-    let mut builder = client.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST), url);
+    // Anonymous Zen free requests go out through the Bun sidecar (its TLS is what Zen's free
+    // gate accepts); `url` stays the Zen URL for hooks above and error messages below.
+    let wire_url_owned = prepared.proxy.as_deref().and_then(|proxy| {
+        let headers = match &hooked {
+            Some(w) => &w.headers,
+            None => &prepared.headers,
+        };
+        zen_proxy_rewrite(url, headers, proxy)
+    });
+    let wire_url = wire_url_owned.as_deref().unwrap_or(url);
+    let (client, certified) = certified(client, prepared.tls.as_ref(), wire_url)?;
+    let mut builder = client.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST), wire_url);
     let sent_url = url.to_string();
     let sent_method = method.to_string();
+    // Gzip applies over the loopback hop exactly as direct: the sidecar forwards the body
+    // bytes (and the `content-encoding` header) untouched, so a large history still uploads
+    // compressed to Zen instead of plain.
     match &hooked {
         Some(w) => {
             for (k, v) in &w.headers {
