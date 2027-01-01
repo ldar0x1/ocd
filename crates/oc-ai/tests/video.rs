@@ -1243,7 +1243,7 @@ mod seedance {
         let mut sent = vec![];
         for r in [&bp, &ark] {
             let url = r.model.route.endpoint.render(r).unwrap().to_string();
-            let headers = apply(r.model.route.auth.as_ref(), AuthInput { method: "POST", url: &url, body: "", headers: Default::default() }).await.unwrap();
+            let headers = apply(r.model.route.auth.as_ref(), AuthInput::new("POST", &url, "", Default::default())).await.unwrap();
             sent.push((url, headers.get("authorization").cloned()));
         }
         assert_eq!(

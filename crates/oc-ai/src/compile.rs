@@ -304,6 +304,11 @@ fn select_policy(request: &LLMRequest) -> CachePolicyObject {
     if !RESPECTS_INLINE_HINTS.contains(&route) {
         return CachePolicyObject::default();
     }
+    // Bedrock Converse takes explicit cache points for the supported Claude models only (2.7.0, #76513); any other
+    // model gets no marker, whatever the request's policy.
+    if route == "bedrock-converse" && !crate::protocols::bedrock_converse::cache_supported(&request.model.id) {
+        return CachePolicyObject::default();
+    }
     if !auto {
         return resolve_policy(request.cache.as_ref());
     }

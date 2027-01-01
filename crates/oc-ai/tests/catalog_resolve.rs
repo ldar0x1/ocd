@@ -107,7 +107,7 @@ fn model(package: &str, settings: Value) -> ModelInfo {
 }
 
 async fn authorization(lm: &LanguageModel) -> Result<Headers, AIError> {
-    auth::apply(lm.route.auth.as_ref(), AuthInput { method: "POST", url: "https://x", body: "{}", headers: Headers::new() }).await
+    auth::apply(lm.route.auth.as_ref(), AuthInput::new("POST", "https://x", "{}", Headers::new())).await
 }
 
 #[test]

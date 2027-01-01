@@ -479,6 +479,8 @@ impl CacheControl {
 pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// Sent only when `thinking.display` is `"titles"` (organisations under HIPAA reject it).
 pub const THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
+/// Sent only when `thinking.display` is `"updates"` (2.7.0, #76515).
+pub const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeVersion {
@@ -507,6 +509,21 @@ pub fn supports_thinking_block_binding(request: &LLMRequest) -> bool {
         return v;
     }
     claude_version(&request.model.id).map(|v| v.major > 5 || (v.major == 5 && v.minor >= 1)).unwrap_or(false)
+}
+
+/// `defaultClaudeEffort(model)` (2.7.0, #76515): the effort a model runs at when none is set. Anthropic rejects
+/// `effort: null` on a mid-conversation reset, so a reset names the model's own default: `medium` from Opus and
+/// Haiku 5.5 and from Sonnet 5.6, `high` for everything else. Upstream reads `capabilities.reasoning.default`
+/// first; only the AI package's bundled catalog sets it, a model built from a package path never carries it, and
+/// the catalog's values for Claude agree with the version rule.
+pub fn default_claude_effort(model_id: &str) -> &'static str {
+    let Some(version) = claude_version(model_id) else { return "high" };
+    let at_least = |minor: u32| version.major > 5 || (version.major == 5 && version.minor >= minor);
+    match version.family.as_str() {
+        "opus" | "haiku" if at_least(5) => "medium",
+        "sonnet" if at_least(6) => "medium",
+        _ => "high",
+    }
 }
 
 /// Content type names for error messages.

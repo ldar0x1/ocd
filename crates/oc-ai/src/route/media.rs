@@ -368,11 +368,14 @@ pub async fn prepare<R>(
     let mut url = endpoint.render(request)?;
     with_query(&mut url, body.query());
     with_query(&mut url, string_query(http.and_then(|h| h.query.as_ref())).as_ref());
-    let headers: Headers = http.and_then(|h| h.headers.as_ref()).map(super::normalize_headers).unwrap_or_default();
+    let caller: Headers = http.and_then(|h| h.headers.as_ref()).map(super::normalize_headers).unwrap_or_default();
+    let headers = caller.clone();
     let (text, headers, encoded) = match body {
         MediaBody::Json { value, .. } => {
             let text = encode(&Value::Object(value.clone()));
-            (text.clone(), headers, Some((text.into_bytes(), Some("application/json".to_string()))))
+            // A caller's `content-type` wins over the JSON default (2.7.0, #76675).
+            let content_type = headers.get("content-type").cloned().unwrap_or_else(|| "application/json".to_string());
+            (text.clone(), headers, Some((text.into_bytes(), Some(content_type))))
         }
         MediaBody::Binary { value, content_type, .. } => {
             (format!("[{content_type}]"), headers, Some((value.clone(), Some(content_type.clone()))))
@@ -386,7 +389,7 @@ pub async fn prepare<R>(
         }
     };
     let url = url.to_string();
-    let mut headers = auth::apply(auth, AuthInput { method: "POST", url: &url, body: &text, headers }).await?;
+    let mut headers = auth::apply(auth, AuthInput::new("POST", &url, &text, headers).with_caller(&caller)).await?;
     if let Some((_, Some(content_type))) = &encoded {
         headers.insert("content-type".into(), content_type.clone());
     }

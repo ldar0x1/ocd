@@ -372,6 +372,154 @@ async fn fails_a_continuation_without_a_token() {
     assert_eq!(bodies.lock().len(), 1);
 }
 
+fn tokens(bodies: &Arc<Mutex<Vec<Value>>>) -> Vec<Option<String>> {
+    bodies.lock().iter().map(|body| body.get("continuationToken").and_then(Value::as_str).map(String::from)).collect()
+}
+
+fn stall(token: &str) -> Reply {
+    Reply::Body(sse(&[text("", json!({"continuationToken": token}))]))
+}
+
+fn drop_at(token: &str) -> Reply {
+    Reply::Dropped(sse(&[text("", json!({"continuationToken": token}))]))
+}
+
+fn incomplete(error: &AIError) -> bool {
+    matches!(&error.kind, ErrorKind::InvalidProviderOutput { classification: Some(c), .. } if c == "incomplete-stream")
+}
+
+// gemini.test.ts (2.7.0, #76258): "ignores an empty continuation token"
+#[tokio::test]
+async fn ignores_an_empty_continuation_token() {
+    let (base, bodies) = scripted(vec![
+        Reply::Body(sse(&[text("Partial", json!({})), continuation(Some(""))])),
+        Reply::Body(sse(&[text(" DONE", json!({"finishReason": "STOP"}))])),
+    ])
+    .await;
+    let error = generate(request(&base)).await.unwrap_err();
+    assert_eq!(error.tag(), "InvalidProviderOutput");
+    assert_eq!(error.message, "Gemini continued the response without a token");
+    assert_eq!(error.http.as_ref().map(|h| h.status), Some(200));
+    assert_eq!(bodies.lock().len(), 1);
+
+    let (base, bodies) = scripted(vec![
+        Reply::Dropped(sse(&[text("Partial", json!({"continuationToken": ""}))])),
+        Reply::Body(sse(&[text(" DONE", json!({"finishReason": "STOP"}))])),
+    ])
+    .await;
+    let error = generate(request(&base)).await.unwrap_err();
+    assert_eq!(error.tag(), "Transport");
+    assert_eq!(bodies.lock().len(), 1);
+}
+
+// gemini.test.ts: "stops when a continuation hop repeats its own start token"
+#[tokio::test]
+async fn stops_when_a_continuation_repeats_the_token_it_started_from() {
+    let (base, bodies) = scripted(vec![
+        Reply::Body(sse(&[text("A", json!({})), continuation(Some("repeat"))])),
+        Reply::Body(sse(&[continuation(Some("repeat"))])),
+        Reply::Body(sse(&[text("B", json!({"finishReason": "STOP"}))])),
+    ])
+    .await;
+    let error = generate(request(&base)).await.unwrap_err();
+    assert_eq!(tokens(&bodies), [None, Some("repeat".to_string())]);
+    assert!(incomplete(&error), "{error:?}");
+    assert_eq!(error.message, "Gemini continued the response with a repeated token");
+    assert_eq!(error.http.as_ref().map(|h| h.status), Some(200));
+    assert!(error.is_retryable());
+}
+
+// gemini.test.ts: "reconnects three times without progress on drops and surfaces the last disconnect"
+#[tokio::test]
+async fn reconnects_three_times_without_progress_and_reports_the_last_disconnect() {
+    let (base, bodies) = scripted(vec![
+        Reply::Body(sse(&[continuation(Some("repeat"))])),
+        drop_at("repeat"),
+        stall("repeat"),
+        drop_at("repeat"),
+        stall("repeat"),
+        Reply::Body(sse(&[text("DONE", json!({"finishReason": "STOP"}))])),
+    ])
+    .await;
+    // What a dropped connection reads as on this platform.
+    let (alone, _) = scripted(vec![Reply::Dropped(sse(&[text("Partial", json!({}))]))]).await;
+    let disconnect = generate(request(&alone)).await.unwrap_err();
+    assert_eq!(disconnect.tag(), "Transport");
+
+    let error = generate(request(&base)).await.unwrap_err();
+    let repeat = Some("repeat".to_string());
+    assert_eq!(tokens(&bodies), [None, repeat.clone(), repeat.clone(), repeat.clone(), repeat]);
+    assert!(incomplete(&error), "{error:?}");
+    assert_eq!(error.message, disconnect.message);
+    assert!(error.is_retryable());
+}
+
+// gemini.test.ts: "stops after three EOF reconnects without advancing the token"
+#[tokio::test]
+async fn stops_after_three_reconnects_that_end_without_advancing_the_token() {
+    let (base, bodies) = scripted(vec![
+        Reply::Body(sse(&[continuation(Some("repeat"))])),
+        stall("repeat"),
+        stall("repeat"),
+        stall("repeat"),
+        stall("repeat"),
+        Reply::Body(sse(&[text("DONE", json!({"finishReason": "STOP"}))])),
+    ])
+    .await;
+    let error = generate(request(&base)).await.unwrap_err();
+    let repeat = Some("repeat".to_string());
+    assert_eq!(tokens(&bodies), [None, repeat.clone(), repeat.clone(), repeat.clone(), repeat]);
+    assert!(incomplete(&error), "{error:?}");
+    assert_eq!(error.message, "Gemini stream ended without advancing its continuation token");
+    assert_eq!(error.http.as_ref().map(|h| h.status), Some(200));
+    assert!(error.is_retryable());
+}
+
+// gemini.test.ts: "resets the reconnect budget after a new checkpoint and keeps advancing tokens"
+#[tokio::test]
+async fn resets_the_reconnect_budget_after_a_new_checkpoint() {
+    let (base, bodies) = scripted(vec![
+        Reply::Body(sse(&[continuation(Some("t1"))])),
+        stall("t1"),
+        drop_at("t1"),
+        stall("t1"),
+        Reply::Body(sse(&[text("A", json!({"continuationToken": "t2"}))])),
+        stall("t2"),
+        stall("t2"),
+        stall("t2"),
+        Reply::Body(sse(&[text("B", json!({"finishReason": "STOP"}))])),
+    ])
+    .await;
+    let response = generate(request(&base)).await.unwrap();
+    let (t1, t2) = (Some("t1".to_string()), Some("t2".to_string()));
+    assert_eq!(tokens(&bodies), [None, t1.clone(), t1.clone(), t1.clone(), t1, t2.clone(), t2.clone(), t2.clone(), t2]);
+    assert_eq!(response.text(), "AB");
+    assert_eq!(response.finish_reason.normalized, FinishReason::Stop);
+    assert_eq!(response.finish_reason.raw.as_deref(), Some("STOP"));
+}
+
+// gemini.test.ts: "preserves unmodeled usageMetadata fields in usage.native"
+#[test]
+fn keeps_unmodeled_usage_metadata_fields() {
+    let usage_metadata = json!({
+        "promptTokenCount": 8,
+        "candidatesTokenCount": 1,
+        "totalTokenCount": 9,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 8}],
+        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 1}],
+        "serviceTier": "STANDARD",
+        "trafficType": "ON_DEMAND",
+        "opencode": {"billing_source": "balance", "list_cost": 0.0000049},
+    });
+    let body = sse(&[json!({
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": usage_metadata,
+    })]);
+    let events: Vec<LLMEvent> = decode(&request("https://generativelanguage.test/v1beta"), body.as_bytes()).into_iter().map(Result::unwrap).collect();
+    let usage = events.iter().find_map(|e| if let LLMEvent::Finish { usage: Some(usage), .. } = e { Some(usage.clone()) } else { None }).unwrap();
+    assert_eq!(usage.provider_metadata.unwrap()["google"], usage_metadata);
+}
+
 #[tokio::test]
 async fn does_not_continue_a_length_finish() {
     let (base, bodies) = scripted(vec![Reply::Body(sse(&[text(

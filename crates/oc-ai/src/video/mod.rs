@@ -421,8 +421,8 @@ pub(crate) async fn call(client: &reqwest::Client, route: &JobRoute, method: &'s
         url.query_pairs_mut().clear().extend_pairs(pairs.iter());
     }
     let url = url.to_string();
-    let headers = http.and_then(|h| h.headers.as_ref()).map(crate::route::normalize_headers).unwrap_or_default();
-    let headers = auth::apply(route.auth.as_ref(), AuthInput { method, url: &url, body: "", headers }).await?;
+    let caller = http.and_then(|h| h.headers.as_ref()).map(crate::route::normalize_headers).unwrap_or_default();
+    let headers = auth::apply(route.auth.as_ref(), AuthInput::new(method, &url, "", caller.clone()).with_caller(&caller)).await?;
     let call = MediaCall {
         method: method.into(),
         url,
@@ -497,8 +497,8 @@ impl PollContext<'_> {
         if target.origin() != base.origin() {
             return Ok(None);
         }
-        let headers = self.http.and_then(|h| h.headers.as_ref()).map(crate::route::normalize_headers).unwrap_or_default();
-        let headers = auth::apply(self.route.auth.as_ref(), AuthInput { method: "GET", url, body: "", headers }).await?;
+        let caller = self.http.and_then(|h| h.headers.as_ref()).map(crate::route::normalize_headers).unwrap_or_default();
+        let headers = auth::apply(self.route.auth.as_ref(), AuthInput::new("GET", url, "", caller.clone()).with_caller(&caller)).await?;
         Ok(Some(headers))
     }
 }

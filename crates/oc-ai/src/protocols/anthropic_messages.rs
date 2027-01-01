@@ -3,9 +3,9 @@
 
 use super::lifecycle::Lifecycle;
 use super::shared::{
-    self, claude_version, fit_thinking_budget, flatten_tool_request, match_tool_choice, supports_thinking_block_binding,
+    self, claude_version, default_claude_effort, fit_thinking_budget, flatten_tool_request, match_tool_choice, supports_thinking_block_binding,
     tool_file_media, tool_result_text, unsupported_content, wrapped_system_update, Breakpoints, ToolChoiceMode,
-    THINKING_BINDING_BETA, THINKING_TITLES_BETA,
+    THINKING_BINDING_BETA, THINKING_TITLES_BETA, THINKING_UPDATES_BETA,
 };
 use super::tool_stream::{PendingTool, ToolStream};
 use super::{decode_json_frame, route_label, Protocol, Step, StreamParser};
@@ -27,7 +27,6 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 pub const PATH: &str = "/messages";
 pub const DEFAULT_MAX_TOKENS: f64 = 32_000.0;
 const MIN_THINKING_BUDGET: f64 = 1_024.0;
-const DEFAULT_EFFORT: &str = "high";
 const BREAKPOINT_CAP: u32 = 4;
 
 pub const SSE_EVENTS: &[&str] = &[
@@ -618,7 +617,7 @@ fn lower_messages(request: &LLMRequest, bp: &mut Breakpoints) -> Result<Vec<Valu
         match message.role {
             Role::System => {
                 if let Some(update) = effort_update(message) {
-                    messages.push(json!({"role": "system", "content": [], "output_config": {"effort": update.effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.into())}}));
+                    messages.push(json!({"role": "system", "content": [], "output_config": {"effort": update.effort.clone().unwrap_or_else(|| default_claude_effort(&request.model.id).into())}}));
                     continue;
                 }
                 if splits_local_tool_results(&request.messages, index) {
@@ -694,7 +693,8 @@ fn lower_messages(request: &LLMRequest, bp: &mut Breakpoints) -> Result<Vec<Valu
                             o.insert("type".into(), json!(kind));
                             o.insert("id".into(), json!(scrub_tool_call_id(&c.id)));
                             o.insert("name".into(), json!(c.name));
-                            o.insert("input".into(), c.input.clone());
+                            // A call stored without input goes out as `{}` (2.7.0, #71662).
+                            o.insert("input".into(), if c.input.is_null() { json!({}) } else { c.input.clone() });
                             // A client tool call takes a cache marker (2.6.4, #70196).
                             let cc = if c.provider_executed == Some(true) { None } else { cache_control(bp, c.cache.as_ref()) };
                             content.push(with_cc(o, cc));
@@ -871,7 +871,8 @@ pub fn body_fields(request: &LLMRequest) -> Result<Fields, AIError> {
     let mut updated = request.clone();
     updated.messages = messages_after_updates;
     let generation = request.generation_options();
-    let mut bp = Breakpoints::new(BREAKPOINT_CAP);
+    // A top-level `cache_control` counts against the same four-breakpoint limit (2.7.0, #76515).
+    let mut bp = Breakpoints::new(if options.cache_control.is_some() { BREAKPOINT_CAP - 1 } else { BREAKPOINT_CAP });
     let (tools_flat, flattened) = flatten_tool_request(&updated);
     let tools: Option<Vec<Value>> = if tools_flat.is_empty() {
         None
@@ -971,8 +972,10 @@ pub fn required_betas(body: &Value) -> Vec<&'static str> {
             if t.get("block_binding").is_some() {
                 betas.push(THINKING_BINDING_BETA);
             }
-            if t.get("display").and_then(Value::as_str) == Some("titles") {
-                betas.push(THINKING_TITLES_BETA);
+            match t.get("display").and_then(Value::as_str) {
+                Some("titles") => betas.push(THINKING_TITLES_BETA),
+                Some("updates") => betas.push(THINKING_UPDATES_BETA),
+                _ => {}
             }
         }
     }
@@ -1280,9 +1283,9 @@ fn map_usage(usage: Option<&Value>, key: &str, frame: Option<&Value>) -> Option<
     let cache_write = sum("cache_creation_input_tokens");
     let input = shared::sum_tokens(&[non_cached, cache_read, cache_write]);
     let output = sum("output_tokens");
-    let reasoning = shared::sum_tokens(
-        &iterations.iter().map(|i| i.get("output_tokens_details").and_then(|d| u(d, "thinking_tokens"))).collect::<Vec<_>>(),
-    );
+    // No iteration reporting thinking tokens leaves the top-level count (2.7.0, #76515).
+    let thinking = |item: &Value| item.get("output_tokens_details").and_then(|d| u(d, "thinking_tokens"));
+    let reasoning = shared::sum_tokens(&iterations.iter().map(|i| thinking(i)).collect::<Vec<_>>()).or_else(|| thinking(usage));
     // 2.4.5 (#67758): a final `fallback_message` iteration measures the context too.
     let context = last.filter(|l| matches!(l.get("type").and_then(Value::as_str), Some("message" | "fallback_message"))).and_then(|l| {
         shared::sum_tokens(&[u(l, "input_tokens"), u(l, "cache_read_input_tokens"), u(l, "cache_creation_input_tokens")])

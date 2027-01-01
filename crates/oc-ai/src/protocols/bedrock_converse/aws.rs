@@ -96,7 +96,8 @@ impl Auth for SigV4Auth {
             CredentialSource::DefaultChain { region, profile } => default_chain(region, profile.as_deref()).await?,
         };
         let mut headers = input.headers;
-        headers.insert("content-type".into(), "application/json".into());
+        // The caller's `content-type` is kept when there is one (2.7.0, #76675); it is not part of the signature.
+        crate::route::transport::default_json_content_type(&mut headers);
         let signed = sigv4::sign(input.method, input.url, &headers, input.body, &credentials, &self.service, chrono::Utc::now())
             .map_err(|e| AuthFailure::Error(AIError::invalid_request(format!("{} SigV4 signing failed: {e}", self.name))))?;
         for (k, v) in signed {
@@ -174,7 +175,7 @@ mod tests {
         );
         let headers = auth::apply(
             auth.as_ref(),
-            AuthInput { method: "POST", url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse-stream", body: "{}", headers: Headers::new() },
+            AuthInput::new("POST", "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse-stream", "{}", Headers::new()),
         )
         .await
         .unwrap();

@@ -651,6 +651,92 @@ fn provider_codes_str(text: &str) -> Vec<String> {
     }
 }
 
+static GOOGLE_ZERO_LIMIT: Lazy<Regex> = Lazy::new(|| re(r"(?i)(?-u:\b)limit:\s*0(?:[^0-9.]|$)"));
+static GOOGLE_SHORT_QUOTA: Lazy<Regex> = Lazy::new(|| re(r"Per(?:Minute|Second)"));
+static GOOGLE_RETRY_DELAY: Lazy<Regex> = Lazy::new(|| re(r"^([0-9]+(?:\.[0-9]+)?)(ms|s)$"));
+
+/// What a Google error body's `google.rpc` details say about a 429 (2.7.0, #76761).
+#[derive(Debug, Default, PartialEq)]
+struct GoogleErrorDetails {
+    /// Every `QuotaFailure` violation is a per-minute or per-second quota with room in it: a throttle, not an
+    /// exhausted plan.
+    short_quota: bool,
+    /// `RetryInfo.retryDelay`, in milliseconds.
+    retry_after_ms: Option<f64>,
+}
+
+/// `googleErrorDetails(body)`. Google words per-minute and per-second throttles as "Quota exceeded" and gives the
+/// wait in `google.rpc.RetryInfo` instead of a `Retry-After` header. The body is `{error: {details: [...]}}` or a
+/// one-element array of it; a detail that does not have the documented shape leaves the whole body unread.
+fn google_error_details(body: &str) -> GoogleErrorDetails {
+    let unread = GoogleErrorDetails::default;
+    if !body.contains("google.rpc.") {
+        return unread();
+    }
+    let Ok(decoded) = serde_json::from_str::<Value>(body) else { return unread() };
+    let envelope = match &decoded {
+        Value::Array(items) if items.len() == 1 => &items[0],
+        other => other,
+    };
+    let Some(details) = envelope.get("error").filter(|e| e.is_object()).and_then(|e| e.get("details")).and_then(Value::as_array) else {
+        return unread();
+    };
+    // `Schema.optional(Schema.String)`: absent, or a string.
+    let optional_string = |detail: &Value, key: &str| match detail.get(key) {
+        None => Some(None),
+        Some(Value::String(text)) => Some(Some(text.clone())),
+        Some(_) => None,
+    };
+    let mut violations: Vec<&Value> = vec![];
+    let mut delay: Option<Option<String>> = None;
+    for detail in details {
+        if !detail.is_object() {
+            return unread();
+        }
+        let (Some(kind), Some(retry_delay)) = (optional_string(detail, "@type"), optional_string(detail, "retryDelay")) else {
+            return unread();
+        };
+        let listed = match detail.get("violations") {
+            None => &[][..],
+            Some(Value::Array(items)) => items.as_slice(),
+            Some(_) => return unread(),
+        };
+        for violation in listed {
+            let quota_value_ok = matches!(violation.get("quotaValue"), None | Some(Value::String(_) | Value::Number(_)));
+            if !violation.is_object() || optional_string(violation, "quotaId").is_none() || !quota_value_ok {
+                return unread();
+            }
+        }
+        let kind = kind.unwrap_or_default();
+        if kind.ends_with("google.rpc.QuotaFailure") {
+            violations.extend(listed);
+        }
+        // The first `RetryInfo` detail decides, with or without a delay.
+        if delay.is_none() && kind.ends_with("google.rpc.RetryInfo") {
+            delay = Some(retry_delay);
+        }
+    }
+    let short_quota = !violations.is_empty()
+        && !GOOGLE_ZERO_LIMIT.is_match(body)
+        && violations.iter().all(|violation| {
+            let zero = match violation.get("quotaValue") {
+                Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+                Some(Value::String(text)) => text == "0",
+                _ => false,
+            };
+            !zero && violation.get("quotaId").and_then(Value::as_str).is_some_and(|id| GOOGLE_SHORT_QUOTA.is_match(id))
+        });
+    let retry_after_ms = delay.flatten().and_then(|delay| {
+        // `String.prototype.trim`: Unicode white space and line terminators, with U+FEFF and without U+0085.
+        let trimmed = delay.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+        let found = GOOGLE_RETRY_DELAY.captures(trimmed)?;
+        let millis = found[1].parse::<f64>().ok()? * if &found[2] == "ms" { 1.0 } else { 1000.0 };
+        // `Number.MAX_SAFE_INTEGER`.
+        millis.is_finite().then(|| millis.ceil().clamp(0.0, 9_007_199_254_740_991.0))
+    });
+    GoogleErrorDetails { short_quota, retry_after_ms }
+}
+
 /// `classifyProviderFailure` (`provider-error.ts`).
 pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
     let body = input.raw_body.clone().unwrap_or_default();
@@ -673,6 +759,8 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
     let has = |set: &[&str]| codes.iter().any(|c| set.contains(&c.as_str()));
     let text = [input.message.as_str(), body.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n");
     let status = input.status;
+    let google = google_error_details(&body);
+    let retry_after_ms = input.retry_after_ms.or(google.retry_after_ms);
     let client_scoped = status.map(|s| (400..500).contains(&s)).unwrap_or(true);
 
     let make = |kind: ErrorKind| AIError {
@@ -724,8 +812,8 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
     if has(CONTENT_POLICY_CODES) || (client_scoped && CONTENT_POLICY_TEXT.is_match(&input.message)) {
         return make(ErrorKind::ContentPolicy);
     }
-    if status == Some(402) || has(QUOTA_CODES) || (status == Some(429) && quota_text(&text)) {
-        return make(ErrorKind::QuotaExceeded { retry_after_ms: input.retry_after_ms });
+    if status == Some(402) || has(QUOTA_CODES) || (status == Some(429) && quota_text(&text) && !google.short_quota) {
+        return make(ErrorKind::QuotaExceeded { retry_after_ms });
     }
     if status == Some(401) || status == Some(403) || has(AUTH_CODES) || (status == Some(400) && AUTH_TEXT.is_match(&text)) {
         return make(ErrorKind::Authentication);
@@ -734,7 +822,7 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
         || codes.iter().any(|c| c.contains("rate_limit") || c == "too_many_requests" || c == "throttlingexception")
         || RATE_LIMIT_TEXT.is_match(&text)
     {
-        return make(ErrorKind::RateLimit { retry_after_ms: input.retry_after_ms, rate_limit: input.rate_limit.clone() });
+        return make(ErrorKind::RateLimit { retry_after_ms, rate_limit: input.rate_limit.clone() });
     }
     let below_400 = status.map(|s| s < 400).unwrap_or(true);
     if status == Some(408)
@@ -744,7 +832,7 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
             && ((!has(INVALID_REQUEST_CODES) && SERVER_ERROR_TEXT.is_match(&text))
                 || codes.iter().any(|c| SERVER_CODES.contains(&c.as_str()) || c.contains("exhausted") || c.contains("unavailable"))))
     {
-        return make(ErrorKind::ProviderInternal { retry_after_ms: input.retry_after_ms });
+        return make(ErrorKind::ProviderInternal { retry_after_ms });
     }
     if has(INVALID_REQUEST_CODES) {
         return make(ErrorKind::InvalidRequest { parameter: None, classification: None });

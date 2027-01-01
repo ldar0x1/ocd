@@ -64,7 +64,7 @@ impl Framer {
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, AIError> {
         match self {
-            Framer::Sse(p) => Ok(p.push(bytes).into_iter().map(Frame::Text).collect()),
+            Framer::Sse(p) => Ok(p.push(bytes)?.into_iter().map(Frame::Text).collect()),
             Framer::Lines(l) => Ok(l.push(bytes).into_iter().map(Frame::Text).collect()),
             Framer::Document(buf) => {
                 buf.extend_from_slice(bytes);
@@ -76,7 +76,7 @@ impl Framer {
 
     pub fn finish(&mut self) -> Result<Vec<Frame>, AIError> {
         match self {
-            Framer::Sse(p) => Ok(p.finish().into_iter().map(Frame::Text).collect()),
+            Framer::Sse(p) => Ok(p.finish()?.into_iter().map(Frame::Text).collect()),
             Framer::Lines(l) => Ok(l.finish().into_iter().map(Frame::Text).collect()),
             Framer::Document(buf) => Ok(vec![Frame::Text(String::from_utf8_lossy(buf).into_owned())]),
             Framer::Aws(d) => d.finish(),
@@ -96,124 +96,192 @@ pub fn frame_all(framing: &Framing, body: &[u8]) -> Result<Vec<Frame>, AIError> 
 // SSE (WHATWG event stream parsing)
 // ---------------------------------------------------------------------------------------------
 
-/// Incremental UTF-8 decoder that keeps split multibyte sequences across chunks.
+/// `TextDecoder("utf-8")` in streaming mode, as `Stream.decodeText()` runs it: a sequence split across chunks is
+/// kept for the next one, every invalid sequence becomes one U+FFFD (the maximal-subpart rule Rust's lossy
+/// conversion follows too), and a byte order mark at the start of the stream is dropped.
 #[derive(Default)]
 struct Utf8Decoder {
     pending: Vec<u8>,
+    /// Past the point where a leading byte order mark could still appear.
+    started: bool,
 }
+
+const BOM: &[u8] = b"\xef\xbb\xbf";
 
 impl Utf8Decoder {
     fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let out = s.to_string();
-                self.pending.clear();
-                out
+        if !self.started {
+            // Wait for enough bytes to tell a byte order mark from text.
+            if self.pending.len() < BOM.len() && BOM.starts_with(&self.pending) {
+                return String::new();
             }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if e.error_len().is_none() {
-                    // incomplete sequence at the end
-                    let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                    self.pending.drain(..valid);
-                    out
-                } else {
-                    let out = String::from_utf8_lossy(&self.pending).into_owned();
-                    self.pending.clear();
-                    out
+            self.started = true;
+            if self.pending.starts_with(BOM) {
+                self.pending.drain(..BOM.len());
+            }
+        }
+        let mut out = String::new();
+        let mut at = 0;
+        loop {
+            match std::str::from_utf8(&self.pending[at..]) {
+                Ok(text) => {
+                    out.push_str(text);
+                    at = self.pending.len();
+                    break;
+                }
+                Err(e) => {
+                    let valid = at + e.valid_up_to();
+                    // Checked by `from_utf8` just above.
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&self.pending[at..valid]) });
+                    match e.error_len() {
+                        // An incomplete sequence at the end waits for its remaining bytes.
+                        None => {
+                            at = valid;
+                            break;
+                        }
+                        Some(len) => {
+                            out.push('\u{fffd}');
+                            at = valid + len;
+                        }
+                    }
                 }
             }
         }
+        self.pending.drain(..at);
+        out
     }
+    /// `decoder.decode()` at the end of the stream: a sequence that never completed is one U+FFFD.
     fn finish(&mut self) -> String {
+        self.started = true;
         let out = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         out
     }
 }
 
+/// `MAX_SSE_EVENT_SIZE`: the most an unfinished event may hold, 64 MiB (2.7.0, #76687; the parser's own default,
+/// which 2.6.7 ran with, is 10 MiB).
+pub const MAX_SSE_EVENT_SIZE: usize = 64 * 1024 * 1024;
+
+/// effect's `Sse.makeParser` as `sseFraming` drives it.
 pub struct SseParser {
     decoder: Utf8Decoder,
+    /// The unterminated line.
     buffer: String,
+    /// `pendingLength`: the unterminated line in UTF-16 code units, the unit the limit is counted in.
+    buffer_units: usize,
     data: String,
+    /// `data.length`: the event's data so far, with the line feed that follows each `data:` line.
+    data_units: usize,
     has_data: bool,
     event: String,
     events: Option<Vec<String>>,
     include_done: bool,
+    max_event_size: usize,
     started: bool,
     last_cr: bool,
 }
 
 impl SseParser {
     pub fn new(events: Option<Vec<String>>, include_done: bool) -> Self {
+        Self::with_max_event_size(events, include_done, MAX_SSE_EVENT_SIZE)
+    }
+
+    pub fn with_max_event_size(events: Option<Vec<String>>, include_done: bool, max_event_size: usize) -> Self {
         Self {
             decoder: Utf8Decoder::default(),
             buffer: String::new(),
+            buffer_units: 0,
             data: String::new(),
+            data_units: 0,
             has_data: false,
             event: String::new(),
             events,
             include_done,
+            max_event_size,
             started: false,
             last_cr: false,
         }
     }
 
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, AIError> {
         let text = self.decoder.push(bytes);
         self.feed(&text)
     }
 
-    pub fn finish(&mut self) -> Vec<String> {
+    /// The end of the body. The decoder's last text is fed like any chunk; a line or an event the stream never
+    /// terminated is dropped, as the parser has no flush.
+    pub fn finish(&mut self) -> Result<Vec<String>, AIError> {
         let rest = self.decoder.finish();
-        let mut out = self.feed(&rest);
-        // A trailing line without terminator is processed; an incomplete event is dropped (WHATWG).
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.line(&line, &mut out);
-        }
-        out
+        self.feed(&rest)
     }
 
-    fn feed(&mut self, text: &str) -> Vec<String> {
+    /// `parser.feed(chunk)`: the events `chunk` completes. The size of the unfinished event is checked once the
+    /// whole chunk is read, so an event of any size that starts and ends inside one chunk passes; a pending event
+    /// over the limit fails the stream as invalid output carrying the chunk (`sseFraming`), and the events the
+    /// chunk had completed are lost with it.
+    fn feed(&mut self, text: &str) -> Result<Vec<String>, AIError> {
         let mut out = Vec::new();
+        if text.is_empty() {
+            return Ok(out);
+        }
         let mut chars = text;
-        if !self.started && !chars.is_empty() {
+        if !self.started {
             self.started = true;
             if let Some(stripped) = chars.strip_prefix('\u{feff}') {
                 chars = stripped;
             }
         }
-        for ch in chars.chars() {
+        let mut rest = chars;
+        while !rest.is_empty() {
+            // The line feed of a CRLF whose carriage return ended the previous line (or chunk).
             if self.last_cr {
                 self.last_cr = false;
-                if ch == '\n' {
+                if let Some(after) = rest.strip_prefix('\n') {
+                    rest = after;
                     continue;
                 }
             }
-            match ch {
-                '\r' => {
-                    self.last_cr = true;
-                    let line = std::mem::take(&mut self.buffer);
-                    self.line(&line, &mut out);
-                }
-                '\n' => {
-                    let line = std::mem::take(&mut self.buffer);
-                    self.line(&line, &mut out);
-                }
-                c => self.buffer.push(c),
+            let Some(end) = rest.find(['\r', '\n']) else {
+                self.buffer.push_str(rest);
+                self.buffer_units += rest.encode_utf16().count();
+                break;
+            };
+            self.last_cr = rest.as_bytes()[end] == b'\r';
+            if self.buffer.is_empty() {
+                self.line(&rest[..end], &mut out);
+            } else {
+                self.buffer.push_str(&rest[..end]);
+                self.buffer_units = 0;
+                let line = std::mem::take(&mut self.buffer);
+                self.line(&line, &mut out);
             }
+            rest = &rest[end + 1..];
         }
-        out
+        if self.buffer_units + self.data_units > self.max_event_size {
+            let message = format!("Pending SSE event exceeded the maximum size of {}", self.max_event_size);
+            self.reset();
+            return Err(AIError::invalid_output("sse", message.clone()).with_body(text).with_cause(message));
+        }
+        Ok(out)
+    }
+
+    /// `reset()`: everything buffered goes, and the next chunk is a first chunk again.
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.buffer_units = 0;
+        self.data.clear();
+        self.data_units = 0;
+        self.has_data = false;
+        self.event.clear();
+        self.started = false;
+        self.last_cr = false;
     }
 
     fn line(&mut self, line: &str, out: &mut Vec<String>) {
         if line.is_empty() {
             self.dispatch(out);
-            return;
-        }
-        if line.starts_with(':') {
             return;
         }
         let (field, value) = match line.find(':') {
@@ -229,6 +297,7 @@ impl SseParser {
                     self.data.push('\n');
                 }
                 self.data.push_str(value);
+                self.data_units += value.encode_utf16().count() + 1;
                 self.has_data = true;
             }
             "event" => self.event = value.to_string(),
@@ -238,6 +307,7 @@ impl SseParser {
 
     fn dispatch(&mut self, out: &mut Vec<String>) {
         let data = std::mem::take(&mut self.data);
+        self.data_units = 0;
         let has_data = std::mem::replace(&mut self.has_data, false);
         let event = std::mem::take(&mut self.event);
         if !has_data {
@@ -577,10 +647,10 @@ mod tests {
     #[test]
     fn sse_split_chunks() {
         let mut parser = SseParser::new(None, false);
-        let mut out = parser.push(b"da");
-        out.extend(parser.push(b"ta: h\xc3"));
-        out.extend(parser.push(b"\xa9llo\n"));
-        out.extend(parser.push(b"\n"));
+        let mut out = parser.push(b"da").unwrap();
+        out.extend(parser.push(b"ta: h\xc3").unwrap());
+        out.extend(parser.push(b"\xa9llo\n").unwrap());
+        out.extend(parser.push(b"\n").unwrap());
         assert_eq!(out, vec!["héllo"]);
     }
 

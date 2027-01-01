@@ -54,9 +54,9 @@ async fn anthropic_adds_the_titles_beta_only_for_titles() {
         let req = LLMRequest::new(anthropic(id)).prompt("Hello").provider_option("thinking", json!({"type": "adaptive", "display": display}));
         assert_eq!(beta_header(&req).await, expected, "{id} {display}");
     }
-    // `updates` is a known display too, without a beta; thinking turned off sends neither.
+    // `updates` is a known display too, with a beta of its own since 2.7.0 (#76515); thinking turned off sends neither.
     let req = LLMRequest::new(anthropic("claude-opus-4-8")).prompt("Hello").provider_option("thinking", json!({"type": "adaptive", "display": "updates"}));
-    assert_eq!(beta_header(&req).await, "interleaved-thinking-2025-05-14");
+    assert_eq!(beta_header(&req).await, "interleaved-thinking-2025-05-14,thinking-display-updates-2026-08-18");
     let body = compile_body(&req).await.unwrap();
     assert_eq!(body["thinking"], json!({"type": "adaptive", "display": "updates"}));
     let req = LLMRequest::new(anthropic("claude-opus-4-8")).prompt("Hello").provider_option("thinking", json!({"type": "disabled", "display": "titles"}));

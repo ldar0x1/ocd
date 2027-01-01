@@ -134,10 +134,18 @@ pub fn body_with_overlay(body: Value, request: &LLMRequest) -> Result<(Value, St
     Ok((value, text))
 }
 
-/// `jsonRequestParts` + `jsonPost`: URL, overlaid body, headers, auth, then `content-type`.
+/// `buildJsonPost`'s content type: `application/json` unless the headers already name one (2.7.0, #76675: a
+/// caller's `content-type` is no longer replaced). The header keeps its place when it is already there.
+pub fn default_json_content_type(headers: &mut Headers) {
+    if !headers.keys().any(|key| key.eq_ignore_ascii_case("content-type")) {
+        headers.insert("content-type".into(), "application/json".into());
+    }
+}
+
+/// `jsonRequestParts` + `jsonPost`: URL, overlaid body, headers, auth, then the default `content-type`.
 pub async fn prepare_json(request: &LLMRequest, body: Value) -> Result<PreparedRequest, AIError> {
     let mut prepared = json_request_parts(request, body).await?;
-    prepared.headers.insert("content-type".into(), "application/json".into());
+    default_json_content_type(&mut prepared.headers);
     prepared.encoding = request.http.as_ref().and_then(|h| h.encoding);
     prepared.tls = request.http.as_ref().and_then(|h| h.tls.clone());
     Ok(prepared)
@@ -151,7 +159,9 @@ pub async fn json_request_parts(request: &LLMRequest, body: Value) -> Result<Pre
     if let Some(query) = request.http.as_ref().and_then(|h| h.query.as_ref()) {
         set_query(&mut url, query);
     }
-    let mut headers: Headers = request.http.as_ref().and_then(|h| h.headers.as_ref()).map(normalize_headers).unwrap_or_default();
+    // The request's own headers: a credential leaves the ones it names alone.
+    let caller: Headers = request.http.as_ref().and_then(|h| h.headers.as_ref()).map(normalize_headers).unwrap_or_default();
+    let mut headers = caller.clone();
     if let Some(hook) = &route.prepare_headers {
         hook(request, &body, &mut headers);
     }
@@ -159,7 +169,7 @@ pub async fn json_request_parts(request: &LLMRequest, body: Value) -> Result<Pre
     let url = url.to_string();
     let headers = auth::apply(
         route.auth.as_ref(),
-        auth::AuthInput { method: "POST", url: &url, body: &body_text, headers },
+        auth::AuthInput::new("POST", &url, &body_text, headers).with_caller(&caller),
     )
     .await?;
     Ok(PreparedRequest { method: "POST".into(), url, headers, body: body_text, json_body, encoding: None, tls: None })
@@ -169,6 +179,88 @@ pub async fn json_request_parts(request: &LLMRequest, body: Value) -> Result<Pre
 pub struct HttpExecution {
     pub http: HttpContext,
     pub body: BoxStream<'static, Result<Bytes, AIError>>,
+}
+
+/// `DRAIN_TIMEOUT_MS`: how long a response body past its terminal frame is still read.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_millis(1000);
+/// `DRAIN_MAX_BYTES`: how much of it is read at most.
+pub const DRAIN_MAX_BYTES: usize = 64 * 1024;
+
+static DRAINS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many response bodies are being drained in the background right now (diagnostics and tests).
+pub fn drains_in_flight() -> usize {
+    DRAINS_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Marks a response body as past its terminal frame (`TransportExecution.terminal`).
+#[derive(Clone, Debug, Default)]
+pub struct Terminal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Terminal {
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_marked(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// `drainable(bytes)` (2.7.0, #76914): the response body, which when dropped after its terminal frame (`[DONE]`,
+/// `interaction.completed`) is read on in the background, for up to [`DRAIN_TIMEOUT`] and [`DRAIN_MAX_BYTES`], so a
+/// late `0\r\n\r\n` returns the HTTP/1.1 connection to the pool. The caller never waits for it. A body dropped
+/// before its terminal frame (an abort, an error) or one that already ended is closed at once.
+pub struct Drainable {
+    body: Option<BoxStream<'static, Result<Bytes, AIError>>>,
+    terminal: Terminal,
+    ended: bool,
+}
+
+/// The body of an execution and the handle that marks its terminal frame.
+pub fn drainable(body: BoxStream<'static, Result<Bytes, AIError>>) -> (Drainable, Terminal) {
+    let terminal = Terminal::default();
+    (Drainable { body: Some(body), terminal: terminal.clone(), ended: false }, terminal)
+}
+
+impl futures::Stream for Drainable {
+    type Item = Result<Bytes, AIError>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(body) = this.body.as_mut() else { return std::task::Poll::Ready(None) };
+        let item = body.poll_next_unpin(cx);
+        // The end of the body, or a failure reading it: nothing is left to drain.
+        if matches!(item, std::task::Poll::Ready(None | Some(Err(_)))) {
+            this.ended = true;
+        }
+        item
+    }
+}
+
+impl Drop for Drainable {
+    fn drop(&mut self) {
+        let Some(mut body) = self.body.take() else { return };
+        if self.ended || !self.terminal.is_marked() {
+            return;
+        }
+        // Outside a runtime nothing can read on; the body closes like any other.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        DRAINS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        runtime.spawn(async move {
+            let read = async {
+                let mut drained = 0;
+                while drained < DRAIN_MAX_BYTES {
+                    match body.next().await {
+                        Some(Ok(bytes)) => drained += bytes.len(),
+                        _ => break,
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(DRAIN_TIMEOUT, read).await;
+            drop(body);
+            DRAINS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 }
 
 fn duration(value: Option<HttpTimeout>, default_ms: f64) -> Option<Duration> {

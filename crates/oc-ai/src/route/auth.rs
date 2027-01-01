@@ -12,6 +12,24 @@ pub struct AuthInput<'a> {
     pub url: &'a str,
     pub body: &'a str,
     pub headers: Headers,
+    /// The request's own `http.headers` (`input.request.http?.headers`), names in lower case: what the caller,
+    /// a provider's or a model's `headers` set. A credential leaves the headers named here alone (2.7.0, #76675).
+    pub caller: Option<&'a Headers>,
+}
+
+impl<'a> AuthInput<'a> {
+    /// An input whose request sets no headers of its own.
+    pub fn new(method: &'a str, url: &'a str, body: &'a str, headers: Headers) -> Self {
+        Self { method, url, body, headers, caller: None }
+    }
+    /// The input of a request whose own `http.headers` are `caller`.
+    pub fn with_caller(mut self, caller: &'a Headers) -> Self {
+        self.caller = Some(caller);
+        self
+    }
+    fn caller_sets(&self, name: &str) -> bool {
+        self.caller.is_some_and(|headers| headers.keys().any(|key| key.eq_ignore_ascii_case(name)))
+    }
 }
 
 /// Credential / auth failure before mapping to `AIError`.
@@ -136,21 +154,19 @@ struct CredentialAuth {
 #[async_trait]
 impl Auth for CredentialAuth {
     async fn apply(&self, input: AuthInput<'_>) -> Result<Headers, AuthFailure> {
+        // The credential is read even when its header is not sent: a missing one still fails the request.
         let secret = self.credential.load().await?;
+        let (name, value) = match &self.render {
+            Render::Bearer => ("authorization".to_string(), format!("Bearer {secret}")),
+            Render::Header(name) => (name.to_lowercase(), secret),
+            Render::BearerHeader(name) => (name.to_lowercase(), format!("Bearer {secret}")),
+            Render::Scheme(name) => ("authorization".to_string(), format!("{name} {secret}")),
+        };
+        // `Auth.fromCredential` (2.7.0, #76675): a header the request already set itself wins over the rendered one.
+        let keep = input.caller_sets(&name);
         let mut headers = input.headers;
-        match &self.render {
-            Render::Bearer => {
-                headers.insert("authorization".into(), format!("Bearer {secret}"));
-            }
-            Render::Header(name) => {
-                headers.insert(name.to_lowercase(), secret);
-            }
-            Render::BearerHeader(name) => {
-                headers.insert(name.to_lowercase(), format!("Bearer {secret}"));
-            }
-            Render::Scheme(name) => {
-                headers.insert("authorization".into(), format!("{name} {secret}"));
-            }
+        if !keep {
+            headers.insert(name, value);
         }
         Ok(headers)
     }
@@ -194,9 +210,9 @@ struct AndThen(Arc<dyn Auth>, Arc<dyn Auth>);
 #[async_trait]
 impl Auth for AndThen {
     async fn apply(&self, input: AuthInput<'_>) -> Result<Headers, AuthFailure> {
-        let (method, url, body) = (input.method, input.url, input.body);
+        let (method, url, body, caller) = (input.method, input.url, input.body, input.caller);
         let headers = self.0.apply(input).await?;
-        self.1.apply(AuthInput { method, url, body, headers }).await
+        self.1.apply(AuthInput { method, url, body, headers, caller }).await
     }
 }
 
@@ -205,11 +221,11 @@ struct OrElse(Arc<dyn Auth>, Arc<dyn Auth>);
 #[async_trait]
 impl Auth for OrElse {
     async fn apply(&self, input: AuthInput<'_>) -> Result<Headers, AuthFailure> {
-        let (method, url, body) = (input.method, input.url, input.body);
+        let (method, url, body, caller) = (input.method, input.url, input.body, input.caller);
         let original = input.headers.clone();
         match self.0.apply(input).await {
             Ok(h) => Ok(h),
-            Err(_) => self.1.apply(AuthInput { method, url, body, headers: original }).await,
+            Err(_) => self.1.apply(AuthInput { method, url, body, headers: original, caller }).await,
         }
     }
 }
@@ -279,7 +295,7 @@ mod tests {
     use super::*;
 
     async fn run(auth: Arc<dyn Auth>) -> Result<Headers, AIError> {
-        apply(auth.as_ref(), AuthInput { method: "POST", url: "https://x", body: "{}", headers: Headers::new() }).await
+        apply(auth.as_ref(), AuthInput::new("POST", "https://x", "{}", Headers::new())).await
     }
 
     #[tokio::test]

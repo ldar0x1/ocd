@@ -8,7 +8,7 @@ use super::lifecycle::Lifecycle;
 use super::shared::{
     self, fit_thinking_budget, flatten_tool_request, match_tool_choice, supports_thinking_block_binding, tool_file_media, tool_result_text,
     unsupported_content, wrapped_system_update, MistralIdNormalizer, ToolChoiceMode, THINKING_BINDING_BETA,
-    THINKING_TITLES_BETA,
+    THINKING_TITLES_BETA, THINKING_UPDATES_BETA,
 };
 use super::tool_stream::{PendingTool, ToolStream};
 use super::{route_label, Protocol, Step, StreamParser};
@@ -43,6 +43,14 @@ const CLAUDE_5M: &[&str] = &[
     "anthropic.claude-opus-4-1-20250805-v1:0",
 ];
 
+/// `BedrockCache.supported`: whether a Converse model takes explicit cache points. Substring matching also handles
+/// regional prefixes and model-bearing ARNs. Since 2.7.0 (#76513) this is also the route's cache capability: a
+/// model outside it gets no cache markers from the cache policy at all.
+pub fn cache_supported(model_id: &str) -> bool {
+    model_id.contains("anthropic.claude-")
+        && (CLAUDE_5M.iter().any(|id| model_id.contains(id)) || !LEGACY_CLAUDE.iter().any(|id| model_id.contains(id)))
+}
+
 struct CacheBudget {
     remaining: u32,
     dropped: u32,
@@ -59,8 +67,7 @@ impl CacheBudget {
             // An explicit Anthropic cache format opts opaque IDs such as application inference profile
             // ARNs in. Assume modern Claude releases retain caching support; older generations need an
             // explicit exception. Other model families use implicit caching where available.
-            supported: cache_format == Some("anthropic")
-                || (model_id.contains("anthropic.claude-") && (short || !LEGACY_CLAUDE.iter().any(|id| model_id.contains(id)))),
+            supported: cache_format == Some("anthropic") || cache_supported(model_id),
             ttl1h: !short,
         }
     }
@@ -270,7 +277,7 @@ fn lower_messages(request: &LLMRequest, cache: &mut CacheBudget) -> Result<Vec<V
                             }
                         }
                         ContentPart::ToolCall(c) => {
-                            content.push(json!({"toolUse": {"toolUseId": normalize(&c.id), "name": tool_name(&c.name), "input": remove_empty_keys(&c.input)}}));
+                            content.push(json!({"toolUse": {"toolUseId": normalize(&c.id), "name": tool_name(&c.name), "input": if c.input.is_null() { json!({}) } else { remove_empty_keys(&c.input) }}}));
                             if let Some(b) = cache.block(c.cache.as_ref()) {
                                 content.push(b);
                             }
@@ -545,7 +552,7 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
             o.insert("top_k".into(), num(k));
         }
         let binding = thinking.as_ref().map(|t| t.contains_key("block_binding")).unwrap_or(false);
-        let titles = thinking.as_ref().and_then(|t| t.get("display")).and_then(Value::as_str) == Some("titles");
+        let display = thinking.as_ref().and_then(|t| t.get("display")).and_then(Value::as_str).map(String::from);
         if let Some(t) = thinking {
             o.insert("thinking".into(), Value::Object(t));
         }
@@ -553,14 +560,16 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
             let (key, value) = effort_fields(&request.model.id, effort);
             o.insert(key.into(), value);
         }
-        // Converse takes Anthropic betas in the body (Bedrock rejects `block_binding` without its beta); the titles
-        // beta goes only when requested, as HIPAA organisations reject it.
+        // Converse takes Anthropic betas in the body (Bedrock rejects `block_binding` without its beta); the display
+        // betas go only when requested, as HIPAA organisations reject titles.
         let mut betas = Vec::new();
         if binding {
             betas.push(THINKING_BINDING_BETA);
         }
-        if titles {
-            betas.push(THINKING_TITLES_BETA);
+        match display.as_deref() {
+            Some("titles") => betas.push(THINKING_TITLES_BETA),
+            Some("updates") => betas.push(THINKING_UPDATES_BETA),
+            _ => {}
         }
         if !betas.is_empty() {
             o.insert("anthropic_beta".into(), json!(betas));

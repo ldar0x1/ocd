@@ -278,7 +278,7 @@ impl Client {
             let body = crate::protocols::lower(resolved.model.route.protocol.as_ref(), &resolved)?;
             let parts = transport::json_request_parts(&resolved, body.clone()).await?;
             let mut prepared = parts.clone();
-            prepared.headers.insert("content-type".into(), "application/json".into());
+            transport::default_json_content_type(&mut prepared.headers);
             prepared.encoding = resolved.http.as_ref().and_then(|h| h.encoding);
             for m in &self.middleware {
                 m.on_request(&resolved, &mut prepared).await?;
@@ -313,7 +313,7 @@ impl Client {
         };
         let mut driver = StreamDriver::new(&compiled.request);
         driver.http = Some(execution.http.clone());
-        let mut body = body_stream(execution, timeouts, started, cancel);
+        let (mut body, terminal) = body_stream(execution, timeouts, started, cancel);
         let stream = async_stream::stream! {
             loop {
                 match body.next().await {
@@ -323,10 +323,12 @@ impl Client {
                         let (events, failure) = driver.push_events(&bytes);
                         for e in events { yield Ok(e); }
                         if let Some(e) = failure { yield Err(e); return; }
-                        if driver.is_stopped() { break; }
+                        // Past the terminal frame the rest of the body is drained in the background.
+                        if driver.is_stopped() { terminal.mark(); break; }
                     }
                 }
             }
+            drop(body);
             let (events, failure) = driver.finish_events();
             for e in events { yield Ok(e); }
             if let Some(e) = failure { yield Err(e); }
@@ -337,10 +339,19 @@ impl Client {
     /// `Gemini.transport`: SSE that continues responses Gemini splits across requests. Chunks carry
     /// `continuationToken` checkpoints, and a request that reaches its output cap finishes with
     /// `CONTINUATION`. The transport resends the original body with the latest token, which also
-    /// resumes a request that ended or dropped (not timed out) before finishing.
+    /// resumes a request that ended or dropped (not timed out) before finishing. A `CONTINUATION` that repeats
+    /// the token the request was sent with fails, and so do more than three reconnects that leave the token where
+    /// it was (2.7.0, #76258).
     #[allow(clippy::result_large_err)]
     async fn continued_stream(&self, compiled: Compiled, cancel: CancellationToken, hook: Option<Arc<dyn HttpHook>>) -> Result<LLMStream, AIError> {
         const CONTINUATION: &str = "CONTINUATION";
+        // Matches Google's GenAI SDKs (Python, JS and Go).
+        const MAX_STREAM_RECONNECTS_WITHOUT_PROGRESS: u32 = 3;
+        struct Resume {
+            token: String,
+            reconnects_without_progress: u32,
+            last_error: Option<AIError>,
+        }
         let timeouts = Timeouts::from_request(&compiled.request);
         let url = compiled.prepared.url.clone();
         let started = tokio::time::Instant::now();
@@ -360,9 +371,12 @@ impl Client {
         let stream = async_stream::stream! {
             let mut execution = first;
             let mut started = started;
+            let mut resume: Option<Resume> = None;
             loop {
                 let mut framer = Framer::new(&compiled.request.model.route.framing);
-                let mut body = body_stream(execution, timeouts, started, cancel.clone());
+                let http = Some(execution.http.clone());
+                // Gemini has no terminal frame: every response is read to its end.
+                let (mut body, _terminal) = body_stream(execution, timeouts, started, cancel.clone());
                 let mut token: Option<String> = None;
                 let mut finish_reason: Option<String> = None;
                 let mut dropped: Option<AIError> = None;
@@ -392,15 +406,33 @@ impl Client {
                     }
                     if end { break; }
                 }
-                if token.is_some() && (finish_reason.is_none() || finish_reason.as_deref() == Some(CONTINUATION)) {
+                let needs_continuation = finish_reason.as_deref() == Some(CONTINUATION);
+                let resumable = finish_reason.is_none() || needs_continuation;
+                let new_token = token.as_deref() != resume.as_ref().map(|r| r.token.as_str());
+                if let Some(token) = token.clone().filter(|_| resumable && (!needs_continuation || new_token)) {
+                    let reconnects_without_progress = if new_token { 0 } else { resume.as_ref().map_or(0, |r| r.reconnects_without_progress) + 1 };
+                    let last_error = dropped.take().or_else(|| if new_token { None } else { resume.as_mut().and_then(|r| r.last_error.take()) });
+                    if reconnects_without_progress > MAX_STREAM_RECONNECTS_WITHOUT_PROGRESS {
+                        let error = match last_error {
+                            Some(last) => {
+                                let mut error = AIError::incomplete_stream(&label, last.message.clone()).with_cause(&last.message);
+                                error.http = last.http.clone();
+                                error
+                            }
+                            None => AIError::incomplete_stream(&label, "Gemini stream ended without advancing its continuation token").with_http(http),
+                        };
+                        yield Err(error);
+                        return;
+                    }
                     match driver.next_request() {
                         Ok(events) => for e in events { yield Ok(e); },
                         Err(e) => { yield Err(e); return; }
                     }
                     let mut body = compiled.body.clone();
                     if let Some(o) = body.as_object_mut() {
-                        o.insert("continuationToken".into(), serde_json::Value::String(token.unwrap_or_default()));
+                        o.insert("continuationToken".into(), serde_json::Value::String(token.clone()));
                     }
+                    resume = Some(Resume { token, reconnects_without_progress, last_error });
                     let prepared = match oc_util::trace::within(context.clone(), client.prepare(&compiled.request, body)).await {
                         Ok(prepared) => prepared,
                         Err(e) => { yield Err(e.with_http(driver.http.clone())); return; }
@@ -416,8 +448,13 @@ impl Client {
                     }
                 }
                 if let Some(e) = dropped { yield Err(e.with_http(driver.http.clone())); return; }
-                if finish_reason.as_deref() == Some(CONTINUATION) {
-                    yield Err(AIError::invalid_output(&label, "Gemini continued the response without a token").with_http(driver.http.clone()));
+                if needs_continuation {
+                    if token.is_none() {
+                        yield Err(AIError::invalid_output(&label, "Gemini continued the response without a token").with_http(driver.http.clone()));
+                        return;
+                    }
+                    // Fails here: the parser would otherwise end the response as finished.
+                    yield Err(AIError::incomplete_stream(&label, "Gemini continued the response with a repeated token").with_http(http));
                     return;
                 }
                 break;
@@ -465,7 +502,7 @@ impl Client {
             let mut resume: Option<Resume> = None;
             loop {
                 let mut framer = Framer::new(&compiled.request.model.route.framing);
-                let mut body = body_stream(execution, timeouts, started, cancel.clone());
+                let (mut body, terminal) = body_stream(execution, timeouts, started, cancel.clone());
                 let mut seen = Checkpoint::new(resume.as_ref().map(|r| r.token.clone()));
                 let mut dropped: Option<AIError> = None;
                 'read: loop {
@@ -491,11 +528,13 @@ impl Client {
                             Ok(events) => for e in events { yield Ok(e); },
                             Err(e) => { yield Err(e); return; }
                         }
-                        // `takeUntil(interaction.completed)`: nothing after the completion belongs to this response.
-                        if seen.terminal { break 'read; }
+                        // `takeUntil(interaction.completed)`: nothing after the completion belongs to this response;
+                        // what follows it (`[DONE]`, the end of the body) is drained in the background.
+                        if seen.terminal { terminal.mark(); break 'read; }
                     }
                     if end { break; }
                 }
+                drop(body);
                 let needs_continuation = seen.status.as_deref() == Some(CONTINUATION);
                 let resumable = needs_continuation || (!seen.terminal && matches!(seen.status.as_deref(), None | Some("in_progress")));
                 let new_token = seen.token.as_deref() != resume.as_ref().map(|r| r.token.as_str());
@@ -576,9 +615,12 @@ impl Client {
         hook: Option<Arc<dyn HttpHook>>,
     ) -> LLMStream {
         let fallback_http: Arc<parking_lot::Mutex<Option<HttpContext>>> = Arc::default();
+        // `fallbackTerminal`: the HTTP fallback's body, once the exchange fell back to it.
+        let fallback_terminal: Arc<parking_lot::Mutex<Option<transport::Terminal>>> = Arc::default();
         let fallback = {
-            let (client, compiled, cancel, slot) = (self.http.clone(), compiled.clone(), cancel.clone(), fallback_http.clone());
-            Box::new(move || http_frames(client, compiled, hook, cancel, slot)) as Box<dyn FnOnce() -> FrameStream + Send>
+            let (client, compiled, cancel, slot, terminal) =
+                (self.http.clone(), compiled.clone(), cancel.clone(), fallback_http.clone(), fallback_terminal.clone());
+            Box::new(move || http_frames(client, compiled, hook, cancel, slot, terminal)) as Box<dyn FnOnce() -> FrameStream + Send>
         };
         let url = prepared.url.clone();
         let exchange = ChannelExchange {
@@ -607,7 +649,10 @@ impl Client {
                             Ok(events) => for e in events { yield Ok(e); },
                             Err(e) => { yield Err(e); return; }
                         }
-                        if driver.is_stopped() { break; }
+                        if driver.is_stopped() {
+                            if let Some(terminal) = fallback_terminal.lock().as_ref() { terminal.mark(); }
+                            break;
+                        }
                     }
                 }
             }
@@ -655,7 +700,8 @@ pub struct StreamOptions {
 }
 
 /// `GeminiCheckpoint`: the first candidate's `continuationToken` and `finishReason` of one frame. A
-/// finish without a token clears the token; a frame that does not decode leaves both unchanged.
+/// finish without a token (or with an empty one) clears the token; a frame that does not decode leaves both
+/// unchanged.
 fn observe_checkpoint(frame: &Frame, token: &mut Option<String>, finish_reason: &mut Option<String>) {
     use serde_json::Value;
     let parsed;
@@ -690,7 +736,8 @@ fn observe_checkpoint(frame: &Frame, token: &mut Option<String>, finish_reason: 
     let Some((reason, continuation)) = decoded.into_iter().next() else { return };
     // `terminalFinishReason`: `FINISH_REASON_UNSPECIFIED` does not end the request.
     let reason = reason.filter(|r| !r.is_empty() && r != "FINISH_REASON_UNSPECIFIED");
-    *token = match continuation {
+    // An empty token counts as none (2.7.0, #76258).
+    *token = match continuation.filter(|t| !t.is_empty()) {
         Some(t) => Some(t),
         None if reason.is_some() => None,
         None => token.take(),
@@ -700,17 +747,19 @@ fn observe_checkpoint(frame: &Frame, token: &mut Option<String>, finish_reason: 
     }
 }
 
-/// The response body with the chunk timeout, the whole-request deadline and cancellation applied.
+/// The response body with the chunk timeout, the whole-request deadline and cancellation applied, and the handle
+/// that marks its terminal frame: dropped after that, the body is drained in the background
+/// ([`transport::Drainable`]).
 fn body_stream(
     execution: transport::HttpExecution,
     timeouts: Timeouts,
     started: tokio::time::Instant,
     cancel: CancellationToken,
-) -> futures::stream::BoxStream<'static, Result<bytes::Bytes, AIError>> {
+) -> (futures::stream::BoxStream<'static, Result<bytes::Bytes, AIError>>, transport::Terminal) {
     let http = execution.http;
-    let mut body = execution.body;
+    let (mut body, terminal) = transport::drainable(execution.body);
     let deadline = timeouts.total.map(|t| started + t);
-    Box::pin(async_stream::stream! {
+    let stream = Box::pin(async_stream::stream! {
         loop {
             let chunk_timeout = timeouts.chunk;
             let next = async {
@@ -746,7 +795,8 @@ fn body_stream(
                 Ok(Some(Ok(bytes))) => yield Ok(bytes),
             }
         }
-    })
+    });
+    (stream, terminal)
 }
 
 /// The HTTP fallback of a channel exchange: the prepared request over HTTP, framed into the text frames
@@ -757,6 +807,7 @@ fn http_frames(
     hook: Option<Arc<dyn HttpHook>>,
     cancel: CancellationToken,
     slot: Arc<parking_lot::Mutex<Option<HttpContext>>>,
+    terminal_slot: Arc<parking_lot::Mutex<Option<transport::Terminal>>>,
 ) -> FrameStream {
     Box::pin(async_stream::stream! {
         let timeouts = Timeouts::from_request(&compiled.request);
@@ -776,7 +827,8 @@ fn http_frames(
         *slot.lock() = Some(execution.http.clone());
         let http = execution.http.clone();
         let mut framer = Framer::new(&compiled.request.model.route.framing);
-        let mut body = body_stream(execution, timeouts, started, cancel);
+        let (mut body, terminal) = body_stream(execution, timeouts, started, cancel);
+        *terminal_slot.lock() = Some(terminal);
         while let Some(item) = body.next().await {
             match item.and_then(|bytes| framer.push(&bytes).map_err(|e| e.with_http(Some(http.clone())))) {
                 Ok(frames) => for f in frames { yield Ok(f.raw()); },
