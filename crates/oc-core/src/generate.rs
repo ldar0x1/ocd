@@ -173,29 +173,50 @@ pub struct TextInput {
 }
 
 /// What [`text`] returns: the answer, the output tool's arguments (not yet checked) and the provider's usage.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TextResult {
     pub text: String,
     pub output: Option<Value>,
     pub usage: Option<oc_ai::Usage>,
+    /// Why the model stopped (2.7.0).
+    pub finish: oc_ai::types::FinishReasonDetails,
+}
+
+const OUTPUT_TOOL_DESCRIPTION: &str = "Return your answer by calling this tool.";
+
+/// `defaultMaxTokens` (2.7.0, #75506): the catalog's output limit, fitted to the room the input leaves in the window.
+/// Stateless generation skips the session hooks, so this mirrors the provider plugins': the ChatGPT backend rejects a
+/// requested output limit (and OpenAI counts one against rate limits), and the local agent CLI leaves a model without
+/// a configured limit to its own default instead of the 32k fallback.
+fn default_max_tokens(model: &oc_ai::catalog::ResolvedModel, input: &TextInput) -> Option<u64> {
+    let provider = model.model.provider_id.as_str();
+    let output = model.output_limit();
+    if provider == oc_ai::catalog::openai::PROVIDER_ID || (provider == crate::claude_agent::PROVIDER_ID && output <= 0) {
+        return None;
+    }
+    let estimate = crate::compaction::token_estimate;
+    let schema = input.output.as_ref().map_or(0, |schema| estimate(&format!("{OUTPUT_TOOL}{OUTPUT_TOOL_DESCRIPTION}{}", oc_ai::json::encode(schema))));
+    let estimated = estimate(&input.prompt) + input.system.as_deref().map_or(0, estimate) + schema;
+    Some(crate::prompt::output_limit(output.max(0) as u64, model.context_limit().max(0) as u64, Some((0, estimated)), crate::prompt::WINDOW_HEADROOM))
 }
 
 /// The base request of `Generate.text` (2.6.7, #73209), as `ai.request` builds it: the caller's system text exactly as
 /// given (no identity, model-family or session instructions), the prompt as the only message, no tools but the
-/// forced output tool, no cache policy or affinity of its own, and a fresh `x-opencode-session` (gateways require
+/// forced output tool, [`default_max_tokens`], no cache policy or affinity of its own, and a fresh `x-opencode-session` (gateways require
 /// session attribution even for a stateless call; no Session is stored).
 ///
 /// Provider plugins that care about a stateless call read only this request: the local agent CLI provider sees a
 /// `generate` without `x-opencode-session-id`, so it takes the request's system messages as its whole prompt (its
 /// bridge's `routing` and `utility`, `[""]` when there are none) instead of its own (2.6.7 #73127).
-pub fn text_request(model: oc_ai::LanguageModel, input: &TextInput) -> LLMRequest {
-    let mut req = LLMRequest::new(model);
+pub fn text_request(model: &oc_ai::catalog::ResolvedModel, input: &TextInput) -> LLMRequest {
+    let mut req = LLMRequest::new(model.language_model.clone());
+    req.generation = default_max_tokens(model, input).map(|max| oc_ai::types::GenerationOptions { max_tokens: Some(max as f64), ..Default::default() });
     req.system = input.system.iter().map(|text| oc_ai::types::SystemPart::text(text.clone())).collect();
     req.messages = vec![LlmMessage::new(Role::User, vec![ContentPart::text(input.prompt.clone())])];
     if let Some(schema) = &input.output {
         req.tools = vec![oc_ai::types::ToolEntry::Tool(oc_ai::types::ToolDefinition::new(
             OUTPUT_TOOL,
-            "Return your answer by calling this tool.",
+            OUTPUT_TOOL_DESCRIPTION,
             schema.clone(),
         ))];
         req.tool_choice = Some(oc_ai::types::ToolChoice::named(OUTPUT_TOOL));
@@ -231,7 +252,7 @@ pub async fn text(client: &oc_ai::Client, req: LLMRequest, http: Option<Arc<dyn 
             })
         })
         .flatten();
-    Ok(TextResult { text: response.text(), output: call, usage: response.usage })
+    Ok(TextResult { text: response.text(), output: call, usage: response.usage, finish: response.finish_reason })
 }
 
 impl Engine {
@@ -248,11 +269,23 @@ impl Engine {
         let (_, update) = crate::instruction_state::preview(&self.app.bus, session_id, &sel.sources)?;
         let loaded = self.load_for(sel, crate::plugin_request::Kind::Generate).await?;
         let (mut req, _) = self.request(&loaded, false);
-        req.generation = None;
+        let mut added = Vec::new();
         if !update.is_empty() {
-            req.messages.push(LlmMessage::system(update));
+            added.push(LlmMessage::system(update));
         }
-        req.messages.push(message);
+        added.push(message);
+        // Like a primary request, the output limit is fitted to the room the prompt leaves (2.7.0).
+        let (measured, estimated) = self.estimate_prompt(&loaded);
+        let estimated = estimated + added.iter().map(crate::compaction::estimate_message).sum::<u64>();
+        let model = &loaded.resolved;
+        let max = crate::prompt::output_limit(
+            model.output_limit().max(0) as u64,
+            model.context_limit().max(0) as u64,
+            Some((measured, estimated)),
+            crate::prompt::WINDOW_HEADROOM,
+        );
+        req.generation = Some(oc_ai::types::GenerationOptions { max_tokens: Some(max as f64), ..Default::default() });
+        req.messages.extend(added);
         self.project_header(&loaded.sel.location, &loaded.sel.session, &loaded.messages, &mut req).await;
         let shaped = crate::plugin_request::shape(
             &self.app.plugins,
@@ -311,7 +344,7 @@ impl Engine {
             })?;
         crate::thinking_signature::apply(&mut resolved);
         let text_input = TextInput { prompt: input.prompt, system: input.system, output: input.output };
-        let mut req = text_request(resolved.language_model.clone(), &text_input);
+        let mut req = text_request(&resolved, &text_input);
         // Providers need the parent ID for auth and routing. Keep it out of the stateless request headers.
         let http = crate::plugin_request::provider(
             &self.app.plugins,
@@ -363,7 +396,7 @@ impl Engine {
                 None => GenerateError::Unavailable { message: e.to_string(), service: Some(r.provider_id.clone()) },
             }
         })?;
-        let req = text_request(resolved.language_model.clone(), &TextInput { prompt: prompt.to_string(), system: None, output: None });
+        let req = text_request(&resolved, &TextInput { prompt: prompt.to_string(), system: None, output: None });
         let response = text(&self.client, req, None, false).await.map_err(|e| provider_error(&r, &e))?;
         Ok(response.text)
     }

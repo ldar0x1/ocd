@@ -768,10 +768,13 @@ impl Permissions {
             ids.iter().filter_map(|id| pending.shift_remove(id)).collect()
         };
         for item in drained {
-            self.ctx.publish(
-                "permission.replied",
-                serde_json::json!({"sessionID": item.request.session_id, "requestID": item.request.id, "reply": "reject"}),
-            );
+            // The location's finalizer publishes this, so the event has no location.
+            crate::bus::without_location(|| {
+                self.ctx.publish(
+                    "permission.replied",
+                    serde_json::json!({"sessionID": item.request.session_id, "requestID": item.request.id, "reply": "reject"}),
+                )
+            });
             let _ = item.tx.send(Err(PermissionError::Cancelled));
         }
     }

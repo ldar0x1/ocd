@@ -144,7 +144,7 @@ pub async fn shape(
         event.insert("system".into(), serde_json::to_value(&req.system).unwrap_or(json!([])));
         event.insert("messages".into(), serde_json::to_value(&req.messages).unwrap_or(json!([])));
         let mut options = Map::new();
-        if matches!(kind, Kind::Primary | Kind::Compaction)
+        if kind != Kind::Title
             && let Some(max) = req.generation.as_ref().and_then(|g| g.max_tokens)
         {
             options.insert("maxTokens".into(), json!(max));
@@ -289,11 +289,11 @@ fn warming_hook(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &str,
     });
 }
 
-/// The OpenAI plugin's `session.context` / `session.compaction` hooks (openai.ts): provider `openai`
+/// The OpenAI plugin's `session.context` / `session.compaction` / `session.generate` hooks (openai.ts): provider `openai`
 /// requests carry no output limit. The ChatGPT backend rejects one, and OpenAI counts one against
 /// rate limits. Built-in plugins run before plugin hooks.
 fn omit_openai_output_limit(plugins: &Arc<Plugins>, key: &str, kind: Kind, model: &ModelRef, req: &mut LLMRequest) {
-    if !matches!(kind, Kind::Primary | Kind::Compaction)
+    if kind == Kind::Title
         || model.provider_id != oc_ai::catalog::openai::PROVIDER_ID
         || !plugins.builtin_enabled(key, oc_ai::catalog::openai::OPENAI_PLUGIN_ID)
     {

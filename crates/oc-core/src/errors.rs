@@ -129,7 +129,7 @@ pub fn from_ai(e: &AIError) -> SessionError {
 const CERTIFICATE_HINT: &str = "\n\nIf this certificate is trusted elsewhere, the ocd background service may have started before it changed. Set the CA with `ocd service set env NODE_EXTRA_CA_CERTS <pem>`, then run `ocd service restart`.";
 const FREE_USAGE_LIMIT_MESSAGE: &str =
     "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
-const GO_ACTIVE_MESSAGE: &str = "OpenCode Go is active. Switch to an OpenCode Go model to keep going.";
+const GO_ACTIVE_MESSAGE: &str = "Free usage limit reached. Switch to an OpenCode Go model to keep going.";
 const BUDGET_LIMIT_MESSAGE: &str = "Workspace usage limit reached. Model use is paused until the limit resets.";
 const MODEL_BUDGET_LIMIT_MESSAGE: &str = "You've reached the spend limit for this model. Switch models to keep going.";
 
@@ -349,7 +349,7 @@ mod tests {
         assert!(!go_active.is_retryable());
         let e = serde_json::to_value(from_ai(&go_active)).unwrap();
         assert_eq!(e["type"], "provider.go-active");
-        assert_eq!(e["message"], "OpenCode Go is active. Switch to an OpenCode Go model to keep going.");
+        assert_eq!(e["message"], "Free usage limit reached. Switch to an OpenCode Go model to keep going.");
         assert_eq!(e["status"], 429);
         assert_eq!(e["response"], json!({"body": body.to_string()}));
         assert_eq!(e["retryAfterMs"], 3_600_000);

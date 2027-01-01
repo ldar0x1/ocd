@@ -45,6 +45,14 @@ fn start_mock() -> (u16, Arc<Mutex<Vec<&'static str>>>) {
                 let body = Body::from_stream(futures::stream::pending::<Result<Vec<u8>, std::io::Error>>());
                 return Response::builder().header("content-type", "text/event-stream").body(body).unwrap();
             }
+            if text.contains("AWAIT_TITLE") {
+                // An answer slower than the title's: the title is in before the step ends.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !log.lock().unwrap().contains(&"title") && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             if text.contains("REFUSE") {
                 return Response::builder()
                     .status(400)
@@ -476,19 +484,21 @@ fn run_in_a_git_repository_prints_its_steps_with_snapshots() {
     assert_eq!(types, vec!["step_start", "error"]);
 }
 
-/// Like upstream, a new session's title request goes out before its first step's (the title starts before the
-/// step loads its model context), and `run` does not wait for it at exit: with a fast provider, a one-step `run`
-/// still ends up titled.
+/// Since 2.7.0 a new session's first step asks the provider first and the title is asked for beside it. `run` does not
+/// wait for the title at exit, and a title that commits while the step writes its events is dropped, so a one-step
+/// `run` ends up titled when its answer takes longer than the title's.
 #[test]
-fn run_sends_the_title_request_before_the_first_step() {
+fn run_titles_the_session_beside_its_first_step() {
     let env = common::Env::new();
     let (provider, requests) = start_mock();
     write_config(&env, provider);
     for _ in 0..3 {
         requests.lock().unwrap().clear();
-        let out = env.run(&["run", "--standalone", "say", "hi"]);
+        let out = env.run(&["run", "--standalone", "AWAIT_TITLE", "please"]);
         assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));
-        assert_eq!(*requests.lock().unwrap(), vec!["title", "step"]);
+        let mut kinds = requests.lock().unwrap().clone();
+        kinds.sort();
+        assert_eq!(kinds, vec!["step", "title"]);
     }
     let out = env.run(&["session", "list", "--standalone"]);
     assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));

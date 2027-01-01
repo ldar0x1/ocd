@@ -392,7 +392,7 @@ impl Forms {
         *self.closed.lock() = true;
         let ids: Vec<String> = self.list(None).iter().filter_map(|f| s(f, "id").map(str::to_string)).collect();
         for id in ids {
-            let _ = self.cancel(&id, None);
+            let _ = crate::bus::without_location(|| self.cancel(&id, None));
         }
     }
 }

@@ -52,6 +52,19 @@ pub trait ToolRunner: Send + Sync {
     /// Runs one local call. `cancel` interrupts it (the tool drops its work); `stop` is the user's cooperative stop
     /// (`Tool.Context.cancel`), which a tool may listen for to settle its own call with what it has.
     async fn run(&self, call: ToolCall, progress: Progress, cancel: CancellationToken, stop: oc_tools::Stop) -> ToolRun;
+
+    /// The step is about to wait, or has ended: what the jobs its calls waited for left to announce goes out now
+    /// ([`crate::job::Jobs::publish_resumed`]).
+    fn resumed(&self) {}
+}
+
+/// Announces them however the attempt ends.
+struct Resumed(Arc<dyn ToolRunner>);
+
+impl Drop for Resumed {
+    fn drop(&mut self) {
+        self.0.resumed();
+    }
 }
 
 #[async_trait]
@@ -62,6 +75,9 @@ pub trait Snapshotter: Send + Sync {
 
 pub enum Outcome {
     Completed { needs_continuation: bool },
+    /// The location closed or reloaded while calls waited for an answer: they were recorded as `tool.interrupted`, and
+    /// the turn continues after a notice (2.7.0, #76358).
+    Reloaded,
     /// Retry the step after the decision's delay. `fresh_assistant`: output had started, so that message stays as is
     /// (history replays it cut at its last local call that ran) and the retry streams into a new one.
     Retry { error: SessionError, decision: Decision, fresh_assistant: bool },
@@ -74,7 +90,8 @@ pub enum Outcome {
     RequireSignature,
     /// The step finished with `length`.
     OutputLimit { needs_continuation: bool },
-    /// The step finished with `stop` without non-whitespace text or a tool call (2.6.7, #73539).
+    /// The step finished with `stop`, or since 2.7.0 `tool-calls`, without non-whitespace text or a tool call (2.6.7,
+    /// #73539).
     EmptyResponse,
 }
 
@@ -140,6 +157,9 @@ pub struct Input<'a> {
 fn aborted(m: &str) -> SessionError {
     SessionError::new("aborted", m)
 }
+
+/// `TOOLS_SHUTDOWN`: a call still running when a reload cancelled a sibling's request.
+const TOOLS_SHUTDOWN: &str = "Tool execution interrupted because the location shut down";
 
 fn is_interrupted_stream(e: &AIError) -> bool {
     e.is_interrupted_stream()
@@ -267,6 +287,8 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             pending_snapshot: Some(start_snapshot.clone().boxed()),
         },
     );
+    let resumed = Resumed(input.tools.clone());
+    let streaming = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut runs: Vec<Run> = Vec::new();
     let ends_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut overflow: Option<LLMEvent> = None;
@@ -322,6 +344,8 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 let st = stop.clone();
                 let refused = input.last_step && input.ends_turn_tool.as_deref() != Some(name.as_str());
                 let p = publisher.clone();
+                let streaming = streaming.clone();
+                let resumed = input.tools.clone();
                 let ends_turn = (input.ends_turn_tool.as_deref() == Some(name.as_str())).then(|| ends_turn.clone());
                 // Each tool publishes its terminal event as soon as it settles, concurrently with the stream.
                 let task = async move {
@@ -333,7 +357,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                     } else {
                         tools.run(ToolCall { id: call.id.clone(), name: call.name.clone(), input: call.input }, progress, c, st).await
                     };
-                    match run {
+                    let run = match run {
                         ToolRun::Ok { content, metadata } => match p.tool_execution(&call.id, &call.name, content, metadata) {
                             Ok(()) => {
                                 if let Some(ends_turn) = ends_turn {
@@ -348,7 +372,11 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                             Err(e) => ToolRun::Defect(e.to_string()),
                         },
                         other => other,
+                    };
+                    if streaming.load(std::sync::atomic::Ordering::SeqCst) {
+                        resumed.resumed();
                     }
+                    run
                 }
                 .boxed();
                 runs.push(Run { task: Some(task), handle: None, id: id.clone(), cancel, stop });
@@ -357,6 +385,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         Ok(())
     }
     .await;
+    streaming.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = publisher.flush();
     let stream_interrupted = input.cancel.is_cancelled();
     let stream_failure = stream_result.err();
@@ -419,6 +448,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             tokio::select! {
                 next = pending.next() => {
                     let Some((index, run)) = next else { break };
+                    if !pending.is_empty() {
+                        resumed.0.resumed();
+                    }
                     let failed = match run {
                         ToolRun::Ok { .. } | ToolRun::Failed { .. } => false,
                         ToolRun::Interrupted => !handing_off(),
@@ -604,11 +636,24 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if let Some(e) = &llm_error {
         publisher.fail_assistant(e.clone()).await?;
     }
+    // A reload cancels pending interactions (and their running siblings) without ending the turn; they are recorded as
+    // `tool.interrupted` so providers can tell them from user stops (2.7.0, #76358).
+    let stopped = interrupted_while_waiting || input.interruption.as_ref().is_some_and(|f| f().is_some());
+    let location_shutdown = stream_ok
+        && !stream_interrupted
+        && !recorded.provider_failed
+        && !stopped
+        && (input.location_closed)()
+        && !declines.is_empty()
+        && !declines.iter().any(|(_, user, _)| *user);
     for (id, _, message) in &declines {
-        publisher.fail_tool(id, aborted(message), None)?;
+        let kind = if location_shutdown { "tool.interrupted" } else { "aborted" };
+        publisher.fail_tool(id, SessionError::new(kind, message), None)?;
     }
     let interrupted = !declines.is_empty() || stream_interrupted || tools_interrupted;
-    let tool_failure = if interrupted {
+    let tool_failure = if location_shutdown {
+        Some(SessionError::new("tool.interrupted", TOOLS_SHUTDOWN))
+    } else if interrupted {
         Some(aborted("Tool execution interrupted"))
     } else if let Some(d) = &tool_defect {
         Some(SessionError::new("unknown", d.clone()))
@@ -638,7 +683,10 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if record.finish.is_some() || record.failure.is_some() {
         let start = start_snapshot.clone().await;
         let end = match &snapshots {
-            Some(s) => s.capture().await,
+            Some(s) => {
+                resumed.0.resumed();
+                s.capture().await
+            }
             None => None,
         };
         let files = match (&start, &end, &snapshots) {
@@ -690,7 +738,10 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             return Err(StepError::Interrupted);
         }
         // Only a closed location hands off to a new one. Otherwise keep the claim for restart.
-        if closed {
+        if location_shutdown {
+            return Ok(Outcome::Reloaded);
+        }
+        if (input.location_closed)() && !stopped {
             return Ok(Outcome::Completed { needs_continuation: true });
         }
         return Err(StepError::Interrupted);
@@ -718,7 +769,8 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if record.finish.as_ref().is_some_and(|f| f.finish == oc_schema::types::FinishReason::Length) {
         return Ok(Outcome::OutputLimit { needs_continuation });
     }
-    if record.finish.as_ref().is_some_and(|f| f.finish == oc_schema::types::FinishReason::Stop) && !record.has_visible_output {
+    // A `tool-calls` finish that carried no tool calls is as empty as a bare stop (2.7.0).
+    if record.finish.as_ref().is_some_and(|f| matches!(f.finish, FinishReason::Stop | FinishReason::ToolCalls)) && !record.has_visible_output {
         return Ok(Outcome::EmptyResponse);
     }
     Ok(Outcome::Completed { needs_continuation })

@@ -549,7 +549,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             .await;
             let msgs = messages(&app, &s.id);
             let message = |call: &str| match tool_state(&msgs, call) {
-                Some(ToolState::Error { error, .. }) => error.message,
+                Some(ToolState::Error { error, .. }) => (error.kind, error.message),
                 other => panic!("{label}: {other:?}"),
             };
             let stopped = stops.lock().clone();
@@ -557,13 +557,14 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             if tools.runs.len() == 2 {
                 assert!(matches!(outcome, Err(StepError::Interrupted)), "{label}");
                 assert_eq!(stopped, ["user"], "{label}");
-                assert!(message("0").contains("location shut down"), "{label}");
-                assert_eq!(message("1"), "The user declined this tool call", "{label}");
+                // A user's stop: both are aborted, the one the reload cancelled too (2.7.0).
+                assert!(message("0").0 == "aborted" && message("0").1.contains("location shut down"), "{label}");
+                assert_eq!(message("1"), ("aborted".into(), "The user declined this tool call".into()), "{label}");
                 continue;
             }
             assert_eq!(stopped, if user { vec!["user"] } else { vec![] }, "{label}");
             if !user && closed {
-                assert!(matches!(outcome, Ok(step::Outcome::Completed { needs_continuation: true, .. })), "{label}");
+                assert!(matches!(outcome, Ok(step::Outcome::Reloaded)), "{label}");
             } else {
                 assert!(matches!(outcome, Err(StepError::Interrupted)), "{label}");
             }
@@ -573,7 +574,9 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
                 _ if closed => "Interaction cancelled because the location shut down",
                 _ => "The user dismissed this question",
             };
-            assert_eq!(message("0"), expected, "{label}");
+            // A reload's cancelled call is told apart from a user's stop (2.7.0, #76358).
+            let kind = if !user && closed { "tool.interrupted" } else { "aborted" };
+            assert_eq!(message("0"), (kind.to_string(), expected.to_string()), "{label}");
         }
     }
 

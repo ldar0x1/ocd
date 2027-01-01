@@ -98,13 +98,20 @@ impl Engine {
             .map(|c| crate::usage::Cost { tier_size: c.tier.as_ref().map(|t| t.size.max(0) as u64), input: c.input, output: c.output, cache_read: c.cache.read, cache_write: c.cache.write })
             .collect();
         let mut any_usage = false;
+        let warn = |error: &oc_ai::AIError| {
+            tracing::warn!(sessionID = %session.id, providerID = %model.model.provider_id, modelID = %model.model.id, %error, "session title generation failed");
+        };
         match self.client.stream_with(req, CancellationToken::new(), http).await {
-            Err(_) => failed = true,
+            Err(error) => {
+                failed = true;
+                warn(&error);
+            }
             Ok(mut stream) => {
                 while let Some(ev) = stream.next().await {
                     match ev {
-                        Err(_) => {
+                        Err(error) => {
                             failed = true;
+                            warn(&error);
                             break;
                         }
                         Ok(LLMEvent::ProviderError { .. }) => failed = true,
@@ -261,7 +268,9 @@ fn minimal_variant(info: &oc_ai::catalog::types::ModelInfo) -> Option<String> {
 }
 
 fn lower_variant(info: &oc_ai::catalog::types::ModelInfo, selected: Option<&str>) -> Option<String> {
-    lower_of(&variant_ids(info), selected)
+    // Unset or `default`, the session runs the model's default variant (2.7.0).
+    let default = info.experimental.as_ref().and_then(|e| e.default_variant.as_deref());
+    lower_of(&variant_ids(info), selected.filter(|v| *v != "default").or(default))
 }
 
 /// `minimalVariant`
@@ -270,7 +279,7 @@ pub fn minimal_of(variants: &[&str]) -> Option<String> {
 }
 
 /// `lowerVariant`: `none` and `minimal` always reduce reasoning. `low` can enable reasoning on a model whose
-/// default does not reason, so it is only used when it ranks below the variant the session selected.
+/// default does not reason, so it is only used when it ranks below `selected`, the session's effective variant.
 pub fn lower_of(variants: &[&str], selected: Option<&str>) -> Option<String> {
     let rank = |id: Option<&str>| -> i64 {
         id.and_then(|id| variants.iter().position(|x| *x == id)).map(|i| i as i64).unwrap_or(-1)
@@ -383,6 +392,15 @@ mod tests {
         assert_eq!(lower_of(&["none", "low", "high"], None).as_deref(), Some("none"));
         // `low` ranked above the selection is not lower.
         assert_eq!(lower_of(&["high", "low"], Some("high")), None);
+        // "uses low when the primary default variant ranks above low" (2.7.0): unset and `default` both mean the
+        // model's default variant.
+        let mut info = oc_ai::catalog::types::ModelInfo::default_for("test", "title-model");
+        info.variants = ["low", "medium", "high"].map(|id| oc_ai::catalog::types::Variant { id: id.into(), ..Default::default() }).into();
+        assert_eq!(lower_variant(&info, None), None);
+        info.experimental = Some(Box::new(oc_ai::catalog::types::ModelExperimental { default_variant: Some("high".into()), ..Default::default() }));
+        assert_eq!(lower_variant(&info, None).as_deref(), Some("low"));
+        assert_eq!(lower_variant(&info, Some("default")).as_deref(), Some("low"));
+        assert_eq!(lower_variant(&info, Some("low")), None);
         // The agent and small models take the first minimal variant they have.
         assert_eq!(minimal_of(&["high", "minimal", "low"]).as_deref(), Some("minimal"));
         assert_eq!(minimal_of(&["low"]).as_deref(), Some("low"));

@@ -594,7 +594,7 @@ impl Publisher {
             crate::live_tool_metadata::clear(&self.assistant_message_id, Some(id));
             let child = t.progress.as_ref().and_then(|p| p.get("sessionID")).and_then(Value::as_str).map(str::to_string);
             let error = match child {
-                Some(c) if t.name == "subagent" && error.kind == "aborted" => {
+                Some(c) if t.name == "subagent" && matches!(error.kind.as_str(), "aborted" | "tool.interrupted") => {
                     SessionError { message: format!("{} (sessionID: {c})", error.message), ..error }
                 }
                 _ => error,

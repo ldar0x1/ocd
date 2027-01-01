@@ -255,12 +255,15 @@ fn failure(messages: &[Message]) -> Option<oc_schema::types::SessionError> {
 async fn continues_after_empty_stop_responses() {
     let h = Harness::new().await;
     let stop = format!("{:?}", Some(FinishReason::Stop));
+    let calls = format!("{:?}", Some(FinishReason::ToolCalls));
 
     // "continues after a stop response with no visible output (reasoning | empty | whitespace)"
     for (kind, empty, part) in [
         ("reasoning", reasoning("Thinking through the change"), "reasoning:\"Thinking through the change\""),
         ("empty", vec![finish("stop")], ""),
         ("whitespace", text("  \n\t ", "stop"), "text:\"  \\n\\t \""),
+        // A `tool-calls` finish without a tool call is as empty (2.7.0).
+        ("tool-calls", vec![finish("tool_calls")], ""),
     ] {
         h.requests.lock().clear();
         let before = h.messages().len();
@@ -279,7 +282,7 @@ async fn continues_after_empty_stop_responses() {
             shape(&messages[before..]),
             vec![
                 "user".to_string(),
-                format!("assistant:{stop}:[{part}]"),
+                format!("assistant:{}:[{part}]", if kind == "tool-calls" { &calls } else { &stop }),
                 "synthetic:true".into(),
                 format!("assistant:{stop}:[text:\"Finished\"]"),
             ],
@@ -291,7 +294,7 @@ async fn continues_after_empty_stop_responses() {
     // "caps empty stop continuations and resets for new input"
     h.requests.lock().clear();
     let before = h.synthetic();
-    h.push(vec![reasoning("Still thinking"), reasoning("Still thinking"), reasoning("Still thinking")]);
+    h.push(vec![reasoning("Still thinking"), vec![finish("tool_calls")], reasoning("Still thinking")]);
     h.prompt("Keep going").await;
     assert_eq!(h.requests.lock().len(), 3);
     assert_eq!(h.synthetic() - before, 2);

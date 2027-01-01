@@ -196,3 +196,29 @@ async fn visible_output_is_non_whitespace_text_or_a_tool() {
     publisher.publish(&start("call_1", "read")).await.unwrap();
     assert!(publisher.record().has_visible_output);
 }
+
+/// A failed subagent call names its child, when the user stopped it and when a reload did (2.7.0, #76358).
+#[tokio::test]
+async fn a_failed_subagent_call_names_its_child() {
+    for (kind, suffixed) in [("aborted", true), ("tool.interrupted", true), ("tool.execution", false)] {
+        let (bus, session, publisher, _dir) = setup().await;
+        publisher
+            .publish(&LLMEvent::ToolCall {
+                id: "call".into(),
+                name: "subagent".into(),
+                input: serde_json::json!({}),
+                namespace: None,
+                provider_executed: None,
+                provider_metadata: None,
+            })
+            .await
+            .unwrap();
+        publisher.progress("call", serde_json::json!({ "sessionID": "ses_child" }).as_object().cloned().unwrap()).unwrap();
+        let mut events = bus.subscribe();
+        assert!(publisher.fail_tool("call", oc_schema::types::SessionError::new(kind, "Stopped"), None).unwrap());
+        let failed = std::iter::from_fn(|| events.try_recv().ok()).find(|e| e.kind.starts_with("session.tool.failed")).unwrap();
+        assert_eq!(failed.data["sessionID"], session.as_str());
+        let expected = if suffixed { "Stopped (sessionID: ses_child)" } else { "Stopped" };
+        assert_eq!(failed.data["error"], serde_json::json!({ "type": kind, "message": expected }));
+    }
+}

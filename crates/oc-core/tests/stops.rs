@@ -260,6 +260,7 @@ async fn runs_do_not_stop_early() {
     let msgs = messages(&app, &s.id);
     match tool_state(&msgs, "call_1") {
         Some(ToolState::Error { error, .. }) => {
+            assert_eq!(error.kind, "tool.interrupted");
             assert_eq!(error.message, "Permission request cancelled because the location shut down.");
         }
         other => panic!("{other:?}"),

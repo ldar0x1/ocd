@@ -97,7 +97,7 @@ pub fn is_global_agents_path(path: &str, paths: &GlobalPaths) -> bool {
 /// `bucketForSource` (`SOURCE_BUCKET`, else `baseline`).
 pub fn bucket_for_source(key: &str) -> &'static str {
     match key {
-        "core/codemode" | "core/codemode-agents" => "cm_catalog",
+        "core/codemode" | "core/codemode-file" | "core/codemode-agents" => "cm_catalog",
         "core/mcp-guidance" => "mcp",
         "core/skill-guidance" => "skills",
         "core/instructions" | "core/cwd-instructions" => "agents_local",

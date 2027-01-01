@@ -302,13 +302,7 @@ fn unsupported_media(media: &MediaItem, capabilities_input: &[String], provider:
         }
     }
     let name = modality_name(md);
-    let unsupported = if !capabilities_input.iter().any(|c| c.starts_with(name))
-        || match md {
-            MediaKind::Audio => api.is_some_and(|api| !AUDIO_APIS.contains(&api)),
-            MediaKind::Video => api.is_some_and(|api| !VIDEO_APIS.contains(&api)),
-            _ => false,
-        }
-    {
+    let unsupported = if !capabilities_input.iter().any(|c| c.starts_with(name)) {
         Some(name.to_string())
     } else if provider == "xai" && md == MediaKind::Image && !XAI_IMAGE_MIMES.contains(&mime.as_str()) {
         Some(mime.clone())
@@ -317,6 +311,17 @@ fn unsupported_media(media: &MediaItem, capabilities_input: &[String], provider:
     };
     if let Some(input) = unsupported {
         return Some(MediaUpdate::Text(format!("ERROR: Cannot read {label} (this model does not support {input} input). Inform the user.")));
+    }
+    // The model accepts the modality, but the API it is served through cannot carry it (2.7.0).
+    let carried: Option<&[&str]> = match md {
+        MediaKind::Audio => Some(&AUDIO_APIS),
+        MediaKind::Video => Some(&VIDEO_APIS),
+        _ => None,
+    };
+    if let (Some(apis), Some(api)) = (carried, api)
+        && !apis.contains(&api)
+    {
+        return Some(MediaUpdate::Text(format!("ERROR: Cannot read {label} (the {api} API does not support {name} input). Inform the user.")));
     }
     // Providers reject a PDF that needs a password, and the stored one would fail every later turn.
     if md == MediaKind::Pdf && media.data().is_some_and(|bytes| oc_util::pdf::needs_password(&bytes)) {
@@ -815,6 +820,16 @@ mod tests {
         assert_eq!(
             chat[0].content,
             vec![
+                ContentPart::text("ERROR: Cannot read \"clip.wav\" (the chat-completions API does not support audio input). Inform the user."),
+                ContentPart::text("ERROR: Cannot read \"clip.mp4\" (the chat-completions API does not support video input). Inform the user."),
+            ]
+        );
+        // A model that lacks the modality is named first (2.7.0).
+        let mut neither = original.clone();
+        unsupported_parts(&mut neither, &caps(&["text"]), "openrouter", Some("chat-completions"));
+        assert_eq!(
+            neither[0].content,
+            vec![
                 ContentPart::text("ERROR: Cannot read \"clip.wav\" (this model does not support audio input). Inform the user."),
                 ContentPart::text("ERROR: Cannot read \"clip.mp4\" (this model does not support video input). Inform the user."),
             ]
@@ -849,7 +864,7 @@ mod tests {
         unsupported_parts(&mut refused, &caps(&["text", "video"]), "openai", Some("responses"));
         assert_eq!(
             refused[0].content,
-            vec![ContentPart::text("ERROR: Cannot read \"clip.mp4\" (this model does not support video input). Inform the user.")]
+            vec![ContentPart::text("ERROR: Cannot read \"clip.mp4\" (the responses API does not support video input). Inform the user.")]
         );
     }
 

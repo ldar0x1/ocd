@@ -30,6 +30,8 @@ struct Active {
     cancel: CancellationToken,
     generation: u64,
     blocking: HashMap<String, u32>,
+    /// Waits by a step's own tool calls ([`in_step`]), by session.
+    step_waits: HashMap<String, u32>,
     is_bg: bool,
     /// A subagent generation whose busy period is reporting (`prepareSubagentReport`): its outbox row belongs to the
     /// settlement commit, and a new start begins a fresh generation.
@@ -223,6 +225,9 @@ pub struct Jobs {
     /// Told the listed shape of a job with a recovery that started in the background, moved there, or ended
     /// (`experimental.job.updated`, 2.4.1): clients follow listed jobs through it instead of polling the list.
     updated: parking_lot::RwLock<Option<UpdatedFn>>,
+    /// Updates of jobs a step's tool call was waiting for, by session, until the step has gone on
+    /// ([`Jobs::publish_resumed`]).
+    resumed: Mutex<HashMap<String, Vec<(ListedJob, bool)>>>,
     /// Generations cancelled `quiet` (2.4.5): their caller reported the cancel, so no notice follows.
     quiet: Mutex<std::collections::HashSet<(String, u64)>>,
     /// `onSettled` listeners (2.6.4, #71464).
@@ -235,6 +240,39 @@ pub type UpdatedFn = Arc<dyn Fn(ListedJob, bool) + Send + Sync>;
 
 fn now() -> u64 {
     oc_schema::id::now_ms()
+}
+
+tokio::task_local! {
+    static IN_STEP: ();
+}
+
+/// Runs a step's own tool call (not one a script makes). The end of a shell or script job it waits for is announced
+/// only once the step has gone on from it, as upstream's is: completing the job's `done` resumes the waiting call at
+/// once, and the job's own fiber, which then publishes `experimental.job.updated`, gets its turn only when that chain
+/// first waits for something (the call's result, and the step's end when nothing else is left to do).
+pub async fn in_step<F: Future>(call: F) -> F::Output {
+    IN_STEP.scope((), call).await
+}
+
+/// A step's wait for a job, until it is dropped.
+struct StepWait<'a> {
+    jobs: &'a Jobs,
+    id: String,
+    generation: u64,
+    session: String,
+}
+
+impl Drop for StepWait<'_> {
+    fn drop(&mut self) {
+        let mut jobs = self.jobs.jobs.lock();
+        let Some(job) = jobs.get_mut(&self.id).filter(|job| job.generation == self.generation) else { return };
+        if let Some(count) = job.step_waits.get_mut(&self.session) {
+            *count -= 1;
+            if *count == 0 {
+                job.step_waits.remove(&self.session);
+            }
+        }
+    }
 }
 
 async fn await_some(mut rx: watch::Receiver<Option<JobInfo>>) -> JobInfo {
@@ -255,6 +293,7 @@ impl Jobs {
             jobs: Mutex::new(IndexMap::new()),
             generation: Mutex::new(0),
             updated: Default::default(),
+            resumed: Default::default(),
             quiet: Default::default(),
             settled_listeners: Default::default(),
         }
@@ -311,6 +350,26 @@ impl Jobs {
         let f = self.updated.read().clone();
         if let Some(f) = f {
             f(listed, located);
+        }
+    }
+
+    /// The end of a job. One a step's call waits for (`waiting`) is held for [`Jobs::publish_resumed`]: call this
+    /// under the jobs lock, before the job's `done` resolves, so the step's wait can't end first.
+    fn hold_ended(&self, waiting: Option<String>, listed: Option<ListedJob>, located: bool) -> Option<ListedJob> {
+        match (waiting, listed) {
+            (Some(session), Some(listed)) => {
+                self.resumed.lock().entry(session).or_default().push((listed, located));
+                None
+            }
+            (_, listed) => listed,
+        }
+    }
+
+    /// Announces the ends of the jobs the session's step was waiting for: the step has recorded what they gave it.
+    pub fn publish_resumed(&self, session: &str) {
+        let held = self.resumed.lock().remove(session);
+        for (listed, located) in held.into_iter().flatten() {
+            self.publish_updated_at(Some(listed), located);
         }
     }
 
@@ -428,6 +487,7 @@ impl Jobs {
             cancel: cancel.clone(),
             generation,
             blocking: HashMap::new(),
+            step_waits: HashMap::new(),
             is_bg: background,
             settling: false,
             consumed: false,
@@ -502,6 +562,7 @@ impl Jobs {
             return;
         }
         job.blocking.clear();
+        let waiting = job.step_waits.keys().next().cloned();
         terminal(&mut job.info);
         let snapshot = job.info.clone();
         let ended = listed(&snapshot, &job.recovery, &job.progress);
@@ -513,10 +574,12 @@ impl Jobs {
             let job = &jobs[id];
             self.persist(job);
         }
+        let ended = self.hold_ended(waiting, ended, true);
         drop(jobs);
         let _ = done.send_replace(Some(snapshot));
         self.publish_updated(ended);
     }
+
     pub async fn wait(&self, id: &str) -> Option<JobInfo> {
         let (rx, generation, recoverable) = {
             let jobs = self.jobs.lock();
@@ -552,7 +615,7 @@ impl Jobs {
     /// only a wait on the parent itself counts the session as blocking.
     pub async fn block_under(&self, id: &str, session: &str, parent: Option<&str>) -> Option<JobBlockResult> {
         let tracks_session = parent.is_none_or(|parent| parent == id);
-        let (done, bg, generation) = {
+        let (done, bg, generation, _step) = {
             let mut jobs = self.jobs.lock();
             let job = jobs.get_mut(id)?;
             if job.info.status != JobStatus::Running {
@@ -567,7 +630,11 @@ impl Jobs {
             if tracks_session {
                 *job.blocking.entry(session.to_string()).or_default() += 1;
             }
-            (job.done.subscribe(), job.backgrounded.subscribe(), job.generation)
+            let step = (IN_STEP.try_with(|_| ()).is_ok() && matches!(job.info.kind.as_str(), "shell" | crate::codemode_job::KIND)).then(|| {
+                *job.step_waits.entry(session.to_string()).or_default() += 1;
+                StepWait { jobs: self, id: id.to_string(), generation: job.generation, session: session.to_string() }
+            });
+            (job.done.subscribe(), job.backgrounded.subscribe(), job.generation, step)
         };
         let outcome = tokio::select! {
             info = await_some(done) => { self.consume(id, generation); JobBlockResult::Finished(info) }
@@ -653,6 +720,7 @@ impl Jobs {
             return Some(info);
         }
         job.blocking.clear();
+        let waiting = job.step_waits.keys().next().cloned();
         job.cancelled_by_caller = persist;
         job.info.status = JobStatus::Cancelled;
         job.info.completed_at = Some(now());
@@ -664,6 +732,7 @@ impl Jobs {
         let (done, cancel) = (job.done.clone(), job.cancel.clone());
         let released = (job.acknowledged.clone(), job.held.clone(), job.cancel_hook.clone());
         let ended = listed(&info, &job.recovery, &job.progress);
+        let ended = self.hold_ended(waiting, ended, located);
         drop(jobs);
         let _ = done.send_replace(Some(info.clone()));
         self.publish_updated_at(ended, located);
@@ -729,6 +798,7 @@ impl Jobs {
             return false;
         }
         job.blocking.clear();
+        let waiting = job.step_waits.keys().next().cloned();
         job.cancelled_by_caller = true;
         job.info.status = JobStatus::Cancelled;
         job.info.completed_at = Some(now());
@@ -738,6 +808,7 @@ impl Jobs {
         let ended = listed(&info, &job.recovery, &job.progress);
         self.quiet.lock().insert((id.to_string(), generation));
         jobs.shift_remove(id);
+        let ended = self.hold_ended(waiting, ended, located);
         drop(jobs);
         if let Some(notification_id) = &info.notification_id
             && let Err(e) = self.db.with(|c| Self::delete_background_row(c, notification_id))

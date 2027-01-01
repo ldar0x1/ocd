@@ -3,8 +3,8 @@
 //! provider, ahead of the identity and tool-guidance hooks):
 //!
 //! - `model.request`: the request kind header, and for a forked session's primary request its source.
-//! - `context` / `compaction`: no `maxTokens` unless config sets the model's `limit.output` (Claude picks its own
-//!   budget; 2.6.4 #71162), and for `context` failed tool results flagged in
+//! - `context` / `compaction` / `generate`: no `maxTokens` unless config sets the model's `limit.output` (Claude picks
+//!   its own budget; 2.6.4 #71162), and for `context` failed tool results flagged in
 //!   `providerMetadata["claude-agent"]` (`toolError`, `toolAborted`) before the AI SDK lowering
 //!   flattens them to text.
 //! - `context` / `generate` / `compaction`: the agent's role and the rendered instructions (minus the
@@ -79,9 +79,8 @@ pub fn shape(kind: Kind, agent_system: Option<&str>, configured_output: i64, req
         return;
     }
     // Let Claude choose its normal output budget, for chat and compaction alike. The fallback and an explicit limit can
-    // both be 32k, so the fitted budget stays only for a configured limit (2.6.4 #71162).
-    if matches!(kind, Kind::Primary | Kind::Compaction)
-        && configured_output <= 0
+    // both be 32k, so the fitted budget stays only for a configured limit (2.6.4 #71162; `generate` too since 2.7.0).
+    if configured_output <= 0
         && let Some(generation) = req.generation.as_mut()
     {
         generation.max_tokens = None;
@@ -161,7 +160,7 @@ mod tests {
     /// pick its budget; a configured one is kept for both, even when it matches the 32k fallback.
     #[test]
     fn keeps_max_tokens_only_for_a_configured_output_limit() {
-        for kind in [Kind::Primary, Kind::Compaction] {
+        for kind in [Kind::Primary, Kind::Compaction, Kind::Generate] {
             let mut req = request(32_000.0);
             shape(kind, None, 0, &mut req);
             assert!(req.generation.is_none(), "{kind:?}");
@@ -169,9 +168,6 @@ mod tests {
             shape(kind, None, 32_000, &mut req);
             assert_eq!(req.generation.and_then(|g| g.max_tokens), Some(32_000.0), "{kind:?}");
         }
-        let mut req = request(1_000.0);
-        shape(Kind::Generate, None, 0, &mut req);
-        assert_eq!(req.generation.and_then(|g| g.max_tokens), Some(1_000.0));
     }
 
     #[test]

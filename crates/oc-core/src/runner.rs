@@ -34,6 +34,8 @@ use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 const MAX_MEDIA_RECOVERIES: u32 = 4;
 
 pub const CONTINUE_AFTER_EMPTY_RESPONSE: &str = "Your previous response had no visible output. Continue and produce a visible response.";
+/// `CONTINUE_AFTER_RELOAD` (2.7.0, #76358)
+pub const CONTINUE_AFTER_RELOAD: &str = "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work.";
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
 /// The Go-active Console refreshes' state (2.6.4).
@@ -655,7 +657,8 @@ impl Engine {
             })
         };
         self.app.permissions.reject_where(in_location);
-        self.app.forms.cancel_where(in_location);
+        // Cancelled by the location's finalizer, so the events have no location.
+        crate::bus::without_location(|| self.app.forms.cancel_where(in_location));
         self.cancel_precomputed(in_location);
         self.app.model_transport.close_where(in_location);
         // `CodeModeRepl.forgetLocation` (2.4.6): the idle REPL interpreters last used here; their state stays saved.
@@ -1811,21 +1814,18 @@ impl Engine {
                 hooked = true;
                 let scope = if entering && !continuing { promotable } else { Scope::Steer };
                 let Some(promoted) = inbox::promote(bus, locks, session_id, scope).await? else { continue };
-                if promoted > 0
-                    && selected.session.parent_id.is_none()
-                    && crate::title::is_untitled(&selected.session)
-                    && self.spawn_title(session_id)
-                {
-                    // Upstream's forked title fiber gets its turn at the step's next yield point, before the
-                    // step's model context is loaded. A task spawned from a tokio worker waits in that worker's
-                    // LIFO slot (not stealable) until this task yields, which can be only once the step's request
-                    // is out; yield once so the title starts first.
-                    tokio::task::yield_now().await;
+                // Resolves the primary model first, so an unavailable model fails before any title request (2.7.0).
+                let untitled = promoted > 0 && selected.session.parent_id.is_none() && crate::title::is_untitled(&selected.session);
+                let loaded = self.load_context(selected).await?;
+                // Upstream's forked title fiber gets its turn once the step waits for its own request, so that request
+                // is the first out (2.7.0); nothing here yields to the title's task before that either.
+                if untitled {
+                    self.spawn_title(session_id);
                 }
                 if promoted > 0 {
                     step = 1;
                 }
-                break self.load_context(selected).await?;
+                break loaded;
             };
             hooked = false;
             // Boxed: a step (its compaction, the provider stream, the tools) is the turn's largest future.
@@ -1894,11 +1894,10 @@ impl Engine {
         Ok(!messages.is_empty())
     }
 
-    /// `FiberMap.run(titles, sessionID, title.generate(sessionID), { onlyIfMissing: true })`; false when one
-    /// already runs.
-    fn spawn_title(self: &Arc<Self>, session_id: &str) -> bool {
+    /// `FiberMap.run(titles, sessionID, title.generate(sessionID), { onlyIfMissing: true })`.
+    fn spawn_title(self: &Arc<Self>, session_id: &str) {
         if !self.titles.lock().insert(session_id.to_string()) {
-            return false;
+            return;
         }
         let this = self.clone();
         let id = session_id.to_string();
@@ -1909,7 +1908,6 @@ impl Engine {
             }
             this.titles.lock().remove(&id);
         }));
-        true
     }
 
     /// `runStep`
@@ -2102,6 +2100,17 @@ impl Engine {
                     }
                     return Ok(needs_continuation);
                 }
+                Ok(Outcome::Reloaded) => {
+                    let mut metadata = Metadata::new();
+                    metadata.insert("notice".into(), "reload".into());
+                    self.app.bus.commit_one(SessionEvent::Synthetic {
+                        session_id: session_id.clone(),
+                        text: CONTINUE_AFTER_RELOAD.into(),
+                        description: Some("Continuing after reload".into()),
+                        metadata: Some(metadata),
+                    })?;
+                    return Ok(true);
+                }
                 Ok(Outcome::Retry { error, decision, fresh_assistant }) => {
                     retrying = true;
                     crate::retry::wait(&self.app.bus, &session_id, &assistant, decision, error, &cancel).await?;
@@ -2182,7 +2191,7 @@ impl Engine {
 
 impl Engine {
     /// Whether the three newest user/assistant messages since the latest compaction are all assistant responses that
-    /// finished with `stop` and showed nothing: no non-whitespace text and no tool call.
+    /// finished with `stop` or `tool-calls` and showed nothing: no non-whitespace text and no tool call.
     fn empty_response_exhausted(&self, session_id: &str) -> anyhow::Result<bool> {
         let messages = crate::history::load(&self.app.db, session_id, crate::history::Boundary::Latest)?;
         let recent: Vec<&Message> =
@@ -2190,7 +2199,8 @@ impl Engine {
         let recent = &recent[recent.len().saturating_sub(3)..];
         Ok(recent.len() == 3
             && recent.iter().all(|m| {
-                matches!(m, Message::Assistant(a) if a.finish == Some(oc_schema::types::FinishReason::Stop)
+                use oc_schema::types::FinishReason;
+                matches!(m, Message::Assistant(a) if matches!(a.finish, Some(FinishReason::Stop | FinishReason::ToolCalls))
                     && !a.content.iter().any(|part| match part {
                         oc_schema::message::AssistantContent::Tool { .. } => true,
                         oc_schema::message::AssistantContent::Text { text, .. } => !oc_tools::util::js::trim(text).is_empty(),
@@ -2627,6 +2637,10 @@ fn environments(app: &App, entries: &[oc_config::schema::Entry], session: &Sessi
 
 #[async_trait]
 impl ToolRunner for LocalTools {
+    fn resumed(&self) {
+        self.engine.app.jobs.publish_resumed(&self.session.id);
+    }
+
     async fn run(&self, call: ToolCall, progress: step::Progress, cancel: CancellationToken, stop: oc_tools::Stop) -> ToolRun {
         // A tool call can arrive during a reload; its permission check reads the session's agent.
         self.engine.app.plugins.await_activation(&self.key).await;
@@ -2734,7 +2748,7 @@ impl ToolRunner for LocalTools {
                                 Box::pin(async move { oc_tools::registry::execute_tool(tool.as_ref(), &id, input, ctx, hooks.as_ref()).await })
                             });
                             let options = crate::codemode_job::Options::default();
-                            crate::codemode_job::run(self.engine.app.clone(), job, ctx, output, options, execute).await
+                            crate::job::in_step(crate::codemode_job::run(self.engine.app.clone(), job, ctx, output, options, execute)).await
                         } else {
                             oc_tools::registry::execute_tool(tool.as_ref(), &id, input, ctx, hooks.as_ref()).await
                         }
@@ -2782,12 +2796,19 @@ impl ToolRunner for LocalTools {
                             let execute: crate::codemode_job::Execute = Box::new(move |ctx| {
                                 Box::pin(async move { oc_tools::registry::execute_tool(&tool, &real, input, ctx, hooks.as_ref()).await })
                             });
-                            crate::codemode_job::run(self.engine.app.clone(), id, ctx, output, options, execute).await
+                            crate::job::in_step(crate::codemode_job::run(self.engine.app.clone(), id, ctx, output, options, execute)).await
                         } else {
                             oc_tools::registry::execute_tool(&tool, &real, input, ctx, hooks.as_ref()).await
                         }
                     } else if let Some(tool) = self.snapshot.direct_tool(&real) {
-                        oc_tools::registry::execute_tool(tool.as_ref(), &real, input, ctx, hooks.as_ref()).await
+                        let execution = oc_tools::registry::execute_tool(tool.as_ref(), &real, input, ctx, hooks.as_ref());
+                        if self.full_codemode {
+                            // The shell retains the finished command there, and upstream's call waits for its release
+                            // before it returns, so its job's end is announced first.
+                            execution.await
+                        } else {
+                            crate::job::in_step(execution).await
+                        }
                     } else {
                         Err(oc_tools::ToolError::new(format!(
                             "No tool named \"{real}\" is currently available. Please use a tool from the available tool list."
