@@ -658,3 +658,225 @@ fn keeps_batches_above_pending_inputs_after_a_rewound_counter() {
     assert_eq!(seqs, vec![3, 4]);
     assert_eq!(db.session_seq(&sid).unwrap(), 4);
 }
+
+fn prompt(db: &Database, sid: &str, text: &str, created: u64) -> String {
+    let inbox = id::message();
+    commit(
+        db,
+        SessionEvent::InboxEnqueued {
+            session_id: sid.into(),
+            inbox_id: inbox.clone(),
+            item: InboxItem { kind: "user".into(), payload: json!({ "text": text }), delivery: Delivery::Queue },
+        },
+        created,
+    );
+    commit(db, SessionEvent::InboxDelivered { session_id: sid.into(), inbox_id: inbox.clone() }, created);
+    inbox
+}
+
+fn fork(db: &Database, parent: &str, through: &str, side: bool, created: u64) -> String {
+    let forked = id::session();
+    let event = SessionEvent::Forked {
+        session_id: forked.clone(),
+        parent_id: parent.into(),
+        boundary: ForkBoundary { kind: ForkBoundaryType::Through, message_id: through.into() },
+        instructions: None,
+        instruction_entries: None,
+    };
+    let metadata = json!({ "sideThread": true }).as_object().cloned().unwrap();
+    let eid = id::event();
+    db.commit_session_event(Committing { id: &eid, created, metadata: side.then_some(&metadata), event: &event, media: false, part_rows: false })
+        .unwrap();
+    forked
+}
+
+fn stored_metadata(db: &Database, sid: &str) -> Option<serde_json::Value> {
+    let raw: Option<String> = db.with(|c| c.query_row("SELECT metadata FROM session_v2 WHERE id = ?", [sid], |r| r.get(0))).unwrap();
+    raw.map(|raw| serde_json::from_str(&raw).unwrap())
+}
+
+/// session-runner.test.ts "a side thread repeats the main session's request and offers handoff after the copied
+/// history" (2.7.0, #69799), the stored half: a side fork is marked in its stored metadata, which the public
+/// metadata never shows and no metadata update or later fork can set or carry.
+#[test]
+fn a_side_fork_is_marked_where_metadata_updates_cannot_reach() {
+    let (db, sid) = setup();
+    let key = oc_storage::session::SIDE_METADATA_KEY;
+    let last = prompt(&db, &sid, "First question", 1100);
+
+    let thread = fork(&db, &sid, &last, true, 2000);
+    let info = db.session_get(&thread).unwrap().unwrap();
+    assert_eq!(info.fork.as_ref().map(|f| f.session_id.as_str()), Some(sid.as_str()));
+    // Nothing in the public shape says it is a side thread.
+    assert_eq!(info.metadata, None);
+    assert!(!serde_json::to_string(&info).unwrap().contains("side"), "{info:?}");
+    assert_eq!(stored_metadata(&db, &thread), Some(json!({ key: true })));
+    assert_eq!(db.session_side_parent(&thread).unwrap().as_deref(), Some(sid.as_str()));
+    assert_eq!(db.session_side_parent(&sid).unwrap(), None);
+    assert_eq!(db.session_side_parent("ses_missing").unwrap(), None);
+
+    // A metadata update keeps the mark, whatever it says about the key.
+    let metadata = json!({ "note": "keep", key: false }).as_object().cloned().unwrap();
+    commit(&db, SessionEvent::MetadataUpdated { session_id: thread.clone(), metadata }, 2100);
+    assert_eq!(serde_json::to_value(&db.session_get(&thread).unwrap().unwrap().metadata).unwrap(), json!({ "note": "keep" }));
+    assert_eq!(stored_metadata(&db, &thread), Some(json!({ "note": "keep", key: true })));
+    assert_eq!(db.session_side_parent(&thread).unwrap().as_deref(), Some(sid.as_str()));
+
+    // A fork of a side thread is an ordinary session with the thread's public metadata.
+    let copied: String = db
+        .with(|c| c.query_row("SELECT id FROM session_message WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [&thread], |r| r.get(0)))
+        .unwrap();
+    let promoted = fork(&db, &thread, &copied, false, 3000);
+    assert_eq!(db.session_side_parent(&promoted).unwrap(), None);
+    assert_eq!(stored_metadata(&db, &promoted), Some(json!({ "note": "keep" })));
+    // Nor can a metadata update make it one.
+    let metadata = json!({ "note": "keep", key: true }).as_object().cloned().unwrap();
+    commit(&db, SessionEvent::MetadataUpdated { session_id: promoted.clone(), metadata }, 3100);
+    assert_eq!(db.session_side_parent(&promoted).unwrap(), None);
+    assert_eq!(stored_metadata(&db, &promoted), Some(json!({ "note": "keep" })));
+    assert_eq!(serde_json::to_value(&db.session_get(&promoted).unwrap().unwrap().metadata).unwrap(), json!({ "note": "keep" }));
+
+    // Nor a created event.
+    let other = id::session();
+    commit(
+        &db,
+        SessionEvent::Created {
+            session_id: other.clone(),
+            project_id: "global".into(),
+            location: LocationRef { directory: "/tmp/y".into(), workspace_id: None },
+            subpath: None,
+            parent_id: None,
+            slug: "quiet-heron".into(),
+            title: None,
+            agent: None,
+            model: None,
+            metadata: Some(json!({ "c": 3, key: true }).as_object().cloned().unwrap()),
+            permissions: None,
+            version: "2.7.0".into(),
+        },
+        4000,
+    );
+    assert_eq!(stored_metadata(&db, &other), Some(json!({ "c": 3 })));
+
+    // An ordinary fork copies the parent's stored metadata as it is; the mark counts only on a fork, and only as `true`.
+    let plain = fork(&db, &sid, &last, false, 5000);
+    assert_eq!(stored_metadata(&db, &plain), None);
+    assert_eq!(db.session_side_parent(&plain).unwrap(), None);
+    db.with(|c| c.execute("UPDATE session_v2 SET metadata = ? WHERE id = ?", [json!({ key: "true" }).to_string(), plain.clone()])).unwrap();
+    assert_eq!(db.session_side_parent(&plain).unwrap(), None);
+    db.with(|c| c.execute("UPDATE session_v2 SET metadata = 'not json' WHERE id = ?", [&plain])).unwrap();
+    assert_eq!(db.session_side_parent(&plain).unwrap(), None);
+    assert_eq!(db.session_sides(&sid).unwrap().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [thread.as_str()]);
+    db.with(|c| c.execute("UPDATE session_v2 SET metadata = ? WHERE id = ?", [json!({ key: true }).to_string(), sid.clone()])).unwrap();
+    assert_eq!(db.session_side_parent(&sid).unwrap(), None, "a session that is no fork is no side thread");
+}
+
+/// session-runner.test.ts "a side thread copies the history from the latest summary on and is listed only with its
+/// session" (2.7.0, #69799): a side fork copies from the latest summary on; an ordinary fork copies everything.
+#[test]
+fn a_side_fork_copies_the_history_from_the_latest_summary_on() {
+    let (db, sid) = setup();
+    prompt(&db, &sid, "Before summary", 1100);
+    commit(
+        &db,
+        SessionEvent::CompactionEnded {
+            session_id: sid.clone(),
+            reason: oc_schema::message::CompactionReason::Manual,
+            model: Some(ModelRef { id: "m".into(), provider_id: "p".into(), variant: None }),
+            credential_id: None,
+            native: None,
+            text: "## Objective\n- Side summary".into(),
+            cost: None,
+            tokens: None,
+        },
+        1200,
+    );
+    let last = prompt(&db, &sid, "After summary", 1300);
+    let kinds = |session: &str| -> Vec<(String, Option<String>)> {
+        db.session_messages(session)
+            .unwrap()
+            .into_iter()
+            .map(|(_, message)| match message {
+                Message::User { text, .. } => ("user".to_string(), Some(text)),
+                Message::Compaction(_) => ("compaction".to_string(), None),
+                other => (serde_json::to_value(&other).unwrap()["type"].as_str().unwrap().to_string(), None),
+            })
+            .collect()
+    };
+
+    let thread = fork(&db, &sid, &last, true, 2000);
+    assert_eq!(kinds(&thread), [("compaction".to_string(), None), ("user".to_string(), Some("After summary".to_string()))]);
+    let plain = fork(&db, &sid, &last, false, 2100);
+    assert_eq!(
+        kinds(&plain),
+        [
+            ("user".to_string(), Some("Before summary".to_string())),
+            ("compaction".to_string(), None),
+            ("user".to_string(), Some("After summary".to_string())),
+        ]
+    );
+
+    // Newest first, by the time each was updated, then by ID.
+    let second = fork(&db, &sid, &last, true, 3000);
+    assert_eq!(db.session_sides(&sid).unwrap().iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [second.clone(), thread.clone()]);
+    commit(&db, SessionEvent::Renamed { session_id: thread.clone(), title: "Later".into() }, 4000);
+    assert_eq!(db.session_sides(&sid).unwrap().iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [thread, second]);
+}
+
+/// `SessionHistory.readStart` (2.7.0): a summary that keeps a message by reference starts the read at that message;
+/// a native window, a running compaction and one after the boundary do not bound it.
+#[test]
+fn the_read_start_is_the_latest_summary_or_the_message_it_keeps() {
+    let (db, sid) = setup();
+    let seq_of = |message: &str| -> i64 {
+        db.with(|c| c.query_row("SELECT seq FROM session_message WHERE session_id = ? AND id = ?", [&sid, message], |r| r.get(0))).unwrap()
+    };
+    let start = |through: i64| db.with(|c| oc_storage::projector::read_start(c, &sid, through)).unwrap();
+    let first = prompt(&db, &sid, "one", 1100);
+    assert_eq!(start(i64::MAX - 1), None);
+    let kept = prompt(&db, &sid, "two", 1200);
+    let ended = |native: Option<Metadata>, created: u64| {
+        commit(
+            &db,
+            SessionEvent::CompactionEnded {
+                session_id: sid.clone(),
+                reason: oc_schema::message::CompactionReason::Auto,
+                model: None,
+                credential_id: None,
+                native,
+                text: "summary".into(),
+                cost: None,
+                tokens: None,
+            },
+            created,
+        )
+        .1
+    };
+    let summary = ended(None, 1300);
+    assert_eq!(start(summary), Some(summary));
+    // Before the summary there is nothing to bound the read.
+    assert_eq!(start(summary - 1), None);
+    // A summary that keeps an earlier message starts there.
+    db.with(|c| {
+        c.execute(
+            "UPDATE session_message SET data = json_set(data, '$.metadata', json(?)) WHERE session_id = ? AND type = 'compaction'",
+            [json!({ "keepID": kept }).to_string(), sid.clone()],
+        )
+    })
+    .unwrap();
+    assert_eq!(start(summary), Some(seq_of(&kept)));
+    assert!(seq_of(&first) < seq_of(&kept));
+    // Something that is no message ID is no reference.
+    db.with(|c| {
+        c.execute(
+            "UPDATE session_message SET data = json_set(data, '$.metadata', json(?)) WHERE session_id = ? AND type = 'compaction'",
+            [json!({ "keepID": 7 }).to_string(), sid.clone()],
+        )
+    })
+    .unwrap();
+    assert_eq!(start(summary), Some(summary));
+    // A native window replaces the history on its own terms: the summary before it still bounds the read.
+    let native = ended(Some(json!({ "messages": [{ "role": "assistant" }] }).as_object().cloned().unwrap()), 1400);
+    assert!(native > summary);
+    assert_eq!(start(native), Some(summary));
+}

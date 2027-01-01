@@ -83,6 +83,10 @@ impl PermissionContext for PermCtx {
         Some(crate::permission::merge(&[&base, session.permissions.as_deref().unwrap_or(&[])]))
     }
 
+    fn side(&self, session_id: &str) -> bool {
+        self.db.session_side_parent(session_id).ok().flatten().is_some()
+    }
+
     fn saved(&self, session_id: &str) -> Vec<PermissionRule> {
         let Some(project) = self.project_of(Some(session_id)) else { return vec![] };
         self.db

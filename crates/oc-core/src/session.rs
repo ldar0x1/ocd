@@ -544,6 +544,15 @@ impl Sessions {
 
 // ---------- fork / delete (`core/src/session.ts:319-377`) ----------
 
+/// The publish metadata of `session.forked`: `{ sideThread: true }` for a side fork, none otherwise.
+pub fn side_publish_metadata(side: bool) -> Option<Metadata> {
+    side.then(|| {
+        let mut metadata = Metadata::new();
+        metadata.insert(crate::side::PUBLISH_KEY.into(), Value::Bool(true));
+        metadata
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ForkError {
     #[error("Session has no messages to fork")]
@@ -559,6 +568,13 @@ pub enum ForkError {
 impl Sessions {
     /// Fork `session_id` before `before` (exclusive) or through its latest message.
     pub fn fork(&self, session_id: &str, before: Option<&str>) -> Result<SessionInfo, ForkError> {
+        self.fork_with(session_id, before, false)
+    }
+
+    /// `Session.fork(input, side)`: a side fork says so in its publish metadata (`{ sideThread: true }`), which the
+    /// projector turns into the stored mark and the shorter copy; its caller admits the side-thread notice instead
+    /// of running the fork hooks.
+    pub fn fork_with(&self, session_id: &str, before: Option<&str>, side: bool) -> Result<SessionInfo, ForkError> {
         self.get(session_id)?;
         let msgs = self.bus.db().session_messages(session_id)?;
         let boundary = match before {
@@ -591,24 +607,70 @@ impl Sessions {
             r
         })?;
         let id = oc_schema::id::session();
-        self.bus.commit_one(SessionEvent::Forked {
+        let event = SessionEvent::Forked {
             session_id: id.clone(),
             parent_id: session_id.into(),
             boundary,
             instructions,
             instruction_entries: (!entries.is_empty()).then_some(entries),
-        })?;
+        };
+        self.bus.commit(vec![crate::bus::Durable1 { event, metadata: side_publish_metadata(side), id: None }])?;
         Ok(self.get(&id)?)
     }
 
-    /// Delete a session and its children (callers interrupt execution first).
+    /// `Session.sideParent`: the session a `/btw` side thread was opened beside; `None` for any other session.
+    pub fn side_parent(&self, session_id: &str) -> Option<String> {
+        self.bus.db().session_side_parent(session_id).ok().flatten()
+    }
+
+    /// Whether the session is a `/btw` side thread (`!!session.fork && sideParent(id) !== undefined`).
+    pub fn is_side(&self, session: &SessionInfo) -> bool {
+        session.fork.is_some() && self.side_parent(&session.id).is_some()
+    }
+
+    /// `Session.listSides`: the session's `/btw` side threads, newest first.
+    pub fn list_sides(&self, session_id: &str) -> Result<Vec<SessionInfo>, SessionError> {
+        self.get(session_id)?;
+        Ok(self.bus.db().session_sides(session_id)?)
+    }
+
+    /// `Session.createSide` up to its prompt: a side fork renamed to the question on one line, with the side-thread
+    /// notice admitted without resuming. The caller prompts the thread with the question (its prompt hooks run in
+    /// the thread's location) and reads the thread again.
+    pub async fn open_side(&self, session_id: &str, question: &str) -> Result<SessionInfo, ForkError> {
+        let thread = self.fork_with(session_id, None, true)?;
+        self.start_side(&thread.id, question).await?;
+        Ok(thread)
+    }
+
+    /// What `Session.createSide` does to a fresh side fork before prompting it: the title (the question on one
+    /// line) and the side-thread notice, admitted without resuming.
+    pub async fn start_side(&self, thread_id: &str, question: &str) -> Result<(), SessionError> {
+        self.rename(thread_id, &crate::side::title(question))?;
+        let mut metadata = Metadata::new();
+        metadata.insert("notice".into(), json!(crate::side::NOTICE_KIND));
+        self.synthetic(
+            thread_id,
+            None,
+            crate::side::NOTICE.to_string(),
+            Some(crate::side::NOTICE_DESCRIPTION.to_string()),
+            Some(metadata),
+            None,
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Delete a session, its children and its `/btw` side threads (callers interrupt execution first).
     pub fn remove(&self, session_id: &str) -> Result<(), SessionError> {
         self.get(session_id)?;
-        let children: Vec<String> = self.bus.db().with(|c| {
+        let mut children: Vec<String> = self.bus.db().with(|c| {
             let mut s = c.prepare("SELECT id FROM session_v2 WHERE parent_id = ?")?;
             let r = s.query_map([session_id], |r| r.get(0))?.collect();
             r
         })?;
+        children.extend(self.bus.db().session_sides(session_id)?.into_iter().map(|side| side.id));
         for child in children {
             let _ = self.remove(&child);
         }

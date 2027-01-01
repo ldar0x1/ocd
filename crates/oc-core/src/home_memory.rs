@@ -228,7 +228,11 @@ pub fn collect(app: &App, since: i64, exclude: Option<&str>) -> String {
         .db
         .with(|c| {
             let mut s = c.prepare(
-                "SELECT id, title, directory, time_updated, metadata FROM session_v2 WHERE parent_id IS NULL ORDER BY time_updated DESC, id DESC LIMIT 100",
+                // `session.list({ parentID: null })`, which never lists a `/btw` side thread (2.7.0).
+                &format!(
+                    "SELECT id, title, directory, time_updated, metadata FROM session_v2 WHERE {} AND parent_id IS NULL ORDER BY time_updated DESC, id DESC LIMIT 100",
+                    oc_storage::session::NOT_SIDE_SQL
+                ),
             )?;
             s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect()
         })

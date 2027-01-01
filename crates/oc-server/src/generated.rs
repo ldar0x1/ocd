@@ -14571,6 +14571,21 @@ pub struct SessionForkBody {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ExperimentalSessionSideCreateBody {
+    pub question: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ExperimentalSessionSideMetadataData {
+    #[serde(rename = "mainSessionID")]
+    pub main_session_id: SessionID,
+    #[serde(default)]
+    pub agent: Option<AgentID>,
+    #[serde(default)]
+    pub model: Option<ModelRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SessionSwitchAgentBody {
     pub agent: AgentID,
 }
@@ -15930,6 +15945,29 @@ pub struct SessionForkRequest {
     pub session_id: SessionID,
     /// Request body.
     pub body: SessionForkBody,
+}
+
+/// Request for `experimental.session.side.create` (`POST /api/experimental/session/{sessionID}/side`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionSideCreateRequest {
+    /// path parameter `sessionID`.
+    pub session_id: SessionID,
+    /// Request body.
+    pub body: ExperimentalSessionSideCreateBody,
+}
+
+/// Request for `experimental.session.side.list` (`GET /api/experimental/session/{sessionID}/side`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionSideListRequest {
+    /// path parameter `sessionID`.
+    pub session_id: SessionID,
+}
+
+/// Request for `experimental.session.side.metadata` (`GET /api/experimental/session/{sessionID}/side/metadata`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionSideMetadataRequest {
+    /// path parameter `sessionID`.
+    pub session_id: SessionID,
 }
 
 /// Request for `session.switchAgent` (`POST /api/session/{sessionID}/agent`).
@@ -17419,6 +17457,12 @@ pub enum Op {
     SessionUpdate,
     /// `session.fork`
     SessionFork,
+    /// `experimental.session.side.create`
+    ExperimentalSessionSideCreate,
+    /// `experimental.session.side.list`
+    ExperimentalSessionSideList,
+    /// `experimental.session.side.metadata`
+    ExperimentalSessionSideMetadata,
     /// `session.switchAgent`
     SessionSwitchAgent,
     /// `session.switchModel`
@@ -17846,6 +17890,9 @@ pub const OPS: &[OpMeta] = &[
     OpMeta { op: Op::SessionRemove, id: "session.remove", method: "DELETE", path: "/api/session/{sessionID}", route: "/api/session/{sessionID}", scope: Scope::G, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionUpdate, id: "session.update", method: "PATCH", path: "/api/session/{sessionID}", route: "/api/session/{sessionID}", scope: Scope::S, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionFork, id: "session.fork", method: "POST", path: "/api/session/{sessionID}/fork", route: "/api/session/{sessionID}/fork", scope: Scope::S, envelope: Envelope::Data, special: false },
+    OpMeta { op: Op::ExperimentalSessionSideCreate, id: "experimental.session.side.create", method: "POST", path: "/api/experimental/session/{sessionID}/side", route: "/api/experimental/session/{sessionID}/side", scope: Scope::S, envelope: Envelope::Data, special: false },
+    OpMeta { op: Op::ExperimentalSessionSideList, id: "experimental.session.side.list", method: "GET", path: "/api/experimental/session/{sessionID}/side", route: "/api/experimental/session/{sessionID}/side", scope: Scope::G, envelope: Envelope::Data, special: false },
+    OpMeta { op: Op::ExperimentalSessionSideMetadata, id: "experimental.session.side.metadata", method: "GET", path: "/api/experimental/session/{sessionID}/side/metadata", route: "/api/experimental/session/{sessionID}/side/metadata", scope: Scope::G, envelope: Envelope::Data, special: false },
     OpMeta { op: Op::SessionSwitchAgent, id: "session.switchAgent", method: "POST", path: "/api/session/{sessionID}/agent", route: "/api/session/{sessionID}/agent", scope: Scope::S, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionSwitchModel, id: "session.switchModel", method: "POST", path: "/api/session/{sessionID}/model", route: "/api/session/{sessionID}/model", scope: Scope::S, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionMove, id: "session.move", method: "POST", path: "/api/session/{sessionID}/move", route: "/api/session/{sessionID}/move", scope: Scope::G, envelope: Envelope::NoContent, special: false },
@@ -18223,6 +18270,33 @@ pub trait Backend: Send + Sync + 'static {
     async fn session_fork(&self, ctx: &RequestContext, req: SessionForkRequest) -> Result<SessionInfo, ApiError> {
         let _ = (ctx, req);
         Err(ApiError::not_implemented("session.fork"))
+    }
+    /// `POST /api/experimental/session/{sessionID}/side` — `experimental.session.side.create`: Ask a side question.
+    ///
+    /// Fork the session's current context into a /btw side thread, titled and prompted with the question. The thread blocks edit tools (shell follows the session's rules), can hand work to the session, and is listed only with its session's side threads. Returns once the question is queued. Experimental: may change without compatibility guarantees.
+    ///
+    /// Scope `S`, envelope `Data`.
+    async fn experimental_session_side_create(&self, ctx: &RequestContext, req: ExperimentalSessionSideCreateRequest) -> Result<SessionInfo, ApiError> {
+        let _ = (ctx, req);
+        Err(ApiError::not_implemented("experimental.session.side.create"))
+    }
+    /// `GET /api/experimental/session/{sessionID}/side` — `experimental.session.side.list`: List side threads.
+    ///
+    /// List the session's /btw side threads, newest first. Experimental: may change without compatibility guarantees.
+    ///
+    /// Scope `G`, envelope `Data`.
+    async fn experimental_session_side_list(&self, ctx: &RequestContext, req: ExperimentalSessionSideListRequest) -> Result<Vec<SessionInfo>, ApiError> {
+        let _ = (ctx, req);
+        Err(ApiError::not_implemented("experimental.session.side.list"))
+    }
+    /// `GET /api/experimental/session/{sessionID}/side/metadata` — `experimental.session.side.metadata`: Get side thread metadata.
+    ///
+    /// Return the main session and current selection of a /btw thread, or null for an ordinary session or fork. Experimental: may change without compatibility guarantees.
+    ///
+    /// Scope `G`, envelope `Data`.
+    async fn experimental_session_side_metadata(&self, ctx: &RequestContext, req: ExperimentalSessionSideMetadataRequest) -> Result<Option<ExperimentalSessionSideMetadataData>, ApiError> {
+        let _ = (ctx, req);
+        Err(ApiError::not_implemented("experimental.session.side.metadata"))
     }
     /// `POST /api/session/{sessionID}/agent` — `session.switchAgent`: Switch session agent.
     ///
@@ -20071,6 +20145,28 @@ pub(crate) async fn dispatch(
                 body: call.json_body_for("session.fork")?,
             };
             let out = backend.session_fork(&call.ctx, req).await?;
+            Ok(respond::data(&out))
+        }
+        Op::ExperimentalSessionSideCreate => {
+            let req = ExperimentalSessionSideCreateRequest {
+                session_id: call.path_str("sessionID", Some("^ses"))?,
+                body: call.json_body_for("experimental.session.side.create")?,
+            };
+            let out = backend.experimental_session_side_create(&call.ctx, req).await?;
+            Ok(respond::data(&out))
+        }
+        Op::ExperimentalSessionSideList => {
+            let req = ExperimentalSessionSideListRequest {
+                session_id: call.path_str("sessionID", Some("^ses"))?,
+            };
+            let out = backend.experimental_session_side_list(&call.ctx, req).await?;
+            Ok(respond::data(&out))
+        }
+        Op::ExperimentalSessionSideMetadata => {
+            let req = ExperimentalSessionSideMetadataRequest {
+                session_id: call.path_str("sessionID", Some("^ses"))?,
+            };
+            let out = backend.experimental_session_side_metadata(&call.ctx, req).await?;
             Ok(respond::data(&out))
         }
         Op::SessionSwitchAgent => {

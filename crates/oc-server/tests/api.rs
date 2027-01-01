@@ -1131,8 +1131,19 @@ async fn catalog_etags_and_revalidation() {
 
 #[test]
 fn every_operation_is_routed_once() {
-    // 2.7.0 has 216: its three `experimental.session.side.*` operations are not ported yet.
-    assert_eq!(oc_server::OPS.len(), 213);
+    // 2.7.0 has 216, with its three `experimental.session.side.*` operations.
+    assert_eq!(oc_server::OPS.len(), 216);
+    let scope = |id: &str| oc_server::OPS.iter().find(|op| op.id == id).map(|op| (op.method, op.path, op.scope));
+    // Creating a thread runs in the session's location; listing and describing threads need none.
+    assert_eq!(
+        scope("experimental.session.side.create"),
+        Some(("POST", "/api/experimental/session/{sessionID}/side", oc_server::Scope::S))
+    );
+    assert_eq!(scope("experimental.session.side.list"), Some(("GET", "/api/experimental/session/{sessionID}/side", oc_server::Scope::G)));
+    assert_eq!(
+        scope("experimental.session.side.metadata"),
+        Some(("GET", "/api/experimental/session/{sessionID}/side/metadata", oc_server::Scope::G))
+    );
     let mut seen = std::collections::HashSet::new();
     for op in oc_server::OPS {
         assert!(seen.insert((op.method, op.path)), "{} {}", op.method, op.path);

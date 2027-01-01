@@ -98,6 +98,8 @@ pub mod subagent_depth;
 pub mod cross_session;
 pub mod session_search;
 pub mod shell_cmd;
+pub mod side;
+pub mod handoff_tool;
 pub mod skill_discovery;
 pub mod skills;
 pub mod step;

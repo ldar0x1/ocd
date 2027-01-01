@@ -20,7 +20,9 @@ pub fn list_sessions(db: &Database, q: &SessionListQuery, limit: Option<i64>) ->
         (_, SessionListOrder::Asc) => true,
         (_, SessionListOrder::Desc) => false,
     };
-    let mut cond: Vec<String> = Vec::new();
+    // A `/btw` side thread is listed only with its session (2.7.0, #69799), whatever `side_threads` says: a thread an
+    // upstream binary made on the same database is no ordinary session here either.
+    let mut cond: Vec<String> = vec![oc_storage::session::NOT_SIDE_SQL.to_string()];
     let mut args: Vec<Sql> = Vec::new();
     // `Schema.Union([Directory, Project, All])`: a directory query wins over a project query.
     if let Some(d) = &q.directory {
@@ -67,11 +69,7 @@ pub fn list_sessions(db: &Database, q: &SessionListQuery, limit: Option<i64>) ->
         args.push(Sql::Text(a.id.clone()));
     }
     let dir = if asc { "ASC" } else { "DESC" };
-    let mut sql = format!("SELECT {SESSION_COLUMNS} FROM session_v2");
-    if !cond.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&cond.join(" AND "));
-    }
+    let mut sql = format!("SELECT {SESSION_COLUMNS} FROM session_v2 WHERE {}", cond.join(" AND "));
     sql.push_str(&format!(" ORDER BY time_updated {dir}, id {dir}"));
     if let Some(l) = limit {
         sql.push_str(&format!(" LIMIT {l}"));
@@ -85,6 +83,11 @@ pub fn list_sessions(db: &Database, q: &SessionListQuery, limit: Option<i64>) ->
         rows.reverse();
     }
     Ok(rows)
+}
+
+/// `SessionStore.listSides`: the ids of a session's `/btw` side threads, newest first.
+pub fn sides(db: &Database, session: &str) -> anyhow::Result<Vec<String>> {
+    Ok(db.session_sides(session)?.into_iter().map(|side| side.id).collect())
 }
 
 /// Child session ids (`list({parentID})`, default order).

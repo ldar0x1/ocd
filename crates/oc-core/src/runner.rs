@@ -124,9 +124,13 @@ pub struct Loaded {
 /// `modelTools({model, websearch, fullCodeMode})` (`tool/model-policy.ts`, 2.4.1 #64515, 2.4.5): the built-in tools
 /// hidden for a request with `model`: `edit` and `write` for GPT-5+, which edits with `patch`, `patch` for every other
 /// model, `websearch` while web search is unavailable, and `glob` and `grep` where full Code Mode applies
-/// (programs search through shell; 2.7.0 removed `webfetch`, which was hidden there too).
-pub fn model_hidden_tools(model: Option<(&str, &str)>, websearch_disabled: bool, full_codemode: bool) -> Vec<&'static str> {
+/// (programs search through shell; 2.7.0 removed `webfetch`, which was hidden there too). 2.7.0 (#69799): `handoff`
+/// everywhere but in a `/btw` side thread (`side`), the only place it works.
+pub fn model_hidden_tools(model: Option<(&str, &str)>, websearch_disabled: bool, full_codemode: bool, side: bool) -> Vec<&'static str> {
     let mut hidden = Vec::new();
+    if !side {
+        hidden.push(crate::handoff_tool::NAME);
+    }
     if websearch_disabled {
         hidden.push("websearch");
     }
@@ -873,7 +877,9 @@ impl Engine {
         // agent that can't run `execute` keeps every tool direct and gets the flag-off policy.
         let websearch_disabled = self.websearch_disabled(&location).await;
         let policy_model = self.policy_model(&session, &agent, &location).await;
-        let mut hidden = model_hidden_tools(policy_model.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), websearch_disabled, snapshot.full);
+        // A `/btw` side thread (2.7.0, #69799): the only session that is offered `handoff`.
+        let side = self.app.sessions.is_side(&session);
+        let mut hidden = model_hidden_tools(policy_model.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), websearch_disabled, snapshot.full, side);
         // A session that may not delegate, by its permissions or the subagent depth limit, isn't offered `subagent`
         // (2.6.4, #70264).
         let delegate = !oc_tools::policy::is_action_denied("subagent", &permissions)
@@ -885,8 +891,15 @@ impl Engine {
         if session.location.workspace_id.is_some() {
             hidden.extend(["opencode_session_create", "opencode_session_prompt"]);
         }
+        // The policy hides built-in tools by name; a plugin's or MCP server's direct tool that happens to be called
+        // `handoff` is hidden with it, as upstream's name set does.
         snapshot.direct.retain(|(name, _)| !hidden.contains(&name.as_str()));
         snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
+        // `added`: the thread is offered `handoff` after the history it copied, not in the leading tool list, so
+        // its request repeats the main session's tools and system prompt.
+        if side && snapshot.direct_tool(crate::handoff_tool::NAME).is_some() {
+            snapshot.added = vec![crate::handoff_tool::NAME.to_string()];
+        }
         let skills = self.app.plugins.skills(&location, &self.app.global, &self.app.version).await;
         let (cwd, cwd_instructions) = self.session_cwd(&session, &location).await;
         let mut sources = self.sources(&session, &location, &permissions, &skills, cwd.as_ref(), cwd_instructions)?;
@@ -1051,6 +1064,11 @@ impl Engine {
                     oc_tools::tools::machine::machine_tools(self.app.machines()),
                 );
             }
+        }
+        // `opencode.tool.handoff` (2.7.0, #69799) adds `handoff` in every build; the model policy hides it outside a
+        // `/btw` side thread.
+        if self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::handoff_tool::PLUGIN_ID)) {
+            crate::plugins::insert_tools(&mut registry, crate::handoff_tool::PLUGIN_ID, vec![crate::handoff_tool::HandoffTool::new(&self.app)]);
         }
         // `opencode.tool.cross-session` adds `opencode.session.create` and `prompt`, Code Mode tools of local sessions
         // (2.6.4, #71503).
@@ -1290,7 +1308,8 @@ impl Engine {
         let policy_model = sel.policy_model.clone().unwrap_or_else(|| (resolved.model.id.clone(), resolved.model.model_id.clone()));
         let mut sel = sel;
         if sel.policy_model.is_none() {
-            let hidden = model_hidden_tools(Some((&policy_model.0, &policy_model.1)), websearch_disabled, sel.snapshot.full);
+            let side = self.app.sessions.is_side(&sel.session);
+            let hidden = model_hidden_tools(Some((&policy_model.0, &policy_model.1)), websearch_disabled, sel.snapshot.full, side);
             sel.snapshot.direct.retain(|(name, _)| !hidden.contains(&name.as_str()));
             sel.snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
         }
@@ -1517,6 +1536,31 @@ impl Engine {
         .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    /// The tools a primary request adds partway through (`SessionContext.Selection.added`, 2.7.0 #69799): a `/btw`
+    /// side thread's `handoff`. Upstream offers them in a `Message.tools({ add })` marker at the thread's own start
+    /// ([`crate::side::own_start`]), which a route that cannot change tools in place folds into the request's tools:
+    /// appended after the leading list, whatever the session hooks made of that list (they never see the added
+    /// tools). ocd sends no tool changes in place yet, so the fold is what every route gets; calls to an added tool
+    /// run like any offered one.
+    pub fn offer_added(&self, loaded: &Loaded, request: &mut LLMRequest, shaped: &mut crate::plugin_request::Shaped) {
+        if loaded.sel.snapshot.added.is_empty() {
+            return;
+        }
+        let ctx = self.definition_context(loaded);
+        for definition in loaded.sel.snapshot.added_definitions(&ctx) {
+            let name = definition.name.clone();
+            // `foldTools`: an addition replaces a same-named tool where it is, or is appended.
+            let entry = ToolEntry::Tool(request_tool(definition));
+            match request.tools.iter_mut().find(|tool| matches!(tool, ToolEntry::Tool(existing) if existing.name == name)) {
+                Some(existing) => *existing = entry,
+                None => request.tools.push(entry),
+            }
+            if let Some(renamed) = shaped.tools.as_mut() {
+                renamed.insert(name.clone(), name);
+            }
+        }
+    }
+
     fn tool_runner(self: &Arc<Self>, loaded: &Loaded, assistant: &str, renamed: Option<HashMap<String, String>>) -> Arc<dyn ToolRunner> {
         // The tools advertised in this request: a call to a known tool that was not offered (e.g. `patch`
         // for models that edit with `edit`/`write`) fails with "Tool is not available for this request"
@@ -1529,6 +1573,8 @@ impl Engine {
                 .definitions(&ctx, crate::codemode::execute_definition(&loaded.sel.snapshot))
                 .into_iter()
                 .map(|d| (d.name.clone(), d.name))
+                // `executable`: the tools the request adds partway through run besides the leading ones.
+                .chain(loaded.sel.snapshot.added.iter().map(|name| (name.clone(), name.clone())))
                 .collect()
         });
         Arc::new(self.local_tools(&loaded.sel, assistant, advertised))
@@ -1914,7 +1960,8 @@ impl Engine {
             self.precompute(&loaded, false).await.map_err(DrainError::Failed)?;
             let step_limit = loaded.sel.agent.steps.is_some_and(|s| step >= s);
             let (mut request, _) = self.request(&loaded, step_limit);
-            let shaped = self.shape_primary(&loaded, &mut request).await.map_err(DrainError::Failed)?;
+            let mut shaped = self.shape_primary(&loaded, &mut request).await.map_err(DrainError::Failed)?;
+            self.offer_added(&loaded, &mut request, &mut shaped);
             let key = loaded.sel.location.key.clone();
             // `webSocket: "session"` + `model.transport === "websocket"` (model-request.ts): the session's socket
             // carries the step when the route offers one; HTTP hooks still wrap any HTTP fallback.
@@ -2390,6 +2437,7 @@ impl Engine {
             offered: Some(Arc::default()),
             // A check has no description to leave `fetch` out of.
             fetch: true,
+            added: Vec::new(),
         };
         let host: Arc<dyn oc_tools::ToolHost> = Arc::new(crate::host::CoreHost {
             app: self.app.clone(),
@@ -3327,6 +3375,25 @@ pub(crate) fn request_cache(model: &oc_ai::catalog::ResolvedModel) -> Option<oc_
 /// tool's JSON form.
 pub(crate) fn request_tool(definition: oc_tools::ToolDefinition) -> ToolDefinition {
     ToolDefinition::new(definition.name, definition.description, definition.input_schema).with_freeform(definition.freeform)
+}
+
+#[cfg(test)]
+mod side_policy_tests {
+    use super::model_hidden_tools;
+
+    /// tool-model-policy.test.ts "offers handoff only in a /btw side thread" (2.7.0, #69799).
+    #[test]
+    fn offers_handoff_only_in_a_btw_side_thread() {
+        assert!(model_hidden_tools(None, false, false, false).contains(&"handoff"));
+        assert!(!model_hidden_tools(None, false, false, true).contains(&"handoff"));
+        // Whatever the model and the other switches.
+        for model in [None, Some(("openai/gpt-5", "gpt-5")), Some(("openai/gpt-4.1", "gpt-4.1")), Some(("mock/m1", "m1"))] {
+            for (websearch_disabled, full) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert!(model_hidden_tools(model, websearch_disabled, full, false).contains(&"handoff"));
+                assert!(!model_hidden_tools(model, websearch_disabled, full, true).contains(&"handoff"));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

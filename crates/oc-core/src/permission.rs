@@ -306,6 +306,11 @@ pub trait PermissionContext: Send + Sync {
     fn policies(&self, _session_id: &str) -> Vec<oc_config::policy::Statement> {
         Vec::new()
     }
+    /// Whether the session is a `/btw` side thread (`!!session.fork && sideParent(id) !== undefined`, 2.7.0): one is
+    /// refused edits and agents other than `explore`, whatever its rules allow.
+    fn side(&self, _session_id: &str) -> bool {
+        false
+    }
 }
 
 struct Pending {
@@ -406,6 +411,11 @@ impl Permissions {
         let resolved = resolved.or_else(|| self.resolve_aliases(input));
         let aliases = aliases_of(&resolved);
         let base = self.ctx.configured(&input.session_id, input.agent.as_deref())?;
+        // Refused when the tool runs, not hidden from the request, so a side thread keeps the main session's tools
+        // and with them its cached prompt prefix (2.7.0, #69799).
+        if crate::side::refused(&input.action, &input.resources) && self.ctx.side(&input.session_id) {
+            return Some(Hooked::new(Evaluated::Deny(base), Some(crate::side::REFUSAL.to_string())));
+        }
         if input.resources.iter().any(|r| evaluate_with(&input.action, r, &base, &aliases).effect == Effect::Deny) {
             return Some(Hooked::new(Evaluated::Deny(base), None));
         }
@@ -1005,6 +1015,8 @@ mod tests {
         rules: Mutex<Ruleset>,
         saved: Mutex<Vec<PermissionRule>>,
         policies: Mutex<Vec<oc_config::policy::Statement>>,
+        /// The session is a `/btw` side thread.
+        side: Mutex<bool>,
     }
 
     impl PermissionContext for PolicyCtx {
@@ -1022,6 +1034,55 @@ mod tests {
         fn policies(&self, _session_id: &str) -> Vec<oc_config::policy::Statement> {
             self.policies.lock().clone()
         }
+        fn side(&self, _session_id: &str) -> bool {
+            *self.side.lock()
+        }
+    }
+
+    /// permission.test.ts "refuses edits and agents other than explore in a side thread, whatever the rules allow"
+    /// (2.7.0, #69799).
+    #[tokio::test]
+    async fn refuses_edits_and_agents_other_than_explore_in_a_side_thread_whatever_the_rules_allow() {
+        let ctx = Arc::new(PolicyCtx::default());
+        *ctx.rules.lock() = vec![rule("*", "*", Effect::Allow)];
+        let permissions = Permissions::new(ctx.clone());
+        // An ordinary session is allowed all of it.
+        for (action, resource) in [("edit", "src/a.ts"), ("subagent", "general"), ("subagent", "explore"), ("shell", "git status")] {
+            assert!(permissions.assert(assertion("per_plain", action, resource, None, None)).await.is_ok(), "{action} {resource}");
+        }
+        *ctx.side.lock() = true;
+        let blocked = permissions.assert(assertion("per_edit", "edit", "src/a.ts", None, None)).await;
+        assert!(
+            matches!(&blocked, Err(PermissionError::Blocked { reason: Some(reason), .. }) if reason == crate::side::REFUSAL && reason.contains("/btw side thread")),
+            "{blocked:?}"
+        );
+        let blocked = permissions.assert(assertion("per_general", "subagent", "general", None, None)).await;
+        assert!(matches!(blocked, Err(PermissionError::Blocked { .. })), "{blocked:?}");
+        assert!(permissions.assert(assertion("per_explore", "subagent", "explore", None, None)).await.is_ok());
+        assert!(permissions.assert(assertion("per_shell", "shell", "git status", None, None)).await.is_ok());
+        // One agent that isn't `explore` among several refuses the request.
+        let mut several = assertion("per_several", "subagent", "explore", None, None);
+        several.resources.push("general".into());
+        assert!(matches!(permissions.assert(several).await, Err(PermissionError::Blocked { .. })));
+        // A saved approval and an asking rule change nothing: the refusal comes before the rules.
+        ctx.saved.lock().push(rule("edit", "*", Effect::Allow));
+        *ctx.rules.lock() = vec![rule("edit", "*", Effect::Ask)];
+        assert!(matches!(permissions.assert(assertion("per_saved", "edit", "src/a.ts", None, None)).await, Err(PermissionError::Blocked { .. })));
+        assert!(permissions.list().is_empty(), "nothing was asked");
+    }
+
+    /// permission.test.ts (2.7.0, #69799): `handoff` is granted only through an allow that names it, like
+    /// `artifact_publish`.
+    #[test]
+    fn grants_handoff_only_through_an_allow_that_names_it() {
+        assert_eq!(EXPLICIT_ACTIONS, ["artifact_publish", "handoff"]);
+        let all = rule("*", "*", Effect::Allow);
+        let handoff = |rules: Vec<PermissionRule>| evaluate("handoff", "*", &rules).effect;
+        assert_eq!(handoff(vec![all.clone()]), Effect::Ask);
+        assert_eq!(handoff(vec![all.clone(), rule("handoff", "*", Effect::Allow)]), Effect::Allow);
+        assert_eq!(handoff(vec![rule("handoff", "*", Effect::Allow), rule("*", "*", Effect::Deny)]), Effect::Deny);
+        assert_eq!(handoff(vec![all, rule("hand*", "*", Effect::Allow)]), Effect::Ask);
+        assert!(oc_tools::policy::scoped_rules(&[rule("*", "*", Effect::Allow)], "handoff").is_empty());
     }
 
     fn rule(action: &str, resource: &str, effect: Effect) -> PermissionRule {

@@ -26,13 +26,6 @@ from parity.registry import scenario
 METHODS = ("get", "put", "post", "delete", "patch")
 MIGRATION = "20261228052453_tool_state"
 
-# MASK (S27): 2.7.0's three side-thread operations, which ocd gets with their implementation. S27 empties this.
-PENDING_OPERATIONS = {
-    "experimental.session.side.create",
-    "experimental.session.side.list",
-    "experimental.session.side.metadata",
-}
-
 # MASK: the five flags 2.7.0 graduates. ocd keeps each as a flag (in the registry, the config schema and the
 # OpenAPI document) until the batch that makes its behaviour unconditional removes it, and its entry here:
 PENDING_FLAGS = {
@@ -98,8 +91,8 @@ def _flags(ctx, label, directory=None):
 
 @scenario("foundation270")
 def foundation270_openapi(ctx):
-    """/openapi.json: every operation with its method and path (2.7.0 has 216: no `experimental.location.scratch`;
-    the three `experimental.session.side.*` are masked until S27), the `types` of `GET /api/event` (unchanged), the
+    """/openapi.json: every operation with its method and path (2.7.0 has 216: no `experimental.location.scratch`,
+    and the three `experimental.session.side.*`), the `types` of `GET /api/event` (unchanged), the
     `experimental` config keys in order with their descriptions, from every object schema with `all_flags`
     (`tool_updates` after `model_speeds`, `side_threads` last, no `no_project`; the five graduating flags masked), and
     the schemas 2.7.0 changes: `Model.ToolUpdate` wherever `supportsToolUpdates` names it, the voice token's
@@ -109,7 +102,7 @@ def foundation270_openapi(ctx):
     ctx.start()
     status, _, doc = ctx.server.request("GET", "/openapi.json")
     ops = sorted(f"{m.upper()} {p} {o['operationId']}" for p, item in doc["paths"].items()
-                 for m, o in item.items() if m in METHODS and o["operationId"] not in PENDING_OPERATIONS)
+                 for m, o in item.items() if m in METHODS)
     ctx.rec("openapi", {"status": status, "operations": len(ops)})
     ctx.rec("openapi.operations", ops)
     ctx.rec("openapi.scratch", [p for p in doc["paths"] if "scratch" in p])

@@ -116,7 +116,7 @@ ERROR_STATUS = {
 
 # Scope per operation (spec 06 §1.1 / §7). Operations with a `location` query parameter are L.
 SCOPE_S = {
-    "session.update", "session.fork", "session.switchAgent", "session.switchModel",
+    "session.update", "session.fork", "experimental.session.side.create", "session.switchAgent", "session.switchModel",
     "session.prompt", "session.command", "experimental.session.skill", "session.synthetic",
     "session.shell", "session.compact", "experimental.session.wait", "session.revert.stage",
     "session.revert.clear", "session.revert.commit",
@@ -187,11 +187,14 @@ DOUBLE_OPTION = {
 PRESENT_NULL = {("Automation.UpdatePayload", "state")}
 
 # Optional properties upstream's encoder writes as `null` when there is no value: a blob page's `cursor.previous` and
-# `cursor.next` (2.4.5) on an empty page, and a session asset list's `counts` when none were asked for (2.6.4).
+# `cursor.next` (2.4.5) on an empty page, a session asset list's `counts` when none were asked for (2.6.4), and a
+# side thread's `agent` and `model` when the thread has selected none (2.7.0).
 ALWAYS_NULL = {
     ("BlobListResponseCursor", "previous"),
     ("BlobListResponseCursor", "next"),
     ("SessionAsset.ListResponse", "counts"),
+    ("ExperimentalSessionSideMetadataData", "agent"),
+    ("ExperimentalSessionSideMetadataData", "model"),
 }
 
 # Numeric / boolean query parameters (OpenAPI shows them as strings; upstream decodes

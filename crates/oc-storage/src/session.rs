@@ -71,6 +71,46 @@ pub fn write_stored_metadata(
     (!next.is_empty()).then_some(next)
 }
 
+/// Where 2.7.0 marks a `/btw` side thread (`SessionSide`, #69799): inside `session_v2.metadata`, so it needs no
+/// migration. `Session.Info.metadata` never shows it, and a metadata update keeps it.
+pub const SIDE_METADATA_KEY: &str = "$opencode_experimental_side";
+
+/// `SessionSide.METADATA_PATH`: the key's JSON path.
+pub const SIDE_METADATA_PATH: &str = "$.\"$opencode_experimental_side\"";
+
+/// `SessionStore.list`'s first condition: a row that is no side thread. Only forks can be side threads, so the
+/// metadata JSON is inspected last. The session list applies it whatever `side_threads` says, so threads another
+/// binary made on the same database never show as ordinary sessions.
+/// (A metadata column that is not JSON, which upstream never writes, reads as no mark instead of failing the list.)
+pub const NOT_SIDE_SQL: &str = "(fork_session_id IS NULL OR metadata IS NULL OR NOT json_valid(metadata) \
+     OR json_type(metadata, '$.\"$opencode_experimental_side\"') IS NOT 'true')";
+
+/// A row marked as a side thread (`json_type(metadata, path) = 'true'`).
+pub const IS_SIDE_SQL: &str =
+    "(metadata IS NOT NULL AND json_valid(metadata) AND json_type(metadata, '$.\"$opencode_experimental_side\"') = 'true')";
+
+/// `SessionSide.readStored`: whether the metadata marks a side thread (only a stored `true` does), and the metadata
+/// without the key (`None` once nothing else is left).
+pub fn read_stored_side(metadata: Option<serde_json::Map<String, Value>>) -> (bool, Option<serde_json::Map<String, Value>>) {
+    let Some(mut metadata) = metadata else { return (false, None) };
+    let Some(stored) = metadata.shift_remove(SIDE_METADATA_KEY) else { return (false, Some(metadata)) };
+    (stored == Value::Bool(true), (!metadata.is_empty()).then_some(metadata))
+}
+
+/// `SessionSide.writeStored`: `metadata` with the mark when `side`, without the key otherwise; `None` (SQL `NULL`)
+/// when that leaves nothing. Metadata that never had the key is kept as it is when `side` is off.
+pub fn write_stored_side(metadata: Option<&serde_json::Map<String, Value>>, side: bool) -> Option<serde_json::Map<String, Value>> {
+    if !side && !metadata.is_some_and(|m| m.contains_key(SIDE_METADATA_KEY)) {
+        return metadata.cloned();
+    }
+    let mut next: serde_json::Map<String, Value> =
+        metadata.into_iter().flatten().filter(|(k, _)| *k != SIDE_METADATA_KEY).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if side {
+        next.insert(SIDE_METADATA_KEY.into(), Value::Bool(true));
+    }
+    (!next.is_empty()).then_some(next)
+}
+
 /// Decode a persisted revert, accepting the v1 shape (`files[].path` → `file`).
 fn decode_revert(raw: Option<String>) -> Option<Revert> {
     let mut v: Value = serde_json::from_str(&raw?).ok()?;
@@ -134,7 +174,7 @@ pub fn session_from_row(r: &Row) -> rusqlite::Result<SessionInfo> {
         title: r.get(2)?,
         location: LocationRef { directory: r.get(14)?, workspace_id: workspace.filter(|w| !w.is_empty()) },
         subpath: path.filter(|p| !p.is_empty()),
-        metadata: read_stored_metadata(json(r.get(17)?)).1,
+        metadata: read_stored_side(read_stored_metadata(json(r.get(17)?)).1).1,
         permissions: json(r.get(18)?),
         revert: decode_revert(r.get(19)?),
     })
@@ -146,6 +186,24 @@ impl Database {
             c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM session_v2 WHERE id = ?"), [id], session_from_row)
                 .optional()
         })
+    }
+
+    /// `SessionStore.listSides`: the session's `/btw` side threads, newest first.
+    pub fn session_sides(&self, id: &str) -> anyhow::Result<Vec<SessionInfo>> {
+        self.with(|c| {
+            let mut s = c.prepare(&format!(
+                "SELECT {SESSION_COLUMNS} FROM session_v2 WHERE fork_session_id = ? AND {IS_SIDE_SQL} ORDER BY time_updated DESC, id DESC"
+            ))?;
+            s.query_map([id], session_from_row)?.collect()
+        })
+    }
+
+    /// `SessionStore.sideParent`: the session a side thread was opened beside; `None` for any other session.
+    pub fn session_side_parent(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let parent: Option<Option<String>> = self.with(|c| {
+            c.query_row(&format!("SELECT fork_session_id FROM session_v2 WHERE id = ? AND {IS_SIDE_SQL}"), [id], |r| r.get(0)).optional()
+        })?;
+        Ok(parent.flatten())
     }
 
     /// `SessionCwdStore.read`: the working directory `machines` stored for a session (an `Environment.Place`).

@@ -17,8 +17,8 @@ pub fn is_universal_pattern(pattern: &str) -> bool {
 
 /// `explicitActions` (2.4.6, #66227): actions only an allow rule naming them grants, such as one saved by "Allow
 /// always". A blanket allow, like `"permission": "allow"`, asks for them instead; a deny or ask by any pattern still
-/// applies.
-pub const EXPLICIT_ACTIONS: [&str; 1] = ["artifact_publish"];
+/// applies. 2.7.0 (#69799) adds `handoff`, a `/btw` side thread's message to the main session.
+pub const EXPLICIT_ACTIONS: [&str; 2] = ["artifact_publish", "handoff"];
 
 /// `matchesAction`: whether `rule` applies to `action`. An allow whose action is a pattern other than the action itself
 /// never grants an explicit action.

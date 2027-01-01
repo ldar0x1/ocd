@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 115] = [
+pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -125,6 +125,8 @@ pub const BUILTIN_PLUGINS: [&str; 115] = [
     "opencode.tools.mcp-events",
     "opencode.tools.mcp-resources",
     "opencode.tool.question",
+    // 2.7.0: `handoff`, which only a `/btw` side thread is offered.
+    "opencode.tool.handoff",
     "opencode.tool.read",
     "opencode.tool.artifact",
     // 2.3.1: replaces `opencode.tool.schedule`; its tools and `/automation` need automations enabled (top-level `automations`, 2.4.1).
@@ -178,7 +180,7 @@ pub const BUILTIN_PLUGINS: [&str; 115] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 93;
+const POST_START: usize = 94;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -287,6 +289,7 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
         oc_tools::tools::classify::NAME => oc_tools::tools::classify::PLUGIN_ID,
         "list_mcp_resources" | "read_mcp_resource" => "opencode.tools.mcp-resources",
         "question" => "opencode.tool.question",
+        crate::handoff_tool::NAME => crate::handoff_tool::PLUGIN_ID,
         "read" => "opencode.tool.read",
         "shell" => "opencode.tool.shell",
         "skill" => "opencode.tool.skill",

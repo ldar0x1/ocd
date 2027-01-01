@@ -201,6 +201,7 @@ impl Registry {
             subagent: false,
             offered: None,
             fetch: !wholly_disabled("webfetch", rules),
+            added: Vec::new(),
         }
     }
 }
@@ -249,15 +250,22 @@ pub struct Snapshot {
     /// Whether `execute`'s description offers HTTP `fetch` (2.7.0, #75741): false when the rules deny every
     /// `webfetch`, where a program's `fetch` could only be refused.
     pub fetch: bool,
+    /// `SessionContext.Selection.added` (2.7.0, #69799): direct tools offered partway through the conversation,
+    /// after the history a `/btw` side thread copied, instead of in the leading tool list, so the thread keeps the
+    /// main session's cached prompt prefix. [`Snapshot::definitions`] leaves them out (so do the system prompt, the
+    /// session hooks and the estimates built from it); they still run through the snapshot.
+    pub added: Vec<String>,
 }
 
 impl Snapshot {
     /// Definitions for the request: direct tools (sorted), after session hooks remove/describe
-    /// them, then the CodeMode `execute` definition (supplied by core/codemode) last.
+    /// them, then the CodeMode `execute` definition (supplied by core/codemode) last. Tools in [`Snapshot::added`]
+    /// are not among them.
     pub fn definitions(&self, ctx: &DefinitionContext, execute: Option<ToolDefinition>) -> Vec<ToolDefinition> {
         let mut out: Vec<ToolDefinition> = self
             .direct
             .iter()
+            .filter(|(name, _)| !self.added.contains(name))
             .filter(|(_, tool)| tool.advertised(ctx))
             .map(|(name, tool)| {
                 let mut definition = tool.definition(ctx);
@@ -271,6 +279,19 @@ impl Snapshot {
             }
         }
         out
+    }
+
+    /// The definitions of the tools in [`Snapshot::added`], as registered (no session hook shapes them).
+    pub fn added_definitions(&self, ctx: &DefinitionContext) -> Vec<ToolDefinition> {
+        self.direct
+            .iter()
+            .filter(|(name, _)| self.added.contains(name))
+            .map(|(name, tool)| {
+                let mut definition = tool.definition(ctx);
+                definition.name = name.clone();
+                definition
+            })
+            .collect()
     }
 
     /// Registered (pre-hook) definitions.

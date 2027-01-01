@@ -213,7 +213,9 @@ impl Engine {
             }
             self.app.jobs.cancel_session(id);
             self.app.model_transport.close(id);
-            let children = store::children(&self.app.db, id).map_err(defect)?;
+            // Its `/btw` side threads go with it (2.7.0, #69799).
+            let mut children = store::children(&self.app.db, id).map_err(defect)?;
+            children.extend(store::sides(&self.app.db, id).map_err(defect)?);
             self.app.environments.lock().remove(id);
             let location = self.session(id)?.location;
             self.app.bus.commit_one(SessionEvent::Deleted { session_id: id.into() }).map_err(|e| defect_chain(e))?;
@@ -262,6 +264,12 @@ impl Engine {
 
     /// `Session.fork`.
     pub fn fork_session(&self, id: &str, before: Option<String>) -> Result<api::SessionInfo, ApiError> {
+        self.fork_session_with(id, before, false)
+    }
+
+    /// `Session.fork(input, side)`: a side fork (2.7.0, #69799) says so in `session.forked`'s publish metadata and
+    /// is published from the request's location, as the route that makes one runs inside the session's.
+    fn fork_session_with(&self, id: &str, before: Option<String>, side: bool) -> Result<api::SessionInfo, ApiError> {
         let parent = self.session(id)?;
         let db = &self.app.db;
         let boundary: Option<String> = db
@@ -294,22 +302,72 @@ impl Engine {
             .into_iter()
             .map(|(key, value, removed)| InstructionEntryValue { key, value, removed })
             .collect();
+        let event = SessionEvent::Forked {
+            session_id: new_id.clone(),
+            parent_id: parent.id.clone(),
+            boundary: ForkBoundary {
+                kind: if before.is_some() { ForkBoundaryType::Before } else { ForkBoundaryType::Through },
+                message_id: boundary,
+            },
+            instructions,
+            instruction_entries: Some(entries),
+        };
+        let commit = || {
+            let event = oc_core::bus::Durable1 { event, metadata: oc_core::session::side_publish_metadata(side), id: None };
+            self.app.bus.commit(vec![event])
+        };
         // The fork route runs outside any location since 2.2, so `session.forked` carries none.
-        unlocated(|| {
-            self.app.bus.commit_one(SessionEvent::Forked {
-                session_id: new_id.clone(),
-                parent_id: parent.id.clone(),
-                boundary: ForkBoundary {
-                    kind: if before.is_some() { ForkBoundaryType::Before } else { ForkBoundaryType::Through },
-                    message_id: boundary,
-                },
-                instructions,
-                instruction_entries: Some(entries),
-            })
-        })
-        .map_err(|e| defect_chain(e))?;
+        if side { commit() } else { unlocated(commit) }.map_err(|e| defect_chain(e))?;
         let s = self.session(&new_id).map_err(|_| defect("forked session missing"))?;
         self.session_api(&s)
+    }
+
+    /// `Session.createSide` (2.7.0, #69799): forks the session's current context into a `/btw` side thread titled
+    /// and prompted with `question`. The thread reads the side-thread notice instead of the fork hooks' (no fork
+    /// notice, no `session.fork` plugin hook); the question is an ordinary prompt of the thread, so its prompt hooks
+    /// run. Returns once the question is queued. Works whatever `side_threads` says, as in 2.7.0.
+    pub async fn create_side(&self, id: &str, question: &str) -> Result<api::SessionInfo, ApiError> {
+        let parent = self.session(id)?;
+        // `mediaBlob(parent)`, as for any fork.
+        if !self.app.bus.media_blob_known(&parent.location.directory) {
+            let _ = self.locations.get(&parent.location.directory).await;
+        }
+        // A failure that is not a missing session is the caller's to fix: a 400 with the failure's message.
+        let invalid = |e: SessionError| match e {
+            SessionError::NotFound(_) => session_error(e),
+            other => ApiError::invalid_request(other.to_string()),
+        };
+        let thread = self.fork_session_with(id, None, true)?;
+        self.app.sessions.start_side(&thread.id, question).await.map_err(invalid)?;
+        let body = api::SessionPromptBody { text: question.to_string(), ..Default::default() };
+        self.prompt(&thread.id, body).await.map_err(|e| match &e {
+            ApiError::Typed { body, .. } if e.tag() != Some("SessionNotFoundError") => {
+                ApiError::invalid_request(body.get("message").and_then(Value::as_str).unwrap_or_default())
+            }
+            _ => e,
+        })?;
+        let thread = self.session(&thread.id)?;
+        self.session_api(&thread)
+    }
+
+    /// `Session.listSides`: the session's `/btw` side threads, newest first.
+    pub fn list_sides(&self, id: &str) -> Result<Vec<api::SessionInfo>, ApiError> {
+        self.session(id)?;
+        let sides = self.app.db.session_sides(id).map_err(defect)?;
+        sides.iter().map(|side| self.session_api(side)).collect()
+    }
+
+    /// `experimental.session.side.metadata`: the main session and current selection of a `/btw` thread, or `None`
+    /// for an ordinary session or fork.
+    pub fn side_metadata(&self, id: &str) -> Result<Option<api::ExperimentalSessionSideMetadataData>, ApiError> {
+        let info = self.session(id)?;
+        let main = if info.fork.is_some() { self.app.db.session_side_parent(id).map_err(defect)? } else { None };
+        let Some(main) = main else { return Ok(None) };
+        Ok(Some(api::ExperimentalSessionSideMetadataData {
+            main_session_id: main,
+            agent: info.agent.clone(),
+            model: info.model.clone().map(conv).transpose()?,
+        }))
     }
 
     /// The `fork` session hook, run in the fork's location once its plugins are active (2.3.0, #63235): the built-in
@@ -679,8 +737,9 @@ impl Engine {
         // An admitted move rang the doorbell; a direct move rings nothing, so the session only drains work that already
         // rang it (an idle move must not promote a parked notice into a new turn).
         self.poke(id);
-        // Its subagents in the same workspace move with it (2.4.3, #66215); one that can't is left where it is.
-        let children: Vec<(String, Option<String>)> = self
+        // Its subagents in the same workspace move with it (2.4.3, #66215); one that can't is left where it is. So do
+        // its `/btw` side threads in the same directory (2.7.0, #69799).
+        let mut children: Vec<(String, Option<String>)> = self
             .app
             .db
             .with(|c| {
@@ -691,6 +750,15 @@ impl Engine {
                 rows
             })
             .map_err(defect)?;
+        children.extend(
+            self.app
+                .db
+                .session_sides(id)
+                .map_err(defect)?
+                .into_iter()
+                .filter(|side| side.location.directory == session.location.directory)
+                .map(|side| (side.id, side.location.workspace_id)),
+        );
         for (child, workspace) in children {
             if workspace != session.location.workspace_id {
                 continue;

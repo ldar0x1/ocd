@@ -211,7 +211,8 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                     title,
                     agent,
                     json_opt(model),
-                    json_opt(&crate::session::write_stored_metadata(metadata.as_ref(), None)),
+                    // Neither the experimental cwd nor the side-thread mark can be set through `session.created`.
+                    json_opt(&crate::session::write_stored_side(crate::session::write_stored_metadata(metadata.as_ref(), None).as_ref(), false)),
                     json_opt(permissions),
                     version,
                     created as i64,
@@ -250,14 +251,16 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             c.execute("UPDATE session_v2 SET title = ?, time_updated = ? WHERE id = ?", params![title, created as i64, session_id])?;
         }
         E::MetadataUpdated { session_id, metadata } => {
-            // 2.4.3: the experimental session cwd lives in the metadata column and survives an update.
+            // 2.4.3: the experimental session cwd lives in the metadata column and survives an update. So does 2.7.0's
+            // side-thread mark, which an update can neither set nor clear.
             let existing: Option<String> = c
                 .query_row("SELECT metadata FROM session_v2 WHERE id = ?", [session_id], |r| r.get(0))
                 .optional()?
                 .flatten();
-            let existing = existing.and_then(|s| serde_json::from_str(&s).ok());
+            let existing: Option<Metadata> = existing.and_then(|s| serde_json::from_str(&s).ok());
+            let side = crate::session::read_stored_side(existing.clone()).0;
             let cwd = crate::session::read_stored_metadata(existing).0;
-            let next = crate::session::write_stored_metadata(Some(metadata), cwd.as_ref());
+            let next = crate::session::write_stored_side(crate::session::write_stored_metadata(Some(metadata), cwd.as_ref()).as_ref(), side);
             c.execute(
                 "UPDATE session_v2 SET metadata = ?, time_updated = ? WHERE id = ?",
                 params![json_opt(&next), created as i64, session_id],
@@ -549,6 +552,9 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
     let SessionEvent::Forked { session_id, parent_id, boundary, instructions, instruction_entries } = e.event else {
         unreachable!()
     };
+    // A `/btw` side thread (2.7.0, #69799). Kept in the publish metadata while `side_threads` is experimental, so
+    // `session.forked`'s schema stays unchanged.
+    let side = e.metadata.and_then(|m| m.get("sideThread")) == Some(&Value::Bool(true));
     #[allow(clippy::type_complexity)]
     let parent: Option<(String, Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String)> = c
         .query_row(
@@ -581,6 +587,15 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
             |r| r.get(0),
         )
         .optional()?;
+    // `SessionSide.writeStored(parent.metadata, side)`: a side fork carries the mark, and a fork of a side thread is
+    // an ordinary session again. Metadata without the key is copied as stored.
+    let metadata = match parent.7.as_deref().map(serde_json::from_str::<Metadata>) {
+        Some(Ok(stored)) if side || stored.contains_key(crate::session::SIDE_METADATA_KEY) => {
+            json_opt(&crate::session::write_stored_side(Some(&stored), side))
+        }
+        Some(Err(_)) | None if side => json_opt(&crate::session::write_stored_side(None, true)),
+        _ => parent.7.clone(),
+    };
     let n = c.execute(
         "INSERT INTO session_v2 (id, parent_id, fork_session_id, fork_boundary, project_id, workspace_id, slug, directory, path, title, agent, model, metadata, permission, version, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, time_created, time_updated) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?) ON CONFLICT DO NOTHING",
         params![
@@ -595,7 +610,7 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
             fork_title(parent.4),
             parent.5,
             parent.6,
-            parent.7,
+            metadata,
             parent.8,
             parent.9,
             e.created as i64,
@@ -622,15 +637,17 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
     }
     if let Some(copied) = copied {
         let prefix = message_from_event(e.id);
+        // A side thread copies only what the model reads now; older rows stay on the parent.
+        let start = if side { read_start(c, parent_id, copied)? } else { None }.unwrap_or(i64::MIN);
         c.execute(
             "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
              SELECT ?1 || '_' || seq, ?2, type, seq, time_created, time_updated, data FROM session_message
-             WHERE session_id = ?3 AND seq <= ?4
+             WHERE session_id = ?3 AND seq <= ?4 AND seq >= ?5
                AND (type != 'assistant' OR json_extract(data, '$.time.completed') IS NOT NULL)
                AND (type != 'shell' OR json_extract(data, '$.status') != 'running')
                AND (type != 'compaction' OR json_extract(data, '$.status') != 'running')
              ORDER BY seq",
-            params![prefix, session_id, parent_id, copied],
+            params![prefix, session_id, parent_id, copied, start],
         )?;
         fork_strip_lists(c, session_id)?;
         fork_keep_ids(c, session_id, parent_id, &prefix)?;
@@ -638,7 +655,7 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
             fork_externalize(c, session_id)?;
         }
         fork_record_refs(c, session_id)?;
-        fork_parts(c, session_id, parent_id, &prefix, copied, e.media)?;
+        fork_parts(c, session_id, parent_id, &prefix, start, copied, e.media)?;
         reserve_seq(c, session_id, copied)?;
     }
     // `CodeModeRepl.fork` (2.4.6): the fork shares the parent's REPL state when its latest cell was copied.
@@ -665,21 +682,45 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
     Ok(())
 }
 
+/// `SessionHistory.readStart` (2.7.0): the first row a history read up to `through` can need: the latest completed
+/// summary compaction (one without a native window; rows written before v2.1 hold the window in `providerContext`),
+/// or the first message it keeps by reference when that comes earlier. `None` when no summary bounds the history, so
+/// every row is needed.
+pub fn read_start(c: &Connection, session: &str, through: i64) -> rusqlite::Result<Option<i64>> {
+    let compaction: Option<(i64, Option<String>)> = c
+        .query_row(
+            "SELECT seq, CASE WHEN json_type(data, '$.metadata.keepID') = 'text' THEN json_extract(data, '$.metadata.keepID') END
+             FROM session_message
+             WHERE session_id = ?1 AND type = 'compaction' AND json_extract(data, '$.status') = 'completed' AND seq < ?2
+               AND coalesce(json_extract(data, '$.native.messages'), json_extract(data, '$.providerContext')) IS NULL
+             ORDER BY seq DESC LIMIT 1",
+            params![session, through + 1],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((seq, keep)) = compaction else { return Ok(None) };
+    // `Schema.is(SessionMessage.ID)`: anything else is not a message reference.
+    let Some(keep) = keep.filter(|k| k.starts_with("msg_")) else { return Ok(Some(seq)) };
+    let kept: Option<i64> =
+        c.query_row("SELECT seq FROM session_message WHERE session_id = ? AND id = ?", params![session, keep], |r| r.get(0)).optional()?;
+    Ok(Some(seq.min(kept.unwrap_or(seq))))
+}
+
 /// The parent's `session_part` rows of every copied assistant message are copied as part rows of the forked
 /// message (same ordinal, type, call ID and times), their inline media moved to `blob` where the fork stores
 /// media, and the refs they name recorded for the forked message (2.2.7; the envelopes stay empty).
-fn fork_parts(c: &Connection, session: &str, parent: &str, prefix: &str, copied: i64, media: bool) -> anyhow::Result<()> {
+fn fork_parts(c: &Connection, session: &str, parent: &str, prefix: &str, start: i64, copied: i64, media: bool) -> anyhow::Result<()> {
     #[allow(clippy::type_complexity)]
     let parts: Vec<(i64, i64, String, Option<String>, i64, i64, String)> = {
         let mut s = c.prepare(
             "SELECT m.seq, p.ordinal, p.type, p.call_id, p.time_created, p.time_updated, p.data
              FROM session_part AS p JOIN session_message AS m ON m.id = p.message_id AND m.session_id = p.session_id
-             WHERE p.session_id = ?1 AND m.seq <= ?2 AND m.type = 'assistant'
+             WHERE p.session_id = ?1 AND m.seq <= ?2 AND m.seq >= ?3 AND m.type = 'assistant'
                AND json_extract(m.data, '$.time.completed') IS NOT NULL
              ORDER BY p.message_id ASC, p.ordinal ASC",
         )?;
         let rows = s
-            .query_map(params![parent, copied], |r| {
+            .query_map(params![parent, copied, start], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
             })?
             .collect::<rusqlite::Result<_>>()?;

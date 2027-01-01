@@ -243,6 +243,29 @@ impl Backend for Engine {
         Ok(forked)
     }
 
+    /// `POST /api/experimental/session/{sessionID}/side` (2.7.0): served whatever `side_threads` says.
+    async fn experimental_session_side_create(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalSessionSideCreateRequest,
+    ) -> Result<SessionInfo, ApiError> {
+        // `sessionLocationMiddleware`: the route runs in the session's location, which must still exist.
+        self.session_scope(&req.session_id).await?;
+        self.create_side(&req.session_id, &req.body.question).await
+    }
+
+    async fn experimental_session_side_list(&self, _ctx: &RequestContext, req: ExperimentalSessionSideListRequest) -> Result<Vec<SessionInfo>, ApiError> {
+        self.list_sides(&req.session_id)
+    }
+
+    async fn experimental_session_side_metadata(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalSessionSideMetadataRequest,
+    ) -> Result<Option<ExperimentalSessionSideMetadataData>, ApiError> {
+        self.side_metadata(&req.session_id)
+    }
+
     async fn session_switch_agent(&self, _ctx: &RequestContext, req: SessionSwitchAgentRequest) -> Result<(), ApiError> {
         self.session(&req.session_id)?;
         // `session.switchAgent` and `session.switchModel` run outside any location since 2.2.
