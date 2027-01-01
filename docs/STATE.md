@@ -97,6 +97,39 @@ and `docs/PORTING.md`; tell it to continue from the existing code in its crate.
 - Output limit formula, media rules, history lowering: spec 03 §2.8.6–2.8.7.
 
 ## Session log
+- 2026-12-30: SERVE RSS RETENTION (open issue; measured on the user's 11 GiB ARM64 host, ocd v0.6.5+f443ae4):
+  the persistent `serve --service` retains transient allocation peaks indefinitely. Bare idle serve is 30 MiB
+  (matches the README), but the first location build peaks ~375 MiB VmHWM and settles ~185 MiB retained even with
+  empty config/data and an empty directory; in real use (1.2 GB session DB, 1213 sessions, plugins + MCP registered
+  per location, two locations built) VmHWM reached 1.23 GiB (v0.6.3) and 1.36 GiB (v0.6.5 after a service restart),
+  with RSS 466-945 MiB depending on swap pressure. `smaps_rollup` shows the retained memory is almost all anonymous
+  heap (Pss_Anon ~851 MiB vs Pss_File ~30 MiB at sample time): glibc per-thread arenas (15-16 threads) keep freed
+  blocks, and the only trim today runs after catalog builds (`oc-core/src/models.rs`, `malloc_trim`; the 2026-10-13
+  fix that took the clean-sandbox idle service from 1.8 GB to ~180 MB). Bursty parallel allocations between trims
+  (catalog normalization, per-location tool/MCP registries, session and message loads) re-inflate the arenas, and
+  the by-design persistent service never exits to reset them. Candidate fixes: periodic/idle `malloc_trim(0)` (after
+  location build settles, plus a timer), `mallopt(M_ARENA_MAX, 2)` at startup, or a mimalloc global allocator; plus a
+  sandbox regression check reporting settled RSS and VmHWM after a location build and one mocked run, not just idle
+  RSS. The README's 35 MB idle / 237 MB peak figures are clean-sandbox numbers; real hosts sit far above them mainly
+  because of this retention plus per-location duplication. Follow-up the same day (`GET /api/debug/location`):
+  the live serve held exactly two locations (`/home/_sohan/projects/ocd` and `/home/_sohan/.config/opencode`):
+  the TUI syncs full catalogs for its launch directory and for the viewed session's directory (`location_dir`),
+  each distinct directory builds a full Location on first use (all plugins loaded, all MCP servers spawned
+  eagerly at build, before any prompt), and loaded locations are never evicted (eviction exists only as the
+  manual `debug.location.evict` and config-change invalidation; the TUI never calls it), so every directory
+  touched during a service lifetime accumulates a permanent plugin+MCP set. Fixes to consider: share MCP
+  connections across locations with identical server config, defer MCP/plugin activation until a location's
+  first session step, and TTL/LRU location eviction in `Locations`. Same-day check: moving the session back to
+  the TUI's launch directory and restarting was not enough (the still-running TUI re-syncs locations for its
+  restored tabs/sessions at connect, rebuilding both within ~1 s), but manually evicting the unused location
+  (`DELETE /api/debug/location?location[directory]=...`) stuck (no rebuild while unviewed) and killed its MCP
+  pair (~270 MiB); serve/bun RSS fell only partially, per the retention above. MCP pooling note (same day):
+  `pool: true` sharing is implemented and tested (`oc-mcp` pool + `tests/pool.rs`; the oc-config schema comment
+  saying ocd connects per location is stale), propagated by the serde round-trip in `oc-core::mcp::sections`;
+  for local servers the pool key includes the resolved spawn cwd, so sharing also needs an explicit common
+  `cwd`, and a server that refuses the pooled handshake falls back to a private connection. Truly lazy MCP
+  (spawn on first call) is not a config option today; the pieces exist (saved tool listings served while down,
+  connect/disconnect API, call waits on startup) but `connected()` does not auto-start a stopped entry.
 - 2026-11-20: OPT-IN FULL CODE MODE, CORE (`experimental.full_codemode`, 2.3.1 #64281/#64284/#64335/#64343/#64364/
   #64368/#64372/#64386/#64475/#64476/#64497): `oc_tools::tools::code_mode` (the Code Mode registrations of shell, read,
   edit, write, patch and websearch; shell without `background` and with a 10-minute default; read's attachment
