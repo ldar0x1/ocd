@@ -334,3 +334,72 @@ Batch entries are added here as they merge.
     - Not done, not in P2 to P6: `webSearches` in Anthropic usage (library cost only, the review's "No action"), and the review's open question 3 (the local file error text names `Media.file(path)`, 2.7.0 says `ai.media.file(path)`).
     - `docs/UPGRADE-2.7.0.md` on main lost its plan: the commit "Record S12" replaced the whole file with S12's entry (18 lines added, 211 removed). This batch worked from the S0 version (`git show 5d2d3e2:docs/UPGRADE-2.7.0.md`) and did not touch the file.
 - **S7** (done): permissions, session tools and process environment (tools T7, T8, T9; server C11; tui-cli C8, C9). **Path rules (T8, C11, #75588):** a `read` or `edit` rule, and a `tool.use`, `experimental.tool.auto` or `experimental.permission.save` policy statement, that names an absolute path now matches a file asked for by its path relative to the project. The request keeps the relative resource; the absolute form is an alias used only for matching (configured, saved and unattended rules, the three policy actions; save patterns are matched as written). File tools pass the exact alias of each target (`file_access::aliases`: read, edit, write, patch, the machine tools, image and video generation, artifacts, `Bun` file globals, `worktree_create`/`worktree_remove`); other callers get the resource resolved against the request's directory (a session's working directory, a plugin's location) or the session's location (`PermissionContext::location`, `permission::path_alias`), with nothing resolved for `*`, a URI, an absolute or drive-relative path or, with `machines` on, another environment's path; `skill://` reads and automation code patterns are matched as written. The path rules are data (`windows`, `cross_environment`), so upstream's POSIX, workspace-sandbox and Windows cases all run on every platform. **Replies (T9, #75987):** ocd already settled a request once (it leaves the pending set and its reply is published under one lock, and publishing cannot fail, so upstream's two "publishing fails" cases have no counterpart) and its save path could not leave a tool waiting (a failed save was swallowed). Two real gaps are fixed: a pending request is evaluated again with the save patterns and aliases it was asked with (it used the request's, which `experimental.permission.save` may have dropped), and an "Allow always" whose rules can't be saved now fails the reply (a 500) after releasing the tool. **Session and worktree tools (T7, #77044, #77048, #77050):** `opencode.session.rename`, `move`, `create`, `prompt` and `interrupt` ask under `opencode_session_rename` and so on, with the session or directory as the resource, `*` to save and the call's input as metadata; `create` asks `external_directory` first for a folder outside the project (worktrees of the project exempt) and reports a missing folder after the ask; `worktree_create` asks `edit` for the project directory and is hidden with `worktree_remove` when `edit` is denied. The built-in `build` agent allows what it has no rule for, so these ask or are refused only where a rule says so; a denied action takes its tool out of the Code Mode catalog (both as 2.7.0). **Windows environment names (C8, #76133):** `oc_util::env` (`overlay`, `set`, `settle_added`) sets a name over a whole-environment map after removing its other spellings where names ignore case; used for the shell tool's fixed variables (`non_interactive`, `AGENT`, `OPENCODE`, …), the names a `shell.create.before` hook adds and the local agent CLI's environment. Environments set on top of the inherited one already compared names without case (`std::process::Command`), and the PTY builder does too. The logic takes the rule as an argument, so it is tested on every platform, plus a `cfg(windows)` test that starts a child. **Default shell (C9, #75515, #75525, #75526):** the cached default shell is reused only while the bin directory, `SHELL` and (on Windows) `COMSPEC` are unchanged and its file still exists; `select::reset()` is gone, as upstream's `resolve.reset`. **Tests:** `oc-core` `permission_path_tests.rs` (12: upstream's "Permission path rules" cases, `path_alias`, exact aliases, "settles a request once when two replies arrive together", "releases the tool when an always reply can't be saved"), `tests/permission_paths.rs` (rules and policies from a project's config through the real service), `tests/cross_session.rs` and `tests/cancel_tool.rs` (request shapes, order and refusals of create, prompt and interrupt); `oc-config` policy aliases (policy.test.ts); `oc-tools` `file_access::aliases`, the rename/move/worktree asks, the shell cache (3); `oc-util` `env` (6, one Windows-only). Full fenced suite: 5,506 passed, 1 failed, 15 ignored; the failure, `oc-backend` `local_providers` (it counts update events after a fixed wait), passes alone. **Side by side:** new group `permission270`, 12 of 12 identical against the 2.7.0 binary (absolute rules and policy statements against relative tool paths; the six session-tool requests, their failures before and after the ask, denied and default rules, "Allow always"; `external_directory` before `opencode_session_create`; `worktree_create` asked, hidden and denied by an absolute rule; a second reply's 404). Not observable there, covered by ocd's own tests: a failing save, racing replies, Windows rules and names, `SHELL` changing under a running server. Older scenarios that use these tools or reply to permissions still differ from 2.7.0 only in what other batches port (the `webfetch` tool, an instruction hash, the "tool calls already ran" wording). **Left:** (1) found by the group's first draft, not in any batch yet: in 2.7.0 a permission declined (without feedback) for a tool a Code Mode program calls reaches the program as `Error: Permission.DeclinedError`, caught or not the `execute` call completes with that text and the turn goes on; ocd fails the call with "The user declined this tool call" and interrupts the turn (`crates/oc-core/src/codemode.rs`, the `Stopper`); for a Code Mode batch. (2) The `opencode_api` permission and `fetch("opencode:///api/...")` are S10, which can rely on the aliases here. (3) Side-thread refusals and the `handoff` action in upstream's permission code are S27. (4) The plugin permission-location test and `FileWrite.authorize` for several targets are S11. (5) An older deviation kept as it is: a POSIX file name containing `\` has it shown as `/` in its permission resource (`util::slash` in `file_access.rs`; upstream only does that on Windows).
+- **S9** (done): the standalone `webfetch` tool is gone and `execute` carries 2.7.0's texts (T1, T5, the `explore`
+  half of T11, review question 4).
+  - **`webfetch` removed (T1).** The tool, its plugin `opencode.tool.webfetch` (115 built-in plugins, was 116), its
+    schema and the HTML-to-Markdown converter with its tests and fixtures are deleted (`crates/oc-tools/src/html/`,
+    `tools/webfetch.rs`). Fetching is `fetch()` inside `execute`, still under the `webfetch` permission: the key, its
+    config handling, the "Allow always" site rule and the prompts are unchanged. Where every `webfetch` resource is
+    denied, `execute`'s description says so (`Snapshot.fetch`). A model that still calls `webfetch` gets the
+    unknown-tool failure (`No tool named "webfetch" is currently available. ...`); a config that still turns the
+    plugin off loads as before.
+  - **`execute` texts (T5).** The description in its eight variants (full or not, REPL or not, `fetch` allowed or
+    denied), the catalog header (`Everything below and `search` is a JS API for `execute`, not a direct tool; direct
+    calls fail. ...`), `## Runtime API`, the "already ran" header (`The following tool calls already ran before the
+    script failed:`), the hint for a script that reads `inputs` without an input block, and input-block parsing (a
+    closing tag with trailing blanks, an opener never closed after code refused with the commented-tag hint, tags
+    inside a multi-line template literal or block comment left as text) are 2.7.0's, byte for byte against texts
+    generated from its source and against its binary.
+  - **`explore` (T11).** The built-in `explore` agent allows `execute` by default, at upstream's place in its rules
+    (before `subagent * deny`): it is offered `execute` with `fetch` and `search`, and `glob`, `grep`, `read`, `shell`
+    and `websearch` directly.
+  - **Declined asks inside `execute` (found side by side; not in the release notes).** In the 2.7.0 binary an ask the
+    user rejects inside a script no longer ends the turn: the script gets an error it may catch and the model gets the
+    script's result. ocd now does the same: `fetch`, a full Code Mode file read or write (`Bun.file`, `Bun.write`)
+    and an agent the script starts (`agent()`, `agent.start()`) reject with an `Error` without a message, which reads
+    `Error: ` when left uncaught and `Error` as a string; a Code Mode tool (`tools.shell` in full Code Mode) fails
+    with `Permission.DeclinedError`. A reject with a message is unchanged, a dismissed question still ends the
+    execution, and a direct tool call's rejected ask still ends the turn.
+  - **Old transcripts (question 4).** A session recorded with `webfetch` calls reads, exports, replays to the model,
+    forks, reverts and is drawn the same by both binaries; nothing needed changing (the clients still draw a stored
+    `webfetch` call, as upstream's do). Checked twice: the imported session of `webfetch270_old_transcript`, and a
+    real database written by the S8-level binary (six `webfetch` calls and one `fetch`) opened by the 2.7.0 binary and
+    by ocd: list, get, messages, context, export, a new prompt, a fork and its replay, and a re-import of the export
+    are identical apart from the two media tools named below.
+  - **Tests.** New: `oc-codemode/tests/execute_texts_2_7_0.rs` with `fixtures/execute-texts-2.7.0.json` (the eight
+    descriptions, the hint, the headers, input-block cases, all generated from 2.7.0's source);
+    `agent::tests::explore_allows_execute_before_denying_subagents`;
+    `codemode_bun::a_declined_permission_reaches_the_program_and_the_run_goes_on`. Updated: the catalog golden
+    (regenerated from 2.7.0), `oc-core/tests/codemode.rs` (headers, the hint with the error's own lines and a
+    script's own `ReferenceError`), `codemode_225.rs` (a declined `fetch` caught, thrown again and uncaught),
+    `full_codemode.rs` (what `explore` is offered, no `webfetch`), `todo.rs`, `codemode_repl_session.rs`, the tool
+    registry tests in `oc-tools`. Deleted with the tool: its unit tests and the converter's fixtures.
+  - **Suite.** `cargo test --workspace --no-fail-fast` (fenced, once): 5 524 passed, 4 failed, 15 ignored over 353
+    targets. Two failures were this batch's and are fixed, both a count of built-in plugins that the removed plugin
+    lowers (`oc-backend --test plugins` `no_sidecar_without_plugins`, 33 of 33 after the fix; `oc-core --test
+    openai_sign_in` `registers_the_context_caps_plugin_after_the_openai_plugin`, 9 of 9). The other two are in code
+    this batch does not touch and pass when rerun alone: `oc-backend --test local_providers`
+    (`discovered_providers_are_listed_and_announced`, 1 of 1 alone) and `oc-tui --lib`
+    (`app::perf::perf_frame_cost_independent_of_transcript_length`, a 40 ms frame budget missed at 45.97 ms while a
+    side-by-side run shared the machine; 2 of 2 perf tests alone).
+  - **Side by side.** New group `webfetch270` (11 scenarios; every URL is the mock's, on loopback) against the
+    official 2.7.0 binary: 11 of 11 identical (tools offered, the `execute` definition, catalog header, script
+    outputs, stored calls, durable events, the requests the mock saw). `language270` rerun: 5 of 5 identical, with
+    nothing left out any more. Older scenarios of the removed tool are retired (`tools22_webfetch_redirects`,
+    `tools227_webfetch`, `s243_webfetch_always`) or changed (`loop_trace_headers` fetches its page through
+    `execute`, `errors267_fetch_skill` lost its three `webfetch` calls; both identical against 2.7.0). The older groups that list tools, against 2.7.0:
+    `optin264_media_blob_store`, `tools22_command_dollar_zero` and `s243_agents_and_git` identical;
+    `stop_finish_reasons`, `stop_anthropic_finish` and seven more differ only in the hash of the Code Mode
+    instructions; the rest is listed below by owner.
+  - **Left for other batches.** S13: 2.7.0's bundled catalog gives the free OpenCode provider no image or video
+    model, so 2.7.0 does not offer `generate_image` and `generate_video` without credentials and ocd still does (the
+    only difference in the default system prompt; `webfetch270` leaves the two names out of its tool lists until
+    then). S11: the `edit` tool's description. S7: the `shell` tool's description and `persistent` input. S2: the
+    `subagent` tool's text about when the parent hears from the child, the shell `timeout`. S10:
+    `fetch("opencode:///api/...")`, the `opencode_api` rule in plan's rules, `api/` and `api.md` in the OpenCode
+    skill. S18: an MCP tool's schema keys in sorted order. S25: `file(path)` and its instruction section, the `path`
+    global and `node:path` import removed, the system prompt's new first Code Mode line, the "was moved to the
+    background" receipt. No owner yet: when a shell or script job finishes, 2.7.0 sends the step's
+    `session.usage.updated` before the job's last `experimental.job.updated`, ocd the other way round
+    (`tools22_repair_builtin`, `tools227_shell`, `fcm231_*`). After the merge: add `webfetch270` to the group list on
+    line 36 of `docs/PARITY.md` and fix the totals (11 new scenarios, 3 retired).
