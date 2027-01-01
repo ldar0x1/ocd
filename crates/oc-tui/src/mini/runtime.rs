@@ -1090,8 +1090,8 @@ impl Runtime {
             FooterAction::FindFiles(query) => {
                 let (client, tx, dir) = (self.client.clone(), self.tx.clone(), self.location.clone());
                 tokio::spawn(async move {
-                    let (base, _) = crate::util::prompt_parse::parse_file_line_range(&query);
-                    let files = client.file_find(&base, 50, Some(&dir)).await.map(|l| l.into_iter().map(|f| f.path).collect()).unwrap_or_default();
+                    // `query` is already the mention query's base.
+                    let files = client.file_find(&query, 50, Some(&dir)).await.map(|l| l.into_iter().map(|f| f.path).collect()).unwrap_or_default();
                     let _ = tx.send(Msg::Files { query, files });
                 });
             }

@@ -137,7 +137,15 @@ impl App {
             None
         };
         // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
-        let busy = fam.iter().any(|id| self.store.is_running(id) || self.store.pending.get(id).is_some_and(|p| p.iter().any(|i| i.kind != "synthetic")));
+        // An input admitted before the latest idle was left behind by a run that settled without it (e.g. one that
+        // failed before promotion), so nothing is working on it (2.7.0, #73288).
+        let busy = fam.iter().any(|id| {
+            if self.store.is_running(id) {
+                return true;
+            }
+            let idle = self.store.session(id).and_then(|s| s.time.idle);
+            self.store.pending.get(id).is_some_and(|p| p.iter().any(|i| i.kind != "synthetic" && idle.is_none_or(|idle| i.time.created > idle)))
+        });
         let current = self.session_id().map(|s| self.store.root(s));
         let unread = self.store.session(root).and_then(|s| {
             let idle = s.time.idle?;

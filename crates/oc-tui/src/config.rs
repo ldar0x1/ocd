@@ -480,6 +480,62 @@ pub fn edit_config_text(existing: Option<&str>, path: &str, value: Option<&Value
 #[cfg(test)]
 mod edit_tests {
     use super::*;
+    use std::path::Path;
+
+    fn temp_config(text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oc-tui-config-{}-{}", std::process::id(), crate::util::id_body(false)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cli.json");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn stored(path: &Path) -> Value {
+        parse_jsonc(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    // config-update.test.tsx (2.7.0, #68405): "applies only the newest of queued config saves". Upstream's saves are
+    // asynchronous and 2.7.0 queues them; ocd's `set` edits memory and writes the file before it returns, so quick
+    // saves land in call order and the newest is what both hold.
+    #[test]
+    fn quick_saves_land_in_order_and_the_newest_wins() {
+        let path = temp_config("{\n  // mine\n  \"theme\": { \"name\": \"opencode\" }\n}\n");
+        let mut c = Config::load_from(path.clone());
+        let mut written = Vec::new();
+        for name in ["aura", "ayu", "nord"] {
+            c.set("theme.name", Some(name.into()));
+            written.push(stored(&path)["theme"]["name"].as_str().unwrap().to_string());
+        }
+        assert_eq!(written, ["aura", "ayu", "nord"]);
+        assert_eq!(c.theme_name(), Some("nord"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("// mine"));
+        // A save that changes nothing writes nothing.
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        c.set("theme.name", Some("nord".into()));
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+    }
+
+    // The same fix's file-watch half: "A save queued after this reload applies a newer state that already includes
+    // the file's contents". A save after another program changed the file keeps that change, whether the reload ran
+    // before the save or only after it.
+    #[test]
+    fn a_save_after_an_outside_change_keeps_the_files_contents() {
+        for reload_first in [true, false] {
+            let path = temp_config("{ \"theme\": { \"name\": \"opencode\" } }\n");
+            let mut c = Config::load_from(path.clone());
+            std::fs::write(&path, "{ \"theme\": { \"name\": \"aura\", \"mode\": \"dark\" }, \"animations\": false }\n").unwrap();
+            if reload_first {
+                c = Config::reload(path.clone()).unwrap();
+                assert_eq!((c.theme_name(), c.animations()), (Some("aura"), false));
+            }
+            c.set("theme.name", Some("nord".into()));
+            let file = stored(&path);
+            assert_eq!(file["theme"], serde_json::json!({ "name": "nord", "mode": "dark" }), "reload first: {reload_first}");
+            assert_eq!(file["animations"], serde_json::json!(false));
+            let c = Config::reload(path.clone()).unwrap();
+            assert_eq!((c.theme_name(), c.theme_mode(), c.animations()), (Some("nord"), "dark", false));
+        }
+    }
 
     #[test]
     fn comment_preserving_writes() {

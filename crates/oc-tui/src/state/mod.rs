@@ -194,10 +194,6 @@ pub fn append_text(path: &Path, content: &str) -> std::io::Result<()> {
     })
 }
 
-fn append_line<T: Serialize>(path: &Path, item: &T) {
-    let _ = append_text(path, &format!("{}\n", serde_json::to_string(item).unwrap_or_default()));
-}
-
 /// Prompt history (`prompt-history.jsonl`) and this prompt's place in it. 2.3.0 (#63262): browsing keeps the
 /// live draft, so Down past the newest entry brings it back.
 #[derive(Clone, Debug, Default)]
@@ -273,18 +269,54 @@ impl History {
         self.entries.push(entry.clone());
         if self.entries.len() > MAX_HISTORY {
             self.entries = self.entries.split_off(self.entries.len() - MAX_HISTORY);
-            if let Some(p) = &self.path {
-                write_lines(p, &self.entries);
-            }
-            if let Some(state) = self.state_dir() {
-                prompt_media::prune_prompt_media(state);
-            }
-            return;
         }
-        if let Some(p) = &self.path {
-            append_line(p, &entry);
+        let Some(path) = self.path.clone() else { return };
+        // A failed write is left alone, as upstream's is.
+        if persist_history(&path, &entry).unwrap_or(false)
+            && let Some(state) = self.state_dir()
+        {
+            prompt_media::prune_prompt_media(state);
         }
     }
+}
+
+/// `parsePromptHistory`: the valid lines, the last 50.
+pub fn parse_prompt_history(text: &str) -> Vec<PromptInfo> {
+    let mut entries: Vec<PromptInfo> =
+        text.split('\n').filter(|l| !l.is_empty()).filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| PromptInfo::parse(&v)).collect();
+    if entries.len() > MAX_HISTORY {
+        entries = entries.split_off(entries.len() - MAX_HISTORY);
+    }
+    entries
+}
+
+/// `persist` (`prompt/history.tsx`, 2.7.0 #76153): under the file's lock (`<state>/locks`, keyed by the file's path
+/// like the stash), read what the file holds now and append to it, or, once it is full, rewrite it with its own last
+/// 50 and the entry. The trim never uses this terminal's loaded list, so a full history keeps what other terminals
+/// saved since this one loaded. Says whether it rewrote the file.
+fn persist_history(path: &Path, entry: &PromptInfo) -> anyhow::Result<bool> {
+    let locks = path.parent().map(|p| p.join("locks")).unwrap_or_else(|| PathBuf::from("locks"));
+    let _lease = oc_util::flock::acquire_blocking(&locks, &path.to_string_lossy(), Default::default())?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut entries = parse_prompt_history(&text);
+    let line = format!("{}\n", serde_json::to_string(entry)?);
+    if entries.len() < MAX_HISTORY {
+        append_text(path, &line)?;
+        return Ok(false);
+    }
+    entries.push(entry.clone());
+    let kept = &entries[entries.len() - MAX_HISTORY..];
+    let mut next = String::new();
+    for e in kept {
+        next.push_str(&serde_json::to_string(e)?);
+        next.push('\n');
+    }
+    write_text(path, &next)?;
+    Ok(true)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -686,6 +718,40 @@ mod tests {
         h.step(-1, "echo pen", live).unwrap();
         let back = h.step(1, "previous", none).unwrap();
         assert_eq!((back.text.as_str(), back.mode.as_deref()), ("echo pen", Some("shell")));
+    }
+
+    // history-provider.test.tsx (2.7.0, #76153): "a full history keeps prompts another terminal saved after this one
+    // loaded".
+    #[test]
+    fn a_full_history_keeps_prompts_another_terminal_saved_after_this_one_loaded() {
+        let path = tmp("prompt-history.jsonl");
+        let seeded: String = (0..50).map(|i| format!("{}\n", serde_json::to_string(&p(&format!("old-{i}"))).unwrap())).collect();
+        std::fs::write(&path, seeded).unwrap();
+        let mut a = History::load(path.clone());
+        let mut b = History::load(path.clone());
+        assert_eq!((a.entries.len(), b.entries.len()), (50, 50));
+        a.append(p("a-one"));
+        a.append(p("a-two"));
+        b.append(p("b-one"));
+        let saved: Vec<String> =
+            std::fs::read_to_string(&path).unwrap().trim_end().split('\n').map(|l| serde_json::from_str::<Value>(l).unwrap()["text"].as_str().unwrap().to_string()).collect();
+        assert_eq!(saved.len(), 50);
+        assert_eq!(saved[46..], ["old-49", "a-one", "a-two", "b-one"]);
+        // Each terminal's own list is what it loaded and sent, cut to 50; the lock is released after each write.
+        assert_eq!(b.entries.last().unwrap().text, "b-one");
+        assert_eq!(b.entries.len(), 50);
+        let locks = path.parent().unwrap().join("locks");
+        assert!(locks.is_dir());
+        assert_eq!(std::fs::read_dir(&locks).unwrap().count(), 0);
+        // Below 50 the entry is appended to what the file holds, whatever this terminal has loaded.
+        let short = tmp("prompt-history.jsonl");
+        let mut c = History::load(short.clone());
+        let mut d = History::load(short.clone());
+        c.append(p("c-one"));
+        d.append(p("d-one"));
+        c.append(p("c-two"));
+        let saved: Vec<PromptInfo> = parse_prompt_history(&std::fs::read_to_string(&short).unwrap());
+        assert_eq!(saved.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["c-one", "d-one", "c-two"]);
     }
 
     #[test]

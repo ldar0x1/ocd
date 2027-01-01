@@ -49,7 +49,7 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "app.toggle.file_context", default: DefaultBinding::Str("none"), description: "Toggle file context" },
     Definition { name: "app.toggle.diffwrap", default: DefaultBinding::Str("none"), description: "Toggle diff wrapping" },
     Definition { name: "app.toggle.paste_summary", default: DefaultBinding::Str("none"), description: "Toggle paste summary" },
-    Definition { name: "command.palette.show", default: DefaultBinding::Str("ctrl+p"), description: "List available commands" },
+    Definition { name: "command.palette.show", default: DefaultBinding::Str("ctrl+p,ctrl+shift+p,super+k"), description: "List available commands" },
     Definition { name: "help.show", default: DefaultBinding::Str("none"), description: "Open help dialog" },
     Definition { name: "docs.open", default: DefaultBinding::Str("none"), description: "Open documentation" },
     Definition { name: "opencode.settings", default: DefaultBinding::Str("none"), description: "Open settings" },
@@ -112,6 +112,7 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "session.tab.reopen", default: DefaultBinding::Str("ctrl+shift+t"), description: "Reopen last closed session tab" },
     Definition { name: "session.timeline", default: DefaultBinding::Str("<leader>g"), description: "Show session timeline" },
     Definition { name: "session.find", default: DefaultBinding::Str("<leader>f,super+f"), description: "Find in session" },
+    Definition { name: "session.media.view", default: DefaultBinding::Str("<leader>i"), description: "View session media" },
     Definition { name: "session.fork", default: DefaultBinding::Str("none"), description: "Fork session from message" },
     Definition { name: "session.rename", default: DefaultBinding::Str("ctrl+r"), description: "Rename session" },
     Definition { name: "session.delete", default: DefaultBinding::Str("ctrl+d"), description: "Delete session" },
@@ -131,6 +132,7 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "session.child.next", default: DefaultBinding::Str("right"), description: "Go to next child session" },
     Definition { name: "session.child.previous", default: DefaultBinding::Str("left"), description: "Go to previous child session" },
     Definition { name: "session.parent", default: DefaultBinding::Str("up"), description: "Go to parent session" },
+    Definition { name: "session.side.back", default: DefaultBinding::Str("escape"), description: "Go back to the main session from a /btw side thread" },
     Definition { name: "session.pin.toggle", default: DefaultBinding::Str("ctrl+f"), description: "Pin or unpin session in the session list" },
     Definition { name: "session.quick_switch.1", default: DefaultBinding::Str("<leader>1"), description: "Switch to session in quick slot 1" },
     Definition { name: "session.quick_switch.2", default: DefaultBinding::Str("<leader>2"), description: "Switch to session in quick slot 2" },
@@ -154,12 +156,14 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "stash.delete", default: DefaultBinding::Str("ctrl+d"), description: "Delete stash entry" },
     Definition { name: "model.dialog.provider", default: DefaultBinding::Str("ctrl+a"), description: "Open provider list from model dialog" },
     Definition { name: "model.dialog.favorite", default: DefaultBinding::Str("ctrl+f"), description: "Toggle model favorite status" },
+    Definition { name: "model.dialog.usage", default: DefaultBinding::Str("none"), description: "Deprecated: usage moved to /usage" },
     Definition { name: "model.list", default: DefaultBinding::Str("<leader>m"), description: "List available models" },
     Definition { name: "model.cycle_recent", default: DefaultBinding::Str("f2"), description: "Next recently used model" },
     Definition { name: "model.cycle_recent_reverse", default: DefaultBinding::Str("shift+f2"), description: "Previous recently used model" },
     Definition { name: "model.cycle_favorite", default: DefaultBinding::Str("none"), description: "Next favorite model" },
     Definition { name: "model.cycle_favorite_reverse", default: DefaultBinding::Str("none"), description: "Previous favorite model" },
     Definition { name: "mcp.list", default: DefaultBinding::Str("none"), description: "List MCP servers" },
+    Definition { name: "usage.show", default: DefaultBinding::Str("none"), description: "View usage limits" },
     Definition { name: "provider.connect", default: DefaultBinding::Str("none"), description: "Connect integration" },
     Definition { name: "agent.list", default: DefaultBinding::Str("<leader>a"), description: "List agents" },
     Definition { name: "agent.cycle", default: DefaultBinding::Str("shift+tab"), description: "Next agent" },
@@ -176,8 +180,8 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "session.last", default: DefaultBinding::Str("ctrl+alt+g,end,kpend"), description: "Navigate to last message" },
     Definition { name: "session.message.next", default: DefaultBinding::Str("none"), description: "Navigate to next message" },
     Definition { name: "session.message.previous", default: DefaultBinding::Str("none"), description: "Navigate to previous message" },
-    Definition { name: "session.message.user.next", default: DefaultBinding::Str("none"), description: "Navigate to next user message" },
-    Definition { name: "session.message.user.previous", default: DefaultBinding::Str("none"), description: "Navigate to previous user message" },
+    Definition { name: "session.message.user.next", default: DefaultBinding::Str("super+alt+]"), description: "Navigate to next user message" },
+    Definition { name: "session.message.user.previous", default: DefaultBinding::Str("super+alt+["), description: "Navigate to previous user message" },
     Definition { name: "session.messages_last_user", default: DefaultBinding::Str("alt+end"), description: "Navigate to last user message" },
     Definition { name: "messages.copy", default: DefaultBinding::Str("<leader>y"), description: "Copy message" },
     Definition { name: "session.undo", default: DefaultBinding::Str("<leader>u"), description: "Undo message" },
@@ -239,6 +243,9 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "composer.shell.down", default: DefaultBinding::Str("down"), description: "Next shell" },
     Definition { name: "composer.shell.select", default: DefaultBinding::Str("return"), description: "View shell output" },
     Definition { name: "composer.shell.kill", default: DefaultBinding::Str("ctrl+d"), description: "Kill shell command" },
+    Definition { name: "composer.script.up", default: DefaultBinding::Str("up"), description: "Previous script" },
+    Definition { name: "composer.script.down", default: DefaultBinding::Str("down"), description: "Next script" },
+    Definition { name: "composer.script.cancel", default: DefaultBinding::Str("ctrl+d"), description: "Cancel script" },
     Definition { name: "composer.terminal.up", default: DefaultBinding::Str("up,k"), description: "Previous terminal" },
     Definition { name: "composer.terminal.down", default: DefaultBinding::Str("down,j"), description: "Next terminal" },
     Definition { name: "composer.terminal.select", default: DefaultBinding::Str("return"), description: "Select terminal" },
@@ -283,6 +290,9 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "which-key.page.down", default: DefaultBinding::Str("ctrl+alt+pagedown"), description: "Page which-key down" },
     Definition { name: "which-key.home", default: DefaultBinding::Str("ctrl+alt+home"), description: "Jump to first which-key binding" },
     Definition { name: "which-key.end", default: DefaultBinding::Str("ctrl+alt+end"), description: "Jump to last which-key binding" },
+    Definition { name: "media.pip.toggle", default: DefaultBinding::Str("<leader>p"), description: "Play or pause the picture-in-picture video" },
+    Definition { name: "media.pip.expand", default: DefaultBinding::Str("<leader>o"), description: "Open the picture-in-picture video in the media viewer" },
+    Definition { name: "media.pip.close", default: DefaultBinding::Str("none"), description: "Close the picture-in-picture video" },
 ];
 
 /// `name in Definitions`.
@@ -437,7 +447,8 @@ mod tests {
 
     #[test]
     fn table_shape() {
-        assert_eq!(DEFINITIONS.len(), 244);
+        // 2.7.0's table: 254 names (253 in 2.6.7, plus `session.side.back`).
+        assert_eq!(DEFINITIONS.len(), 254);
         assert_eq!(DEFINITIONS[0].name, "leader");
         assert_eq!(default_value("leader"), Some(json!("ctrl+x")));
         assert_eq!(default_value("input.undo"), Some(json!("ctrl+-,super+z")));
@@ -449,6 +460,39 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), DEFINITIONS.len());
+    }
+
+    // 2.7.0's `Definitions`: `session.side.back` is new (#69799) and `model.dialog.usage` is unbound (#69819). The
+    // names this table lacked before are accepted too, so an override of one is no longer dropped.
+    #[test]
+    fn table_holds_2_7_0s_names_and_defaults() {
+        let at = |name: &str| DEFINITIONS.iter().position(|d| d.name == name).unwrap();
+        assert_eq!(at("session.side.back"), at("session.parent") + 1);
+        assert_eq!(default_value("session.side.back"), Some(json!("escape")));
+        assert_eq!(description("session.side.back"), Some("Go back to the main session from a /btw side thread"));
+        assert_eq!(default_value("model.dialog.usage"), Some(json!("none")));
+        assert_eq!(description("model.dialog.usage"), Some("Deprecated: usage moved to /usage"));
+        assert_eq!(at("model.dialog.usage"), at("model.dialog.favorite") + 1);
+        assert_eq!(default_value("usage.show"), Some(json!("none")));
+        assert_eq!(default_value("composer.script.up"), Some(json!("up")));
+        assert_eq!(default_value("composer.script.down"), Some(json!("down")));
+        assert_eq!(default_value("composer.script.cancel"), Some(json!("ctrl+d")));
+        for name in ["session.media.view", "media.pip.toggle", "media.pip.expand", "media.pip.close"] {
+            assert!(is_definition(name), "{name}");
+        }
+        assert_eq!(default_value("command.palette.show"), Some(json!("ctrl+p,ctrl+shift+p,super+k")));
+        assert_eq!(default_value("session.message.user.next"), Some(json!("super+alt+]")));
+        assert_eq!(default_value("session.message.user.previous"), Some(json!("super+alt+[")));
+        assert_eq!(DEFINITIONS.last().unwrap().name, "media.pip.close");
+        let decoded = decode_overrides(&json!({
+            "model.dialog.usage": "ctrl+u",
+            "usage.show": "<leader>u",
+            "composer.script.cancel": "ctrl+k",
+            "session.side.back": "none",
+        }))
+        .unwrap();
+        assert_eq!(decoded.keys().collect::<Vec<_>>(), vec!["session.side.back", "model.dialog.usage", "usage.show", "composer.script.cancel"]);
+        assert_eq!(decoded["model.dialog.usage"], json!("ctrl+u"));
     }
 
     #[test]

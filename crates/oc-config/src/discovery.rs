@@ -158,13 +158,16 @@ pub fn strip_preference_metadata(json: &str) -> String {
     }
 }
 
-/// `OPENCODE_FILEWATCHER_DISABLE` / `OPENCODE_DISABLE_FILEWATCHER` truthy → watcher disabled.
+/// `OPENCODE_FILEWATCHER_DISABLE` / `OPENCODE_DISABLE_FILEWATCHER` / `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER`
+/// truthy → watcher disabled. The first name that is set decides, whatever its value; the third name is read here
+/// since 2.7.0 (`cli/src/server-process.ts`, #69915).
 pub fn filewatcher_disabled() -> bool {
-    truthy(
-        std::env::var("OPENCODE_FILEWATCHER_DISABLE")
-            .ok()
-            .or_else(|| std::env::var("OPENCODE_DISABLE_FILEWATCHER").ok()),
-    )
+    filewatcher_disabled_by(|name| std::env::var(name).ok())
+}
+
+/// [`filewatcher_disabled`] over a variable lookup.
+pub fn filewatcher_disabled_by(get: impl Fn(&str) -> Option<String>) -> bool {
+    truthy(["OPENCODE_FILEWATCHER_DISABLE", "OPENCODE_DISABLE_FILEWATCHER", "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"].iter().find_map(|name| get(name)))
 }
 
 /// A `.opencode` candidate.
@@ -510,4 +513,31 @@ pub fn plan(sources: &Sources) -> Vec<WatchTarget> {
         }
     }
     unique
+}
+
+#[cfg(test)]
+mod filewatcher_tests {
+    use super::filewatcher_disabled_by;
+
+    // 2.7.0 (#69915): `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER` is the third name the CLI reads, after the two it
+    // read before; the first one that is set decides.
+    #[test]
+    fn three_names_disable_the_file_watcher_in_order() {
+        let names = ["OPENCODE_FILEWATCHER_DISABLE", "OPENCODE_DISABLE_FILEWATCHER", "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"];
+        for name in names {
+            for value in ["1", "true", "TRUE"] {
+                assert!(filewatcher_disabled_by(|n| (n == name).then(|| value.to_string())), "{name}={value}");
+            }
+            assert!(!filewatcher_disabled_by(|n| (n == name).then(|| "0".to_string())), "{name}=0");
+        }
+        assert!(!filewatcher_disabled_by(|_| None));
+        let both = |first: &'static str, third: &'static str| move |n: &str| match n {
+            "OPENCODE_DISABLE_FILEWATCHER" => Some(first.to_string()),
+            "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER" => Some(third.to_string()),
+            _ => None,
+        };
+        assert!(!filewatcher_disabled_by(both("false", "true")));
+        assert!(!filewatcher_disabled_by(both("", "1")));
+        assert!(filewatcher_disabled_by(both("1", "0")));
+    }
 }

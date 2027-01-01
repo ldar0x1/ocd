@@ -309,6 +309,9 @@ pub struct App {
     pub dismissed_text: Option<String>,
     pub interrupt: u8,
     pub interrupt_at: Option<Instant>,
+    /// `/btw` questions waiting for their answer (`pending` in `feature-plugins/prompt/btw.tsx`): the prompt
+    /// footer's `/btw` chip counts them.
+    pub btw_pending: usize,
     /// The permission request last shown (`promptedPermission`): it stays until answered, so a newer request can't
     /// take its place under the cursor (2.4.3).
     pub shown_permission: std::cell::RefCell<Option<String>>,
@@ -534,6 +537,7 @@ impl App {
             autocomplete: None,
             dismissed_text: None,
             interrupt: 0,
+            btw_pending: 0,
             interrupt_at: None,
             shown_permission: Default::default(),
             wheel: Default::default(),
@@ -1870,6 +1874,8 @@ impl App {
             || self.composer.as_ref().is_some_and(|c| c.tab == "jobs")
             || self.store.active.values().any(|v| *v)
             || !self.busy.is_empty()
+            // The footer's `/btw` chip spins while a side question is out.
+            || self.btw_pending > 0
             || self.transcript_pending()
             || self.tab_fx_animating()
             || self.view_retry.0.is_some()
@@ -1943,6 +1949,8 @@ mod catchup264_tests;
 mod catchup264_signin_tests;
 #[cfg(test)]
 mod catchup267_tests;
+#[cfg(test)]
+mod catchup270_tests;
 #[cfg(test)]
 mod prompt_selection_tests;
 #[cfg(test)]

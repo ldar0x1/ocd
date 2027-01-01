@@ -129,7 +129,7 @@ fn char_stroke(c: char) -> Stroke {
     }
 }
 
-fn run(case: &Value) -> Vec<Value> {
+fn footer_for(case: &Value) -> (Footer, Instant) {
     let width = case["width"].as_u64().unwrap_or(80) as usize;
     let height = case["height"].as_u64().unwrap_or(30) as usize;
     let mono = case["mono"].as_bool().unwrap_or(false);
@@ -143,8 +143,7 @@ fn run(case: &Value) -> Vec<Value> {
         theme::resolve_at(&t, None, false, 200)
     };
     let settings = MiniSettings { mono, ..Default::default() };
-    let start = Instant::now();
-    let mut now = start;
+    let now = Instant::now();
     let mut f = Footer::new(
         FooterOptions {
             agents: case["agents"].as_array().unwrap().iter().map(agent).collect(),
@@ -173,6 +172,11 @@ fn run(case: &Value) -> Vec<Value> {
         now,
     );
     f.apply_height();
+    (f, now)
+}
+
+fn run(case: &Value) -> Vec<Value> {
+    let (mut f, mut now) = footer_for(case);
     let mut frames = Vec::new();
     for step in case["steps"].as_array().unwrap() {
         now += Duration::from_millis(1);
@@ -385,4 +389,43 @@ fn hiding_tools_keeps_shell_commands() {
         assert_eq!(parts.contains(&"prt_read".to_string()), tools, "{parts:?}");
         assert_eq!(parts.contains(&"skill:demo".to_string()), tools, "{parts:?}");
     }
+}
+
+// footer.view.test.tsx (2.7.0, #70395): "mini applies the current line range to a file suggestion while a lookup is
+// pending". The lookup is keyed by the query's base, so a line range typed after it starts no new search, and the
+// suggestion takes the range of the query as it is now.
+#[test]
+fn mini_applies_the_current_line_range_while_a_lookup_is_pending() {
+    let (mut f, mut now) = footer_for(&serde_json::json!({
+        "name": "line-range",
+        "agents": [{ "id": "build", "name": "Build", "mode": "primary", "hidden": false }],
+        "model": { "providerID": "mock", "modelID": "m1" },
+    }));
+    // Lookups answer `notes.txt` until `pending`; after that they never resolve.
+    let mut pending = false;
+    let mut searched: Vec<String> = Vec::new();
+    let mut press = |f: &mut Footer, s: Stroke, pending: bool, searched: &mut Vec<String>| {
+        now += Duration::from_millis(1);
+        f.key(s, now);
+        for a in std::mem::take(&mut f.actions) {
+            if let FooterAction::FindFiles(query) = a {
+                searched.push(query.clone());
+                if !pending {
+                    f.files_found(&query, vec!["notes.txt".into()]);
+                }
+            }
+        }
+    };
+    for c in "explain @notes.txt#1".chars() {
+        press(&mut f, char_stroke(c), pending, &mut searched);
+    }
+    assert_eq!(f.composer.area.plain_text(), "explain @notes.txt#1");
+    // The search ran for the base only; the `#1` started none.
+    assert_eq!(searched.last().map(String::as_str), Some("notes.txt"));
+    let before = searched.len();
+    pending = true;
+    press(&mut f, char_stroke('2'), pending, &mut searched);
+    press(&mut f, Stroke { name: "tab".into(), ..Default::default() }, pending, &mut searched);
+    assert_eq!(f.composer.area.plain_text(), "explain @notes.txt#12 ");
+    assert_eq!(searched.len(), before, "a line range starts no new lookup: {searched:?}");
 }

@@ -392,7 +392,12 @@ impl App {
         }
         // Plugins (built-in).
         if self.builtin_active("opencode.btw") {
-            v.push(Cmd { description: Some("One-shot answer from the session's context without adding to the conversation".into()), ..cmd("session.aside", "Ask a side question", "Session").slash("btw").args() });
+            // 2.7.0 (#76909, #69819): `/side` is an alias, and the description is the side threads' whether or not
+            // `side_threads` is on.
+            v.push(Cmd {
+                description: Some("Ask about the session in a side thread, without adding to the conversation".into()),
+                ..cmd("session.aside", "Ask a side question", "Session").slash("btw").aliases(&["side"]).args()
+            });
         }
         v.push(cmd("plugins.list", "Plugins", "System").slash("plugins"));
         if self.builtin_active("opencode.diffs") {
@@ -783,8 +788,10 @@ impl App {
                 }
                 let h = self.transcript_rect.height.max(1) as usize;
                 let amount = match id {
-                    "session.page.up" | "session.page.down" => h / 2,
-                    "session.half.page.up" | "session.half.page.down" => h / 4,
+                    // 2.7.0 (#69374): a page is the transcript's height and a half page half of it (they were a
+                    // half and a quarter).
+                    "session.page.up" | "session.page.down" => h,
+                    "session.half.page.up" | "session.half.page.down" => h / 2,
                     "session.first" | "session.last" => usize::MAX / 4,
                     _ => 1,
                 };
@@ -1171,10 +1178,20 @@ impl App {
         let s = sid.to_string();
         let q = question.to_string();
         let prompt = format!("{INSTRUCTIONS}\n\n{q}");
-        self.call(async move { c.generate(&s, &prompt).await }, move |app, text| {
-            let text = text.trim().to_string();
-            let d = btw_answer(app, &q, &text, false);
-            app.open_dialog(d);
+        // The prompt footer shows `/btw` (with a count past one) until the answer or its error arrives.
+        self.btw_pending += 1;
+        self.dirty = true;
+        self.spawn(async move { c.generate(&s, &prompt).await }, move |app, r| {
+            app.btw_pending = app.btw_pending.saturating_sub(1);
+            app.dirty = true;
+            match r {
+                Ok(text) => {
+                    let text = text.trim().to_string();
+                    let d = btw_answer(app, &q, &text, false);
+                    app.open_dialog(d);
+                }
+                Err(e) => app.toast_error(&e),
+            }
         });
     }
 
@@ -1844,7 +1861,15 @@ impl App {
             return;
         }
         let mut opts = vec![Opt::new("Full session", "full")];
-        opts.extend(self.store.messages(&sid).iter().rev().filter(|m| m.kind == "user").map(|m| Opt::new(m.text_str().replace('\n', " "), m.id.clone()).foot(locale::time(m.time.created))));
+        // `visibleMessages` (2.7.0, #71885): messages from a staged revert on are hidden in the session, so they are
+        // not fork points either.
+        let all = self.store.messages(&sid);
+        let boundary = self.store.session(&sid).and_then(|s| s.revert.as_ref()).map(|r| r.message_id.as_str()).filter(|id| !id.is_empty());
+        let visible = match boundary.and_then(|id| all.iter().position(|m| m.id == id)) {
+            Some(i) => &all[..i],
+            None => all,
+        };
+        opts.extend(visible.iter().rev().filter(|m| m.kind == "user").map(|m| Opt::new(m.text_str().replace('\n', " "), m.id.clone()).foot(locale::time(m.time.created))));
         self.open_dialog(Dialog::select("fork", Select::new("Fork session", opts), Size::Large));
     }
 
@@ -1942,7 +1967,7 @@ impl App {
             .iter()
             .rev()
             .map(|e| {
-                let first = e.prompt.text.lines().next().unwrap_or("").trim().to_string();
+                let first = stash_preview(&e.prompt.text);
                 let diff = (now - e.timestamp) / 1000;
                 let when = if diff < 60 {
                     "just now".to_string()
@@ -1957,7 +1982,7 @@ impl App {
                 };
                 let lines = e.prompt.text.lines().count();
                 // The option names its entry, not its place: another terminal may change the list meanwhile.
-                let mut o = Opt::new(locale::truncate(&first, 50), serde_json::to_string(e).unwrap_or_default()).desc(when);
+                let mut o = Opt::new(first, serde_json::to_string(e).unwrap_or_default()).desc(when);
                 if lines > 1 {
                     o.footer = Some(format!("~{lines} lines"));
                 }
@@ -2051,6 +2076,18 @@ impl App {
 
 /// `DialogExportResult`: the saved path (`Saved to …`, underlined, and `copy path c` under the new designs; the path
 /// and a `Close` button in the legacy layout).
+/// `stashPreview` (`dialog-stash.tsx`, 2.7.0 #67988): a stash entry is titled by its first line with non-blank
+/// content, trimmed and cut to `max` characters, so a prompt that starts with blank lines still shows its text.
+pub fn stash_preview_len(input: &str, max: usize) -> String {
+    let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let line = input.split('\n').find(|l| !l.trim_matches(blank).is_empty()).unwrap_or("");
+    locale::truncate(line.trim_matches(blank), max)
+}
+
+pub fn stash_preview(input: &str) -> String {
+    stash_preview_len(input, 50)
+}
+
 pub fn export_result(app: &App, path: &str, copied: bool) -> TextDialog {
     use crate::ui::text::{SLine, fg, seg};
     let t = app.theme().dialog().clone();
@@ -2091,7 +2128,8 @@ pub fn debug_dialog(app: &App, entries: &[(&str, String)], copied: bool) -> Text
     TextDialog::new("Debug", lines).footer(Footer { children: vec![seg("Share this when reporting an issue.", fg(t.text.muted))], secondary: vec![], primary: vec![copy] })
 }
 
-/// The `/btw` answer (`Answer` in `feature-plugins/prompt/btw.tsx`).
+/// The `/btw` answer (`Answer` in `feature-plugins/prompt/btw.tsx`): session links, the plugins' fences and, since
+/// 2.7.0 (#71493), inline and display math.
 pub fn btw_answer(app: &App, question: &str, answer: &str, copied: bool) -> Dialog {
     let base = app.theme().clone();
     let t = base.dialog().clone();
@@ -2099,7 +2137,7 @@ pub fn btw_answer(app: &App, question: &str, answer: &str, copied: bool) -> Dial
     let st = crate::theme::SyntaxStyle::from_theme(&base);
     let label = |id: &str| app.session_link_label(id);
     let links = crate::ui::markdown::SessionLinks::new(&label);
-    let o = crate::ui::markdown::MdOpts { theme: &base, syntax: &st, conceal: true, fg: base.markdown.text, streaming: false, links: Some(&links), blocks: crate::ui::markdown::Blocks::fences(app.builtin_active("opencode.latex"), app.builtin_active("opencode.merman")).on_screen(app.size.0 as usize) };
+    let o = crate::ui::markdown::MdOpts { theme: &base, syntax: &st, conceal: true, fg: base.markdown.text, streaming: false, links: Some(&links), blocks: crate::ui::markdown::Blocks::answer(app.builtin_active("opencode.latex"), app.builtin_active("opencode.merman")).on_screen(app.size.0 as usize) };
     let lines = crate::ui::markdown::render(answer, width, &o);
     let links = links.take();
     let question_line = question.split_whitespace().collect::<Vec<_>>().join(" ");

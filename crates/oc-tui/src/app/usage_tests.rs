@@ -119,7 +119,8 @@ fn usage_dialog_lists_limited_models_and_opens_one() {
     // Opening reloads the limits (the request goes nowhere in tests); the loaded ones stay meanwhile.
     let lines = render(&mut a, 110, 36);
     let joined = lines.join("\n");
-    assert!(contains(&lines, "Usage") && contains(&lines, "Search models"), "{joined}");
+    // The list holds Go windows as well as models, so the search names neither (2.7.0).
+    assert!(contains(&lines, "Usage") && contains(&lines, "Search limits") && !contains(&lines, "Search models"), "{joined}");
     // Only the selected row shows its amount: shared money would look counted twice.
     assert!(lines.iter().any(|l| l.contains("Claude Opus 5") && l.trim_end().ends_with("$6 left")), "{joined}");
     assert!(!lines.iter().any(|l| l.contains("GPT 5.6 Sol") && l.contains("$6 left") && !l.contains("OpenCode")), "{joined}");

@@ -23,7 +23,7 @@ pub struct Blocks {
     /// ```` ```mermaid ```` fences as diagrams (`opencode.merman`).
     pub mermaid: bool,
     /// The Markdown math extension: `$…$` and `\(…\)` through the inline renderer, `$$…$$` and `\[…\]` as math
-    /// blocks (`useInlineMath`, answers and compaction summaries only).
+    /// blocks (`useInlineMath`: answers, compaction summaries and, since 2.7.0, reasoning and the `/btw` answer).
     pub math: bool,
     /// The terminal width (`ctx.width`), where a diagram is first laid out; 0 to lay out for the Markdown width.
     pub screen: u16,
@@ -38,7 +38,8 @@ impl Blocks {
         Blocks { latex, mermaid, math: latex, screen: 0 }
     }
 
-    /// The `/btw` answer: the plugins' fences only (`renderBlock`, no inline math).
+    /// A `<markdown>` with the plugins' fences only (`renderBlock`, no inline math): the `/btw` answer and
+    /// reasoning before 2.7.0.
     pub fn fences(latex: bool, mermaid: bool) -> Blocks {
         Blocks { latex, mermaid, math: false, screen: 0 }
     }

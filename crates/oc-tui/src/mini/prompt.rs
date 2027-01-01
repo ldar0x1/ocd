@@ -78,8 +78,8 @@ pub trait Host {
     fn settings(&mut self);
     fn status(&mut self, text: String);
     fn queued_steer(&mut self, inbox_id: String);
-    /// Search files for a mention query; the result comes back for `query` (`set_files`), the search uses
-    /// `parseFileLineRange(query).base`.
+    /// Search files for a mention query's base (`parseFileLineRange(query).base`); the result comes back for it
+    /// (`set_files`).
     fn find_files(&mut self, query: String);
     fn paste_clipboard(&mut self);
 }
@@ -552,14 +552,17 @@ impl Composer {
             self.menu.reset();
         }
         self.query = value;
-        if self.mode == MenuMode::Mention && self.files_query.as_deref() != Some(self.query.as_str()) {
-            self.files_query = Some(self.query.clone());
-            // The results answer this query (`createResource(query, …)`); the search itself uses its base.
-            host.find_files(self.query.clone());
+        // The lookup is keyed by the query's base (`createResource(() => parseFileLineRange(query()).base, …)`,
+        // 2.7.0 #70395), so typing a line range starts no new search; the range itself comes from the current query
+        // (`file_options`), never from the one the lookup ran for.
+        let base = parse_file_line_range(&self.query).0;
+        if self.mode == MenuMode::Mention && self.files_query.as_deref() != Some(base.as_str()) {
+            self.files_query = Some(base.clone());
+            host.find_files(base);
         }
     }
 
-    /// File search results for `query` (the resource behind `files()`).
+    /// File search results for the base `query` (the resource behind `files()`).
     pub fn set_files(&mut self, query: &str, files: Vec<String>) {
         if self.files_query.as_deref() == Some(query) {
             self.files = files;

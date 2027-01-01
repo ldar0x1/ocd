@@ -1388,7 +1388,17 @@ impl App {
         }
         let mut entry = self.editor.info();
         entry.mode = Some(if shell { "shell".into() } else { "normal".into() });
-        let (files, agents, skills) = self.editor.api_parts();
+        let (files, agents, mut skills) = self.editor.api_parts();
+        // A skill typed as `@skill-id` instead of picked from the popup still attaches (2.7.0, #71331): to the
+        // request and to the entry history keeps, after the picked ones.
+        if !shell {
+            let ids: Vec<String> = self.loc().and_then(|l| l.skills.as_ref()).map(|list| list.iter().map(|s| s.id.clone()).collect()).unwrap_or_default();
+            let typed = super::restore::typed_skill_mentions(&entry, &ids);
+            if !typed.is_empty() {
+                entry.skills.get_or_insert_default().extend(typed.iter().cloned());
+                skills.extend(typed);
+            }
+        }
         self.history.append(entry);
         // Files history or the stash kept as local paths are sent as the bytes read now, never as this machine's
         // paths (2.5.1).
@@ -1869,17 +1879,7 @@ impl App {
             }
             "timeline" => {
                 self.jump_to_message(v);
-                let mut opts = Vec::new();
-                for (t, val, desc) in [("Jump to", "jump", "view message in session"), ("Revert", "revert", "undo messages and file changes"), ("Copy", "copy", "message text to clipboard"), ("Fork", "fork", "create a new session")] {
-                    opts.push(dialog::Opt::new(t, val).desc(desc));
-                }
-                let mut sel = dialog::Select::new("Message Actions", opts);
-                // Searched in the title row under the new designs (2.4.3).
-                sel.search_in_title = true;
-                sel.title_placeholder = Some("Search actions".into());
-                let mut nd = dialog::Dialog::select("message", sel, dialog::Size::Medium);
-                nd.data = json!(v);
-                self.open_dialog(nd);
+                self.open_message_actions(v);
             }
             "message" => {
                 let mid = d.data.as_str().unwrap_or("").to_string();
@@ -1895,6 +1895,15 @@ impl App {
                     }
                     "fork" => self.open_fork(Some(mid)),
                     "revert" => self.revert_message(&sid, &mid),
+                    // 2.7.0 (#76246): the messages go, the files stay. Replacing a staged file revert would
+                    // restore its files, so that is refused instead.
+                    "revert.keep-files" => {
+                        if self.file_revert_pending(&sid) {
+                            self.toast(Toast::new("warning", "Replacing the pending revert would restore files. Send a message or run /redo first."));
+                        } else {
+                            self.revert_message_with(&sid, &mid, Some(false));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2796,17 +2805,7 @@ impl App {
             Click::ToggleError(id) => toggle(self, format!("error:{id}"), false),
             Click::ToggleThinking(id) => toggle(self, id, false),
             Click::OpenMessage(id) => {
-                let opts = [("Jump to", "jump", "view message in session"), ("Revert", "revert", "undo messages and file changes"), ("Copy", "copy", "message text to clipboard"), ("Fork", "fork", "create a new session")]
-                    .iter()
-                    .map(|(t, v, d)| dialog::Opt::new(*t, *v).desc(*d))
-                    .collect();
-                let mut sel = dialog::Select::new("Message Actions", opts);
-                // Searched in the title row under the new designs (2.4.3).
-                sel.search_in_title = true;
-                sel.title_placeholder = Some("Search actions".into());
-                let mut d = dialog::Dialog::select("message", sel, dialog::Size::Medium);
-                d.data = json!(id);
-                self.open_dialog(d);
+                self.open_message_actions(&id);
             }
             Click::PendingSteer(id) => {
                 let opts = vec![dialog::Opt::new("Move to queue", "queue"), dialog::Opt::new("Delete", "cancel")];

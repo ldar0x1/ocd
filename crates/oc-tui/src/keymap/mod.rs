@@ -584,6 +584,30 @@ mod tests {
         assert_eq!(kb.match_command("diff.help", &[ev]), Match::Full);
         let ev = stroke_from_event(&KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)).unwrap();
         assert_eq!(kb.match_command("diff.last", &[ev]), Match::Full);
-        assert_eq!(defs::DEFINITIONS.len(), 249);
+        // 2.7.0 adds `session.side.back` (254 upstream; the four media names of `rich_media` are not here).
+        assert_eq!(defs::DEFINITIONS.len(), 250);
+    }
+
+    // keybind.test.ts (2.7.0, #69819): "keeps the removed model dialog usage keybind configurable but unbound".
+    #[test]
+    fn the_model_dialog_usage_keybind_stays_configurable_but_unbound() {
+        let def = defs::DEFINITIONS.iter().find(|d| d.0 == "model.dialog.usage").unwrap();
+        assert_eq!((def.1, def.2), ("none", "Deprecated: usage moved to /usage"));
+        let kb = Keybinds::new(None, 2000, true);
+        assert!(kb.get("model.dialog.usage").is_empty());
+        assert_eq!(kb.shortcut("model.dialog.usage"), "");
+        let over = serde_json::json!({ "model.dialog.usage": "ctrl+u" });
+        let kb = Keybinds::new(Some(&over), 2000, true);
+        assert_eq!(kb.get("model.dialog.usage").len(), 1);
+        assert_eq!(kb.match_command("model.dialog.usage", &[Stroke::ctrl("u")]), Match::Full);
+    }
+
+    // 2.7.0 (#69799): the side threads' way back is in the released table, after `session.parent`, bound to escape.
+    #[test]
+    fn the_side_thread_back_keybind_is_registered() {
+        let i = defs::DEFINITIONS.iter().position(|d| d.0 == "session.parent").unwrap();
+        assert_eq!(defs::DEFINITIONS[i + 1], ("session.side.back", "escape", "Go back to the main session from a /btw side thread"));
+        let kb = Keybinds::new(None, 2000, true);
+        assert_eq!(kb.match_command("session.side.back", &[Stroke::key("escape")]), Match::Full);
     }
 }

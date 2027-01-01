@@ -1476,10 +1476,11 @@ fn md_lines_found(ctx: &RCtx, text: &str, width: usize, thinking: bool, streamin
         conceal: ctx.conceal(),
         fg: if thinking { ctx.t().text.muted } else { ctx.t().markdown.text },
         streaming,
-        // Assistant text and compaction summaries (`useSessionLinks`, `useInlineMath`, `renderBlock`); thinking
-        // stays plain.
+        // Assistant text and compaction summaries (`useSessionLinks`, `useInlineMath`, `renderBlock`). Reasoning has
+        // no session links, and since 2.7.0 (#71493) the plugins' math and fences (`createInlineMath`,
+        // `renderBlock`) in rendered mode.
         links: if thinking { None } else { ctx.links },
-        blocks: if thinking { crate::ui::markdown::Blocks::NONE } else { ctx.md_blocks.on_screen(ctx.term_width) },
+        blocks: ctx.md_blocks.on_screen(ctx.term_width),
     };
     // `ReasoningBody`: source mode keeps a code view of the reasoning's Markdown source.
     if thinking && !o.conceal {
@@ -1691,7 +1692,7 @@ pub fn go_notice(error: &SessionError, resets: &str, from_console: bool) -> Opti
     // Console's free limit says the workspace has Go while this client is still on a free model: the fix is to pick a
     // Go model, not a step in Console's metadata.
     if error.kind == "provider.go-active" {
-        return Some(LimitNotice { title: "OpenCode Go is active".into(), body: "Switch to an OpenCode Go model with".into(), ..Default::default() });
+        return Some(LimitNotice { title: "Free usage limit reached".into(), body: "Switch to an OpenCode Go model with".into(), ..Default::default() });
     }
     // Any provider can answer 402 with a body, so only OpenCode Console's own gets Go's wording.
     let funding = error.status == Some(402) && from_console;
@@ -2424,8 +2425,13 @@ fn activity_summary(ctx: &RCtx, entries: &[&Entry], pending: &[PartRef], closed:
                     }
                     Content::Tool(t) => {
                         let st = t.state.status.as_str();
-                        let is_active = st == "streaming" || st == "running";
                         let name = canonical_tool(&t.name);
+                        // A subagent's call completes once the child starts; it stays active while the child
+                        // session runs (2.7.0, #71540).
+                        let background = st == "completed"
+                            && name == "subagent"
+                            && t.state.metadata.as_ref().and_then(|m| m.get("sessionID")).and_then(|id| id.as_str()).is_some_and(|id| ctx.running_sessions.contains(id));
+                        let is_active = st == "streaming" || st == "running" || background;
                         if is_active {
                             active = true;
                             let noun = match name {

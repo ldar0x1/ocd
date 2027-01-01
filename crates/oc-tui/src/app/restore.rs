@@ -11,11 +11,59 @@
 use super::{App, Toast};
 use crate::api::types::Message;
 use crate::state::PromptInfo;
+use crate::ui::dialog;
 use serde_json::{Value, json};
 
 /// `measureEditText`: the composer offset just after `text` (graphemes by display width, a newline counts 1).
 pub fn measure_edit_text(text: &str) -> usize {
     crate::util::locale::graphemes(text).into_iter().map(|g| if g == "\n" { 1 } else { crate::util::locale::width(g) }).sum()
+}
+
+/// `typedSkillMentions` (`prompt/mention.ts`, 2.7.0 #71331): skills typed as plain `@skill-id` text instead of picked
+/// from the `@` popup. A token counts when it follows the start of the text or whitespace, names a known skill
+/// (ignoring trailing prose punctuation unless a skill is named so), is not attached already and does not overlap
+/// a file, agent or skill mention. Each is `{ id, mention }` with the range in cells.
+pub fn typed_skill_mentions(prompt: &PromptInfo, skill_ids: &[String]) -> Vec<Value> {
+    let js_space = |c: char| c.is_whitespace() && c != '\u{85}' || c == '\u{feff}';
+    let known = |id: &str| skill_ids.iter().any(|s| s == id);
+    let mut attached: Vec<String> = prompt.skills.iter().flatten().filter_map(|s| s.get("id").and_then(|i| i.as_str()).map(str::to_string)).collect();
+    let taken: Vec<(f64, f64)> = prompt
+        .files
+        .iter()
+        .chain(prompt.agents.iter())
+        .chain(prompt.skills.iter().flatten())
+        .filter_map(|item| {
+            let m = item.get("mention")?;
+            Some((m.get("start")?.as_f64()?, m.get("end")?.as_f64()?))
+        })
+        .collect();
+    let text = prompt.text.as_str();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[at..].find('@') {
+        let index = at + found;
+        // `(?<=^|\s)@(\S+)`: the token runs to the next whitespace, and the search goes on after it.
+        let rest = &text[index + 1..];
+        let token = &rest[..rest.find(js_space).unwrap_or(rest.len())];
+        if !(index == 0 || text[..index].chars().next_back().is_some_and(js_space)) || token.is_empty() {
+            at = index + 1;
+            continue;
+        }
+        at = index + 1 + token.len();
+        let id = if known(token) { token } else { token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"']) };
+        if !known(id) || attached.iter().any(|a| a == id) {
+            continue;
+        }
+        let mention = format!("@{id}");
+        let start = measure_edit_text(&text[..index]) as f64;
+        let end = start + measure_edit_text(&mention) as f64;
+        if taken.iter().any(|(s, e)| *s < end && *e > start) {
+            continue;
+        }
+        attached.push(id.to_string());
+        out.push(json!({ "id": id, "mention": { "start": start as u64, "end": end as u64, "text": mention } }));
+    }
+    out
 }
 
 fn shifted(items: &[Value], by: f64) -> Vec<Value> {
@@ -414,12 +462,45 @@ impl App {
     /// Revert (`DialogMessage`): stage the revert first; the composer changes only once it is staged, so a failed
     /// revert leaves the draft alone.
     pub fn revert_message(&mut self, sid: &str, mid: &str) {
+        self.revert_message_with(sid, mid, None)
+    }
+
+    /// `pendingFiles` (`DialogMessage`, 2.7.0): the session's staged revert holds a snapshot and files to restore.
+    pub fn file_revert_pending(&self, sid: &str) -> bool {
+        self.store.session(sid).and_then(|s| s.revert.as_ref()).is_some_and(|r| r.snapshot.as_deref().is_some_and(|s| !s.is_empty()) && r.files.as_ref().is_some_and(|f| !f.is_empty()))
+    }
+
+    /// The `Message Actions` dialog (`DialogMessage`): `Revert (keep files)` is 2.7.0's (#76246), and its
+    /// description says when a staged file revert stands in its way.
+    pub fn open_message_actions(&mut self, mid: &str) {
+        let pending = self.session_id().is_some_and(|sid| self.file_revert_pending(sid));
+        let opts = [
+            ("Jump to", "jump", "view message in session"),
+            ("Revert", "revert", "undo messages and file changes"),
+            ("Revert (keep files)", "revert.keep-files", if pending { "file revert pending" } else { "undo messages only" }),
+            ("Copy", "copy", "message text to clipboard"),
+            ("Fork", "fork", "create a new session"),
+        ]
+        .iter()
+        .map(|(t, v, d)| dialog::Opt::new(*t, *v).desc(*d))
+        .collect();
+        let mut sel = dialog::Select::new("Message Actions", opts);
+        // Searched in the title row under the new designs (2.4.3).
+        sel.search_in_title = true;
+        sel.title_placeholder = Some("Search actions".into());
+        let mut d = dialog::Dialog::select("message", sel, dialog::Size::Medium);
+        d.data = serde_json::json!(mid);
+        self.open_dialog(d);
+    }
+
+    /// [`Self::revert_message`] with the request's `files`: `Some(false)` undoes the messages only (2.7.0).
+    pub fn revert_message_with(&mut self, sid: &str, mid: &str, files: Option<bool>) {
         let message = self.store.messages(sid).iter().find(|m| m.id == mid && m.kind == "user").cloned();
         let (sid, mid) = (sid.to_string(), mid.to_string());
         let stage = move |app: &mut App, restored: Option<PromptInfo>| {
             let c = app.client.clone();
             let s2 = sid.clone();
-            app.spawn(async move { c.revert_stage(&s2, &mid).await }, move |app, r| match r {
+            app.spawn(async move { c.revert_stage_with(&s2, &mid, files).await }, move |app, r| match r {
                 Ok(_) => {
                     if let Some(p) = restored {
                         app.append_to_session_prompt(&sid, &p, true);

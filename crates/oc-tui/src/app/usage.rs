@@ -254,7 +254,8 @@ impl App {
                     None => {
                         let mut sel = Select::new("Usage", opts);
                         sel.description = Some(description);
-                        sel.placeholder = "Search models".into();
+                        // The list holds Go windows as well as models, so the search names neither (2.7.0, #75671).
+                        sel.placeholder = "Search limits".into();
                         sel.footer_active_only = true;
                         sel.focus_current = false;
                         sel.empty = Some("No limits apply to your models. Paid models stop only if the workspace runs out of credits.".into());

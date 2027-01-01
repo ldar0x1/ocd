@@ -614,6 +614,18 @@ impl App {
                 right.push(Seg::new(" commands", hint_label));
             }
         }
+        // The `/btw` chip (`prompt.footer.status`, appended after the status box): a spinner and `/btw`, with the
+        // count past one, in the info colour (2.7.0; the interactive hue before), in a session only.
+        if self.btw_pending > 0 && self.session_id().is_some() && self.builtin_active("opencode.btw") {
+            let label = if self.btw_pending > 1 { format!("/btw {}", self.btw_pending) } else { "/btw".to_string() };
+            let glyph = if self.config.animations() { self.spinner_frame() } else { "⋯" };
+            let mut chip = vec![s(format!("{glyph} {label}"), t.text.feedback.info.base)];
+            if !right.is_empty() {
+                chip.push(pad(2));
+            }
+            chip.extend(right);
+            right = chip;
+        }
         let rw: usize = right.iter().map(|x| x.width()).sum();
         if let Some(label) = location {
             let room = width.saturating_sub(rw + if rw > 0 { 2 } else { 0 });

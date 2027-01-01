@@ -19,9 +19,17 @@ pub struct ConfigWatch {
     pub stash_checked: Option<Instant>,
 }
 
-fn disabled() -> bool {
-    let v = std::env::var("OPENCODE_FILEWATCHER_DISABLE").or_else(|_| std::env::var("OPENCODE_DISABLE_FILEWATCHER")).unwrap_or_default();
+/// The server's disable switches (`safeWatch`, `util/watch.ts`), first name set wins whatever its value;
+/// `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER` is honoured since 2.7.0 (#69915).
+pub(crate) const DISABLE_SWITCHES: [&str; 3] = ["OPENCODE_FILEWATCHER_DISABLE", "OPENCODE_DISABLE_FILEWATCHER", "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"];
+
+pub(crate) fn disabled_by(get: impl Fn(&str) -> Option<String>) -> bool {
+    let v = DISABLE_SWITCHES.iter().find_map(|name| get(name)).unwrap_or_default();
     v == "1" || v.eq_ignore_ascii_case("true")
+}
+
+fn disabled() -> bool {
+    disabled_by(|name| std::env::var(name).ok())
 }
 
 impl App {

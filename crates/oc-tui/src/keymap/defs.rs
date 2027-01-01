@@ -95,6 +95,7 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("session.child.next", "right", "Go to next child session"),
     ("session.child.previous", "left", "Go to previous child session"),
     ("session.parent", "up", "Go to parent session"),
+    ("session.side.back", "escape", "Go back to the main session from a /btw side thread"),
     ("session.pin.toggle", "ctrl+f", "Pin or unpin session in the session list"),
     ("session.quick_switch.1", "<leader>1", "Switch to session in quick slot 1"),
     ("session.quick_switch.2", "<leader>2", "Switch to session in quick slot 2"),
@@ -118,7 +119,8 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("stash.delete", "ctrl+d", "Delete stash entry"),
     ("model.dialog.provider", "ctrl+a", "Open provider list from model dialog"),
     ("model.dialog.favorite", "ctrl+f", "Toggle model favorite status"),
-    ("model.dialog.usage", "ctrl+u", "Open usage limits from model dialog"),
+    // Retain the shipped configuration name; usage moved from the model dialog to /usage (2.7.0, #69819).
+    ("model.dialog.usage", "none", "Deprecated: usage moved to /usage"),
     ("model.list", "<leader>m", "List available models"),
     ("model.cycle_recent", "f2", "Next recently used model"),
     ("model.cycle_recent_reverse", "shift+f2", "Previous recently used model"),

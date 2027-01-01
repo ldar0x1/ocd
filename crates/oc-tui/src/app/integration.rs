@@ -17,6 +17,14 @@ use serde_json::{Map, Value, json};
 
 /// `INTEGRATION_PRIORITY`: the "Popular" integrations, in this order.
 const PRIORITY: [&str; 8] = ["opencode", "opencode-go", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google"];
+/// `SEARCH_TERMS`: extra search terms for integrations people look up by a related product name, without changing
+/// the displayed label (2.7.0, #75797).
+fn search_terms(id: &str) -> &'static [&'static str] {
+    match id {
+        "google-ai-plan" => &["antigravity", "agy", "gemini"],
+        _ => &[],
+    }
+}
 /// `signInDefaults`: the model (and variant) a sign-in selects right away instead of listing the models.
 const SIGN_IN_DEFAULTS: [(&str, &str, &str); 1] = [("google-ai-plan", "gemini-helium", "high")];
 /// Device-flow codes such as "R283-GOUEO"; when present they are copied instead of the URL.
@@ -457,6 +465,10 @@ impl App {
                 for m in &members[1..] {
                     search.push(s(m, "id").to_string());
                     search.push(s(m, "name").to_string());
+                }
+                // Extra terms for integrations people look up by a related product name (2.7.0, #75797).
+                for m in &members {
+                    search.extend(search_terms(s(m, "id")).iter().map(|t| t.to_string()));
                 }
                 o.search_text = Some(search.join(" "));
                 if choices.is_empty() {

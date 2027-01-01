@@ -148,7 +148,8 @@ fn a_paused_go_subscription_says_the_day_it_resumes() {
 fn a_go_active_refusal_points_at_the_model_picker() {
     let lines = go_notice_frame("provider.go-active", 429, json!({}), "opencode");
     let joined = lines.join("\n");
-    assert!(contains(&lines, "OpenCode Go is active"), "{joined}");
+    // 2.7.0 (#77055): the title names the limit that was reached.
+    assert!(contains(&lines, "Free usage limit reached") && !contains(&lines, "OpenCode Go is active"), "{joined}");
     assert!(contains(&lines, "Switch to an OpenCode Go model with") && contains(&lines, "to continue."), "{joined}");
     assert!(!joined.contains("Error:"), "{joined}");
 }
