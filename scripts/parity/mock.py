@@ -437,7 +437,7 @@ class Mock:
             h.connection.settimeout(20)
             try:
                 closed = h.connection.recv(1) == b""
-            except TimeoutError:
+            except socket.timeout:
                 closed = False
             except OSError:
                 # A reset: the client dropped the connection without reading on.
