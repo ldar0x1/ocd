@@ -252,15 +252,14 @@ async fn fetch_asks_the_webfetch_permission() {
     );
     assert!(hits.lock().unwrap().is_empty());
 
-    // A declined ask ends the execution like a declined tool call.
+    // A declined ask reaches the program as an error without a message, which it may catch, and nothing is
+    // requested (what the 2.7.0 binary does; until 2.6.7 a decline ended the execution like a declined tool call).
     let declined = host(Err(PermissionError::Declined));
-    let error = codemode::execute(
-        &snapshot(None, Default::default()),
-        json!({ "code": format!(r#"try {{ await fetch("{origin}/declined") }} catch {{}} return "kept going""#) }),
-        context(declined, Default::default()),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.is_defect());
+    assert_eq!(
+        execute(format!(r#"try {{ await fetch("{origin}/declined") }} catch (e) {{ return [e.name, e.message, "kept going"] }}"#), declined).await,
+        r#"["Error","","kept going"]"#
+    );
+    let declined = host(Err(PermissionError::Declined));
+    assert_eq!(execute(format!(r#"await fetch("{origin}/declined")"#), declined).await, "Error: \n    at <program>:1:7");
     assert!(hits.lock().unwrap().is_empty());
 }

@@ -7,6 +7,7 @@ already ran).
 
 Compared against the official 2.7.0 binary. Every URL a scenario fetches is the mock's, on loopback."""
 import json
+import time
 
 from parity.codemode230 import execute
 from parity.registry import scenario
@@ -39,15 +40,23 @@ def _system(body):
     return "\n".join(parts)
 
 
+# Left out of the tools a request offers: the free OpenCode provider of 2.7.0's bundled catalog has no image or video
+# models, so 2.7.0 offers neither tool here; ocd still bundles 2.6.7's catalog until batch S13 of the catch-up.
+_S13_MEDIA_TOOLS = ("generate_image", "generate_video")
+
+
 def _offer(ctx, label, request=0):
     """What one model request offered: the tool names, the `execute` tool as defined, and the frame of the Code Mode
     catalog instruction (its header up to `search`'s signature and the titles of its sections; the tools listed under
     them belong to other batches)."""
     requests = ctx.mock.main_requests()
-    if len(requests) <= request or not isinstance(requests[request]["body"], dict):
+    if callable(request):
+        body = next((r["body"] for r in requests if isinstance(r["body"], dict) and request(r["body"])), None)
+    else:
+        body = requests[request]["body"] if len(requests) > request else None
+    if not isinstance(body, dict):
         ctx.rec(label, "no request")
         return
-    body = requests[request]["body"]
     tools = [t.get("function", {}) for t in body.get("tools") or []]
     system = _system(body)
     # The instruction's own title line; other prompt texts mention Code Mode in passing.
@@ -62,10 +71,23 @@ def _offer(ctx, label, request=0):
             catalog = {"header": "\n".join(lines[:end]),
                        "sections": [line for line in rest[:stop] if line.startswith("## ")]}
     ctx.rec(label, {
-        "tools": sorted(t.get("name", "?") for t in tools),
+        "tools": sorted(t.get("name", "?") for t in tools if t.get("name") not in _S13_MEDIA_TOOLS),
         "execute": next((t for t in tools if t.get("name") == "execute"), None),
         "catalog": catalog,
     })
+
+
+def _conversation(ctx, label, only=None):
+    """The messages of each model request after the system prompt, with the names of the tools offered."""
+    out = []
+    for r in ctx.mock.main_requests():
+        body = r["body"]
+        if not isinstance(body, dict) or (only and not only(body)):
+            continue
+        out.append({"messages": [m for m in body.get("messages", []) if m.get("role") != "system"],
+                    "tools": sorted(t.get("function", {}).get("name", "?") for t in body.get("tools") or []
+                                    if t.get("function", {}).get("name") not in _S13_MEDIA_TOOLS)})
+    ctx.rec(label, out)
 
 
 def _prompt(ctx, sid, script, text, label):
@@ -153,7 +175,7 @@ def webfetch270_missing_tool(ctx):
     denied = ctx.create_session("denied.create", permissions=[rule("execute", "*", "deny")])
     _prompt(ctx, denied, script[:1] + script[-1:], "fetch", "denied")
     _outputs(ctx, denied, "denied.calls")
-    ctx.record_llm("denied.llm")
+    _conversation(ctx, "denied.llm")
     ctx.rec("denied.fetched", [r["path"] for r in ctx.mock.requests if r["kind"] == "GET"])
 
 
@@ -240,6 +262,65 @@ def webfetch270_always(ctx):
     ctx.record_events(filt=_quiet)
 
 
+def _decide(ctx, sid, script, text, label, reply):
+    """One prompt whose script asks once, answered with `reply`."""
+    ctx.set_script(script)
+    mark = len(ctx.server.events)
+    ctx.prompt(sid, text, label=f"{label}.prompt", wait=False)
+    ev = ctx.wait_for("permission.asked", start=mark, timeout=30)
+    if ev:
+        ctx.rec(f"{label}.asked", {k: ev["data"].get(k) for k in ("action", "resources", "save")})
+        ctx.call(f"{label}.reply", "POST", f"/api/session/{sid}/permission/{ev['data']['id']}/reply", reply)
+    else:
+        ctx.rec(f"{label}.asked", None)
+    ctx.wait_idle(sid, start=mark)
+
+
+@scenario("webfetch270", timeout=240)
+def webfetch270_declined(ctx):
+    """A `fetch` ask the user rejects reaches the script as an error it may catch, and the turn goes on: uncaught,
+    caught, and rejected with a message."""
+    base = f"http://127.0.0.1:{ctx.mock.port}"
+    ctx.mock.routes["/a"] = (200, "page a\n")
+    boot(ctx, config_extra={"permission": {"webfetch": "ask"}})
+    sid = ctx.create_session()
+    caught = (f'try {{ await fetch("{base}/a") }} catch (e) '
+              '{ return [e.name, e.message, e instanceof Error, Object.keys(e)] }')
+    _decide(ctx, sid, [{"tools": [execute(f'return await (await fetch("{base}/a")).text()', "call_uncaught")]},
+                       {"text": "Next."}], "fetch", "uncaught", {"decision": "reject"})
+    _decide(ctx, sid, [{"tools": [execute(caught, "call_caught")]}, {"text": "Next."}], "again", "caught",
+            {"decision": "reject"})
+    _decide(ctx, sid, [{"tools": [execute(f'return await (await fetch("{base}/a")).text()', "call_corrected")]},
+                       {"text": "Next."}], "once more", "corrected", {"decision": "reject", "message": "Use the docs."})
+    _outputs(ctx, sid, "calls")
+    ctx.record_events(filt=_quiet)
+    _conversation(ctx, "llm")
+    ctx.rec("fetched", [r["path"] for r in ctx.mock.requests if r["kind"] == "GET"])
+
+
+@scenario("webfetch270", timeout=240)
+def webfetch270_declined_tool(ctx):
+    """With `full_codemode`, a `tools.shell` ask the user rejects reaches the script the same way: uncaught, caught,
+    and rejected with a message; a direct call's rejected ask still ends the turn."""
+    boot(ctx, config_extra={"experimental": {"full_codemode": True}, "permission": {"shell": "ask"}})
+    sid = ctx.create_session()
+    run = 'return await tools.shell({ command: "echo hi" })'
+    caught = 'try { await tools.shell({ command: "echo hi" }) } catch (e) { return [e.name, e.message] }'
+    _decide(ctx, sid, [{"tools": [execute(run, "call_uncaught")]}, {"text": "Next."}], "run", "uncaught",
+            {"decision": "reject"})
+    _decide(ctx, sid, [{"tools": [execute(caught, "call_caught")]}, {"text": "Next."}], "again", "caught",
+            {"decision": "reject"})
+    _decide(ctx, sid, [{"tools": [execute(run, "call_corrected")]}, {"text": "Next."}], "once more", "corrected",
+            {"decision": "reject", "message": "No shell."})
+    _outputs(ctx, sid, "calls")
+    ctx.record_events(filt=_quiet)
+    # Where `execute` is denied the shell is a direct tool, and rejecting its ask ends the turn as before.
+    direct = ctx.create_session("direct.create", permissions=[rule("execute", "*", "deny"), rule("shell", "*", "ask")])
+    _decide(ctx, direct, [{"tools": [call("shell", {"command": "echo hi"}, "call_direct")]}, {"text": "Next."}], "run",
+            "direct", {"decision": "reject"})
+    _outputs(ctx, direct, "direct.calls")
+
+
 @scenario("webfetch270")
 def webfetch270_explore(ctx):
     """The `explore` agent allows `execute` in every build (its rule comes before `subagent`): its rules as listed, what
@@ -261,18 +342,27 @@ def webfetch270_explore(ctx):
     _outputs(ctx, sid, "explore.calls")
     ctx.record_events("explore.events", filt=_quiet)
     ctx.record_llm("explore.llm")
-    # As a subagent: the child's first request is the script's second turn.
+    # As a subagent of `build`. The child runs beside its parent, so its turns are the ones matched by its system
+    # prompt; the parent's own texts (the subagent tool's result, its report) belong to batch S2 and are left out.
+    child = "You are a file search specialist."
+    is_child = lambda body: child in _system(body)  # noqa: E731
     parent = ctx.create_session("parent.create")
     _prompt(ctx, parent, [
         {"tools": [call("subagent", {"description": "Look around", "prompt": "fetch the page", "agent": "explore"},
                         "call_sub")]},
-        {"tools": [execute(code, "call_child")]},
-        {"text": "The page says fetched page."},
+        {"match": child, "tools": [execute(code, "call_child")]},
+        {"match": child, "text": "The page says fetched page."},
         {"text": "Done."},
+        {"text": "Done again."},
     ], "delegate", "parent")
-    _offer(ctx, "child.offer", request=1)
-    _outputs(ctx, parent, "parent.calls")
-    ctx.record_llm("parent.llm")
+    # The child may still be at work when its parent goes idle.
+    deadline = time.time() + 60
+    while time.time() < deadline and sum(1 for r in ctx.mock.main_requests()
+                                         if isinstance(r["body"], dict) and is_child(r["body"])) < 2:
+        time.sleep(0.2)
+    time.sleep(1.0)
+    _offer(ctx, "child.offer", request=is_child)
+    _conversation(ctx, "child.llm", only=is_child)
     ctx.rec("fetched", [r["path"] for r in ctx.mock.requests if r["kind"] == "GET"])
 
 

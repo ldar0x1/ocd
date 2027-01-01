@@ -298,8 +298,9 @@ fn journaled_checks(checks: FetchChecks, journal: &Arc<crate::codemode_journal::
 }
 
 /// `codemode/fetch.ts`: the `webfetch` rules (the permission outlived the tool 2.7.0 removed, #75741); "Allow always"
-/// saves the URL's site (2.4.3, #66000). A correction reaches the program as the error's message; a decline ends the
-/// execution like a declined tool call.
+/// saves the URL's site (2.4.3, #66000). A correction reaches the program as the error's message. Since 2.7.0 a
+/// decline reaches it too, as an `Error` without a message the script may catch, and the turn goes on (the 2.7.0
+/// binary; until 2.6.7 a decline ended the execution like a declined tool call).
 fn fetch_authorize(ctx: ToolContext, stop: Stopper) -> oc_codemode::web::Authorize {
     Arc::new(move |url: String, args: Vec<HostValue>| {
         let metadata: Metadata = execute_tool::fetch_display(&args).into_iter().collect();
@@ -339,6 +340,8 @@ fn fetch_assert(
                 Err(HostValue::error("Error", format!("The user rejected fetching {url}: {feedback}")))
             }
             Err(PermissionError::Blocked { message }) | Err(PermissionError::Other { message }) => Err(HostValue::error("Error", message)),
+            // `Permission.DeclinedError` has no message of its own.
+            Err(PermissionError::Declined) => Err(HostValue::error("Error", "")),
             Err(defect) => {
                 stop.stop(defect.into_tool_error(""));
                 Err(HostValue::error("Error", ""))
@@ -370,7 +373,11 @@ fn fetch_redirect_check(ctx: ToolContext) -> oc_codemode::web::CheckRedirect {
     })
 }
 
-/// Ends an execution with a defect (a declined permission) the way upstream's `Effect.die` does: the program
+/// What a script sees of a tool call whose permission the user declined: the error's name, `Permission.DeclinedError`
+/// having no message (`error.message || error.name` in the runtime's `failure`).
+const DECLINED_IN_SCRIPT: &str = "Permission.DeclinedError";
+
+/// Ends an execution with a defect (a dismissed question) the way upstream's `Effect.die` does: the program
 /// stops and the `execute` call fails with the defect instead of a result.
 #[derive(Clone, Default)]
 struct Stopper {
@@ -719,9 +726,14 @@ impl ExecuteHost {
                 return Err(ToolCallError::failure("Execute context is unavailable"));
             };
             // The program sees the same failure text the model gets for a direct call (#60109); a defect such as
-            // a declined permission ends the execution instead. A permission request a location reload cancelled
+            // a dismissed question ends the execution instead. A permission request a location reload cancelled
             // reaches the program as an error (2.6.4, #71748): the script's result says the location shut down.
+            // Since 2.7.0 a declined permission reaches it as well, under the error's name (it has no message),
+            // and the turn goes on (the 2.7.0 binary; until 2.6.7 it ended the execution).
             let fail = |e: ToolError| {
+                if e.kind == oc_tools::tool::ToolErrorKind::Declined {
+                    return ToolCallError::Failure(DECLINED_IN_SCRIPT.into());
+                }
                 if e.is_defect() && e.kind != oc_tools::tool::ToolErrorKind::LocationClosed {
                     let message = e.model_message();
                     stop.stop(e);

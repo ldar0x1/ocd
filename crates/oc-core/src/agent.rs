@@ -265,6 +265,12 @@ mod tests {
         assert_eq!(
             rules,
             [
+                // The rules every agent starts from.
+                "* * allow",
+                "read *.env ask",
+                "read *.env.* ask",
+                "read *.env.example allow",
+                // Explore's own.
                 "* * deny",
                 "shell * allow",
                 "grep * allow",

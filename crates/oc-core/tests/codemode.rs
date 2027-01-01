@@ -603,7 +603,7 @@ async fn a_failed_call_is_named_with_what_already_ran() {
     assert!(boom.ends_with("already ran before the script failed:\n- send({\"text\":\"a\"})\n- send({\"text\":\"b\"})"), "{boom}");
     // The latest ten are listed, each cut to 150 characters of input.
     let many = run("for (let i = 0; i < 12; i++) await tools.send(String(i)); await tools.send(\"y\".repeat(200)); null.x").await;
-    let listed: Vec<&str> = many.split("doesn't undo them:\n").nth(1).unwrap().lines().collect();
+    let listed: Vec<&str> = many.split("before the script failed:\n").nth(1).unwrap().lines().collect();
     assert_eq!(listed.len(), 11, "{many}");
     assert_eq!(listed[0], "- … 3 earlier calls");
     assert_eq!(listed[1], "- send({\"text\":\"3\"})");
