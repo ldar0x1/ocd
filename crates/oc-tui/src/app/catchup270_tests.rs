@@ -182,6 +182,17 @@ fn the_fork_dialog_lists_only_messages_before_a_staged_revert() {
     assert_eq!(titles(&mut a), [("Full session".to_string(), "full".to_string()), ("First prompt".to_string(), "msg_a1".to_string())]);
     let screen = joined(&render(&mut a, 100, 30));
     assert!(screen.contains("First prompt") && !screen.contains("Second prompt") && !screen.contains("Third prompt"), "{screen}");
+    // "Full session" carries the current mark, as in upstream (its value and the dialog's current are both unset).
+    let marked: Vec<bool> = match a.dialogs.last().map(|d| &d.body) {
+        Some(crate::ui::dialog::Body::Select(s)) => s.options.iter().map(|o| o.current).collect(),
+        _ => vec![],
+    };
+    assert_eq!(marked, [true, false]);
+    let mut designed = app_new_designs();
+    three_prompts(&mut designed);
+    designed.open_fork(None);
+    let screen = joined(&render(&mut designed, 100, 30));
+    assert!(screen.contains("▪ Full session"), "{screen}");
     // A boundary that is not loaded hides nothing.
     a.store.sessions.get_mut(&sid).unwrap().revert = serde_json::from_value(json!({ "messageID": "msg_zz" })).unwrap();
     assert_eq!(titles(&mut a), all);

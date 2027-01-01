@@ -1862,7 +1862,11 @@ impl App {
             self.fork(&sid, Some(m));
             return;
         }
-        let mut opts = vec![Opt::new("Full session", "full")];
+        // Upstream's "Full session" has no value and the dialog no current one, which `DialogSelect` reads as equal:
+        // the row carries the current mark.
+        let mut full = Opt::new("Full session", "full");
+        full.current = true;
+        let mut opts = vec![full];
         // `visibleMessages` (2.7.0, #71885): messages from a staged revert on are hidden in the session, so they are
         // not fork points either.
         let all = self.store.messages(&sid);

@@ -134,7 +134,7 @@ def rows_after(lines, marker):
     """A dialog's non-empty rows below the one holding `marker` (its header or its search field). The scenarios open
     dialogs in a tall terminal, over empty cells, so the rows end at the first one drawn by something else: the prompt
     box or the logo below. Rows are cut at the dialog's edges (its header ends with `esc`). Clock times at a row's end
-    are left out, and so are the selection bar and the current row's mark."""
+    are left out, and so is the selection bar; the current row keeps its `▪`."""
     start = next((i for i, line in enumerate(lines or []) if marker in line), None)
     if start is None:
         return None
@@ -148,7 +148,7 @@ def rows_after(lines, marker):
         # The transcript's own button, at the right edge above the prompt.
         if "Jump to latest" in line:
             continue
-        cell = line[left:right].strip().lstrip("┃▪ ").strip()
+        cell = line[left:right].strip().lstrip("┃ ").strip()
         if cell:
             out.append(CLOCK.sub("", cell))
     return out
