@@ -1495,7 +1495,7 @@ impl App {
                             },
                         }
                     };
-                    body.push(SLine::new(vec![s(format!("{}:", locale::truncate(&F::label(f), 40)), t.text.muted), pad(1), s(text, c)]));
+                    body.extend(wrap_lines(&[s(text, c)], inner, Wrap::Word, &[s(format!("{}:", locale::truncate(&F::label(f), 40)), t.text.muted), pad(1)]));
                 }
             }
             Some(f) => {
@@ -1517,24 +1517,29 @@ impl App {
                     for (i, (v, label, desc)) in rows.iter().enumerate() {
                         let active = i == ui.row;
                         let picked = if multi { value.and_then(|x| x.as_array()).is_some_and(|a| a.contains(v)) } else { value == Some(v) };
-                        let mut segs = vec![s(format!("{}. ", i + 1), if active { t.text.formfield.focused } else { t.text.muted })];
+                        let mut prefix = vec![s(format!("{}. ", i + 1), if active { t.text.formfield.focused } else { t.text.muted })];
                         if multi {
-                            segs.push(s(if picked { "[✓] " } else { "[ ] " }, if active { t.text.formfield.focused } else if picked { t.text.formfield.selected } else { t.text.muted }));
+                            prefix.push(s(if picked { "[✓] " } else { "[ ] " }, if active { t.text.formfield.focused } else if picked { t.text.formfield.selected } else { t.text.muted }));
                         }
-                        segs.push(s(label.clone(), if active { t.text.formfield.focused } else { t.text.formfield.base }));
+                        let mut label_segs = vec![s(label.clone(), if active { t.text.formfield.focused } else { t.text.formfield.base })];
                         if !multi && picked {
-                            segs.push(s(" ✓", t.text.formfield.selected));
+                            label_segs.push(s(" ✓", t.text.formfield.selected));
                         }
-                        body.push(SLine::new(segs));
+                        body.extend(wrap_lines(&label_segs, inner, Wrap::Word, &prefix));
                         if let Some(d) = desc {
-                            body.push(SLine::new(vec![pad(if multi { 7 } else { 3 }), s(d.clone(), t.text.muted)]));
+                            body.extend(wrap_lines(&[s(d.clone(), t.text.muted)], inner, Wrap::Word, &[pad(if multi { 7 } else { 3 })]));
                         }
                     }
                     if F::custom(f) {
                         let i = rows.len();
-                        let text = if ui.editing || !ui.text.is_empty() { ui.text.clone() } else { "Type your own answer".into() };
                         let active = i == ui.row;
-                        body.push(SLine::new(vec![s(format!("{}. ", i + 1), if active { t.text.formfield.focused } else { t.text.muted }), s(text, if ui.editing { t.text.formfield.focused } else { t.text.muted })]));
+                        let number = s(format!("{}. ", i + 1), if active { t.text.formfield.focused } else { t.text.muted });
+                        if ui.editing {
+                            body.push(SLine::new(vec![number, s(ui.text.clone(), t.text.formfield.focused)]));
+                        } else {
+                            let text = if ui.text.is_empty() { "Type your own answer".to_string() } else { ui.text.clone() };
+                            body.extend(wrap_lines(&[s(text, t.text.muted)], inner, Wrap::Word, &[number]));
+                        }
                     }
                     action = if multi { if ui.row >= rows.len() { "edit" } else { "toggle" } } else { "confirm" };
                 }
