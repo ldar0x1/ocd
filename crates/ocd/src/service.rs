@@ -392,6 +392,10 @@ pub struct LocalService {
 pub struct ProbeResult {
     pub service: Option<LocalService>,
     pub timed_out: bool,
+    /// The request never connected (refused, unresolvable, unparseable URL): nothing is
+    /// listening at the registered endpoint, so it is proven dead rather than merely
+    /// unproven. A timeout is not dead - a contender may still be starting.
+    pub dead: bool,
 }
 
 fn http() -> reqwest::Client {
@@ -402,7 +406,7 @@ fn http() -> reqwest::Client {
 pub async fn probe(info: &Registration, timeout: Duration) -> ProbeResult {
     let endpoint = Endpoint { url: info.url.clone(), password: info.password.clone() };
     let Ok(url) = url::Url::parse(&info.url).and_then(|u| u.join("/api/info")) else {
-        return ProbeResult { service: None, timed_out: false };
+        return ProbeResult { service: None, timed_out: false, dead: true };
     };
     let mut req = http().get(url).timeout(timeout);
     if let Some(a) = endpoint.authorization() {
@@ -410,7 +414,7 @@ pub async fn probe(info: &Registration, timeout: Duration) -> ProbeResult {
     }
     let response = match req.send().await {
         Ok(r) => r,
-        Err(e) => return ProbeResult { service: None, timed_out: e.is_timeout() },
+        Err(e) => return ProbeResult { service: None, timed_out: e.is_timeout(), dead: e.is_connect() },
     };
     let status = response.status().as_u16();
     if status == 404 {
@@ -423,23 +427,24 @@ pub async fn probe(info: &Registration, timeout: Duration) -> ProbeResult {
                 compatible: false,
             }),
             timed_out: false,
+            dead: false,
         };
     }
     let body: Option<Value> = match response.bytes().await {
         Ok(b) => serde_json::from_slice(&b).ok(),
-        Err(e) => return ProbeResult { service: None, timed_out: e.is_timeout() },
+        Err(e) => return ProbeResult { service: None, timed_out: e.is_timeout(), dead: false },
     };
-    let Some(body) = body else { return ProbeResult { service: None, timed_out: false } };
+    let Some(body) = body else { return ProbeResult { service: None, timed_out: false, dead: false } };
     let (Some(version), Some(pid)) = (body.get("version").and_then(Value::as_str), body.get("pid").and_then(Value::as_u64)) else {
-        return ProbeResult { service: None, timed_out: false };
+        return ProbeResult { service: None, timed_out: false, dead: false };
     };
     if pid != info.pid as u64 {
-        return ProbeResult { service: None, timed_out: false };
+        return ProbeResult { service: None, timed_out: false, dead: false };
     }
     if let Some(v) = &info.version
         && v != version
     {
-        return ProbeResult { service: None, timed_out: false };
+        return ProbeResult { service: None, timed_out: false, dead: false };
     }
     let state = if (200..300).contains(&status) {
         State::Ready
@@ -451,6 +456,7 @@ pub async fn probe(info: &Registration, timeout: Duration) -> ProbeResult {
     ProbeResult {
         service: Some(LocalService { info: info.clone(), endpoint, version: Some(version.into()), state, compatible: true }),
         timed_out: false,
+        dead: false,
     }
 }
 
@@ -465,12 +471,13 @@ struct Registered {
     info: Option<Registration>,
     service: Option<LocalService>,
     timed_out: bool,
+    dead: bool,
 }
 
 async fn registered(file: &Path, timeout: Duration) -> Registered {
-    let Some(info) = read_registration(file) else { return Registered { info: None, service: None, timed_out: false } };
+    let Some(info) = read_registration(file) else { return Registered { info: None, service: None, timed_out: false, dead: false } };
     let r = probe(&info, timeout).await;
-    Registered { info: Some(info), service: r.service, timed_out: r.timed_out }
+    Registered { info: Some(info), service: r.service, timed_out: r.timed_out, dead: r.dead }
 }
 
 /// `Service.discover(options)`: a ready, compatible, version-matching service.
@@ -811,7 +818,11 @@ pub async fn ensure(options: &EnsureOptions, on_start: OnStart<'_>) -> anyhow::R
             if let Some(failed) = pool.reap() {
                 anyhow::bail!(failed);
             }
-            if pool.should_recruit(registration.info.is_some()) {
+            // A registration whose endpoint provably refuses connections is a leftover from a
+            // service that died uncleanly: recruit at once instead of waiting out SPAWN_DELAY
+            // for a contender that cannot exist. The delay still applies while the service is
+            // merely unproven (timeout, or something answering that is not the registration).
+            if pool.should_recruit(registration.info.is_some() && !registration.dead) {
                 announce(StartReason::Missing, None);
                 let mut env: IndexMap<String, Option<String>> = options.env.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
                 env.insert("OPENCODE_PTY_HANDOFF".into(), pty_environment(&options.file));
