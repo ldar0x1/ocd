@@ -986,7 +986,7 @@ pub async fn execute_run(
         fetch_redirect_check(ctx.clone()),
         opencode_authorize(ctx.clone(), stop.clone()),
     );
-    // The script's agents: a decline while one starts ends the execution like a declined tool call.
+    // The script's agents: a dismissed question while one starts ends the execution (a declined ask does not).
     let agents = agents.filter(|_| snapshot.agents).map(|(setup, run_id)| {
         let decline = stop.clone();
         crate::codemode_agents::Run::new(setup, ctx.clone(), run_id, Arc::new(move |error| decline.stop(error)))

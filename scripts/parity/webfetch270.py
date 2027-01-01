@@ -306,8 +306,11 @@ def webfetch270_declined(ctx):
 @scenario("webfetch270", timeout=240)
 def webfetch270_declined_tool(ctx):
     """With `full_codemode`, a `tools.shell` ask the user rejects reaches the script the same way: uncaught, caught,
-    and rejected with a message; a direct call's rejected ask still ends the turn."""
-    boot(ctx, config_extra={"experimental": {"full_codemode": True}, "permission": {"shell": "ask"}})
+    and rejected with a message; so do a `Bun.file` read's ask and, with `codemode_agents`, the ask of an agent the
+    script starts; a direct call's rejected ask still ends the turn."""
+    boot(ctx, files={"a.txt": "alpha\n"},
+         config_extra={"experimental": {"full_codemode": True, "codemode_agents": True},
+                       "permission": {"shell": "ask", "read": "ask", "subagent": "ask"}})
     sid = ctx.create_session()
     run = 'return await tools.shell({ command: "echo hi" })'
     caught = 'try { await tools.shell({ command: "echo hi" }) } catch (e) { return [e.name, e.message] }'
@@ -317,6 +320,14 @@ def webfetch270_declined_tool(ctx):
             {"decision": "reject"})
     _decide(ctx, sid, [{"tools": [execute(run, "call_corrected")]}, {"text": "Next."}], "once more", "corrected",
             {"decision": "reject", "message": "No shell."})
+    seen = "catch (e) { return [e.name, e.message, String(e)] }"
+    for label, code in (("file", 'return await Bun.file("a.txt").text()'),
+                        ("file_caught", 'try { return await Bun.file("a.txt").text() } ' + seen),
+                        ("agent", 'return await agent("say hi", { agent: "explore" })'),
+                        ("agent_caught", 'try { return await agent("say hi", { agent: "explore" }) } ' + seen),
+                        ("agent_start", 'try { return typeof (await agent.start({ agent: "explore" })) } ' + seen)):
+        _decide(ctx, sid, [{"tools": [execute(code, f"call_{label}")]}, {"text": "Next."}], f"now {label}", label,
+                {"decision": "reject"})
     _outputs(ctx, sid, "calls")
     ctx.record_events(filt=_quiet)
     # Where `execute` is denied the shell is a direct tool, and rejecting its ask ends the turn as before.

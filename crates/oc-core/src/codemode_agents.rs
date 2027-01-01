@@ -1049,6 +1049,9 @@ impl Run {
             Ok(()) => {}
             Err(PermissionError::Corrected { feedback }) => return Err(fail(feedback)),
             Err(PermissionError::Blocked { message }) | Err(PermissionError::Other { message }) => return Err(fail(message)),
+            // Since 2.7.0 a declined ask reaches the script as an `Error` without a message it may catch, and the
+            // turn goes on (the 2.7.0 binary); any other defect still ends the execution.
+            Err(PermissionError::Declined) => return Err(fail("")),
             Err(defect) => {
                 let error = defect.into_tool_error("");
                 let message = error.model_message();

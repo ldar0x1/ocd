@@ -14,10 +14,11 @@ use oc_tools::tool::ToolConfig;
 use oc_tools::{Registry, ToolContext, ToolResult};
 use serde_json::{Value, json};
 
-/// Records every permission ask, and blocks the asks for `deny`.
+/// Records every permission ask, blocks the asks for `deny` and declines those for `decline` as the user would.
 #[derive(Default)]
 struct Host {
     deny: Option<String>,
+    decline: Option<String>,
     asked: Mutex<Vec<PermissionRequest>>,
 }
 
@@ -27,6 +28,9 @@ impl ToolHost for Host {
         let denied = self.deny.as_deref() == Some(request.action.as_str());
         let action = request.action.clone();
         self.asked.lock().unwrap().push(request);
+        if self.decline.as_deref() == Some(action.as_str()) {
+            return Err(PermissionError::Declined);
+        }
         if denied { Err(PermissionError::Blocked { message: format!("Permission denied: {action}") }) } else { Ok(()) }
     }
 }
@@ -327,6 +331,27 @@ async fn progress_carries_the_changes_made_so_far() {
     let metadata = result.metadata.unwrap();
     assert_eq!(metadata["error"], json!(true));
     assert_eq!(metadata["files"].as_array().unwrap().len(), oc_core::codemode_diffs::MAX_FILES);
+}
+
+/// 2.7.0 (its binary): an ask the user rejects reaches the program as an `Error` without a message, which it may catch;
+/// uncaught it is the script's failure (`Error: `, as host failures read) and not the end of the execution.
+#[tokio::test]
+async fn a_declined_permission_reaches_the_program_and_the_run_goes_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path().join("keep.txt"), "keep");
+    let declined = |action: &str| Arc::new(Host { decline: Some(action.into()), ..Default::default() });
+    let seen = "catch (e) { return [e.name, e.message, String(e), \"kept going\"] }";
+    assert_eq!(
+        run(tmp.path(), &format!("try {{ return await Bun.file(\"keep.txt\").text() }} {seen}"), declined("read")).await,
+        json!(["Error", "", "Error", "kept going"])
+    );
+    assert_eq!(
+        run(tmp.path(), &format!("try {{ return await Bun.write(\"new.txt\", \"x\") }} {seen}"), declined("edit")).await,
+        json!(["Error", "", "Error", "kept going"])
+    );
+    let result = execute(tmp.path(), "return await Bun.file(\"keep.txt\").text()", declined("read"), true).await;
+    assert_eq!(result.output.unwrap()["output"], json!("Error: \n    at <program>:1:14"));
+    assert!(!tmp.path().join("new.txt").exists());
 }
 
 #[tokio::test]

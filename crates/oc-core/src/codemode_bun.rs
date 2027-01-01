@@ -34,7 +34,7 @@ struct Handle {
 /// The run's side of the `Bun` global.
 pub(crate) struct BunHost {
     ctx: ToolContext,
-    /// Ends the run, as a declined tool call does.
+    /// Ends the run, as a dismissed question does.
     decline: Box<dyn Fn(ToolError) + Send + Sync>,
     /// Records a change among the files the program changed, and publishes it.
     record: Box<dyn Fn(Change) + Send + Sync>,
@@ -57,11 +57,14 @@ impl BunHost {
         self.handles.lock().unwrap().iter().find(|(f, _)| Arc::ptr_eq(f, &bytes)).map(|(_, h)| h.clone())
     }
 
-    /// A permission error reaches the program as core reports it; a decline ends the run.
+    /// A permission error reaches the program as core reports it. Since 2.7.0 a decline reaches it too, as an `Error`
+    /// without a message the program may catch (as a declined `fetch` does; the 2.7.0 binary); any other defect ends
+    /// the run.
     fn permission(&self, error: PermissionError) -> HostValue {
         match error {
             PermissionError::Corrected { feedback } => HostValue::error("Error", feedback),
             PermissionError::Blocked { message } | PermissionError::Other { message } => HostValue::error("Error", message),
+            PermissionError::Declined => HostValue::error("Error", ""),
             declined => {
                 (self.decline)(declined.into_tool_error(""));
                 HostValue::error("Error", "")
