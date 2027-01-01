@@ -176,7 +176,14 @@ async fn full_codemode_end_to_end() {
                 "name": "Mock",
                 "package": "@opencode/ai/providers/openai-compatible",
                 "settings": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "test"},
-                "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
+                // An image and a video model keep `generate_image` and `generate_video` registered. Before 2.7.0 the
+                // bundled catalog did that: OpenCode's image and video models stayed on without a key, and now that
+                // models without prices are off with the paid ones, none is available unless a provider brings one.
+                "models": {
+                    "m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}},
+                    "pic": {"name": "Mock Picture", "type": "image"},
+                    "clip": {"name": "Mock Clip", "type": "video"}
+                }
             }}
         });
         // `all_flags` turns the Code Mode REPL on too since 2.5.1, and 2.6.4's `codemode_shell_timeout`; these
