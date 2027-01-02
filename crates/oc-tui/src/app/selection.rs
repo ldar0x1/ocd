@@ -161,6 +161,7 @@ impl App {
 
     pub fn clear_selection(&mut self) -> bool {
         let had = self.selection_text().is_some();
+        self.prompt_mouse_anchor = None;
         if self.selection.take().is_some() {
             self.dirty = true;
         }
@@ -184,16 +185,53 @@ impl App {
         }
     }
 
-    /// Left button down: start a new (empty) selection, which replaces the prompt's keyboard selection.
+    /// The prompt byte offset a cell points at when the prompt owns the press (it is active, has text, and
+    /// the cell is inside its box): the textarea's own click handling, as upstream's focused textarea takes
+    /// the hit before the root's copy selection. Cells outside the text area clamp to its nearest row/column.
+    fn prompt_offset_at(&self, x: u16, y: u16) -> Option<usize> {
+        if !self.prompt_active() || self.right_focus {
+            return None;
+        }
+        let r = self.prompt_rect;
+        if r.width == 0 || r.height == 0 || x < r.x || x >= r.right() || y < r.y || y >= r.bottom() {
+            return None;
+        }
+        let (x0, y0, inner, start, shown) = self.prompt_text_area()?;
+        let row = (y.saturating_sub(y0) as usize).min(shown.saturating_sub(1));
+        let col = x.saturating_sub(x0) as usize;
+        Some(self.editor.cursor_at(inner, start + row, col))
+    }
+
+    /// Left button down: inside the prompt, place the cursor at the cell (and remember the press for a
+    /// drag); anywhere else, start a new (empty) screen selection, replacing the prompt's keyboard selection.
     pub fn selection_down(&mut self, x: u16, y: u16) {
+        if let Some(off) = self.prompt_offset_at(x, y) {
+            self.editor.move_cursor_to(off, None);
+            self.prompt_mouse_anchor = Some(self.editor.cursor);
+            self.selection = None;
+            self.dirty = true;
+            return;
+        }
         if self.editor.clear_selection() {
             self.dirty = true;
         }
         self.selection = Some(Selection { anchor: (x, y), focus: (x, y), dragged: false, active: true });
     }
 
-    /// Left drag: extend the selection. Returns true when a selection is being dragged.
+    /// Left drag: inside a prompt press, extend the prompt's own selection from the press offset to the
+    /// pointer (clamped to the prompt box); otherwise extend the screen selection. Returns true when a
+    /// selection is being dragged.
     pub fn selection_drag(&mut self, x: u16, y: u16) -> bool {
+        if let Some(anchor) = self.prompt_mouse_anchor {
+            let r = self.prompt_rect;
+            let cx = x.clamp(r.x, r.right().saturating_sub(1).max(r.x));
+            let cy = y.clamp(r.y, r.bottom().saturating_sub(1).max(r.y));
+            if let Some(off) = self.prompt_offset_at(cx, cy) {
+                self.editor.move_cursor_to(off, Some(anchor));
+            }
+            self.dirty = true;
+            return true;
+        }
         let Some(s) = self.selection.as_mut().filter(|s| s.active) else { return false };
         if (x, y) != s.focus || s.dragged {
             s.focus = (x, y);
@@ -205,6 +243,13 @@ impl App {
 
     /// Left button up. Returns true when the release ended a drag selection (and was consumed).
     pub fn selection_up(&mut self, x: u16, y: u16) -> bool {
+        if let Some(anchor) = self.prompt_mouse_anchor.take() {
+            if self.editor.cursor == anchor {
+                self.editor.anchor = None;
+            }
+            self.dirty = true;
+            return self.editor.cursor != anchor;
+        }
         let Some(s) = self.selection.as_mut() else { return false };
         s.active = false;
         if !s.dragged {

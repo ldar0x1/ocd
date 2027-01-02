@@ -514,6 +514,30 @@ impl Editor {
         e
     }
 
+    /// The byte offset a visual `(row, col)` cell points at, snapped out of a chip's interior to its start
+    /// (chips are atomic for the cursor, as in `up`/`down`).
+    pub fn cursor_at(&self, w: usize, row: usize, col: usize) -> usize {
+        let pos = self.offset_at(w, row, col);
+        self.chip_at(pos).map_or(pos, |c| c.start)
+    }
+
+    /// Moves the cursor to a byte offset (snapped like `cursor_at`), ending any selection unless `anchor`
+    /// (the selection's fixed end) is given, and forgetting the preferred column.
+    pub fn move_cursor_to(&mut self, pos: usize, anchor: Option<usize>) {
+        self.goal = None;
+        self.anchor = anchor;
+        self.cursor = self.chip_at(pos).map_or(pos, |c| c.start);
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    /// Places the cursor at a visual `(row, col)` cell (a mouse click in the prompt), ending any selection.
+    pub fn place_cursor_at(&mut self, w: usize, row: usize, col: usize) {
+        let pos = self.cursor_at(w, row, col);
+        self.move_cursor_to(pos, None);
+    }
+
     /// Move one visual line up; returns false at the first row.
     pub fn up(&mut self, w: usize) -> bool {
         self.anchor = None;
@@ -818,6 +842,23 @@ pub fn placeholder_lines(text: &str, w: usize, style: Style) -> Vec<Vec<Seg>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_cursor_at_maps_cells_and_snaps_chips() {
+        let mut e = Editor::new();
+        e.insert("hello brave new world");
+        // Width 11 wraps after `hello ` (word wrap in `layout`); row 1 starts at `brave`.
+        e.place_cursor_at(11, 1, 2);
+        let row1 = e.layout(11)[1].0;
+        assert_eq!(e.cursor, row1 + 2);
+        assert_eq!(e.anchor, None);
+        // Clicking inside a chip lands on its start (chips are atomic).
+        let mut e = Editor::new();
+        e.insert("see ");
+        e.insert_chip("@src/a.ts", ChipKind::File, json!({"uri": "file:///x/src/a.ts"}), true);
+        e.place_cursor_at(80, 0, 8);
+        assert_eq!(e.cursor, 4);
+    }
 
     #[test]
     fn chips_are_atomic() {

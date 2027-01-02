@@ -377,6 +377,9 @@ pub struct App {
     /// The folded compaction line under the mouse (`compaction_fold`).
     pub compaction_hover: Option<String>,
     pub prompt_rect: Rect,
+    /// Byte offset where a mouse press inside the prompt landed; a drag from there extends the prompt's own
+    /// selection (`anchor` here, cursor at the pointer). `None` outside such a press.
+    pub prompt_mouse_anchor: Option<usize>,
     /// The columns of the session view's pane as last drawn (`paneWidth()`, 2.7.0); 0 before the first frame.
     pub pane_cols: u16,
     pub transcript_rect: Rect,
@@ -588,6 +591,7 @@ impl App {
             focused: None,
             compaction_hover: None,
             prompt_rect: Rect::default(),
+            prompt_mouse_anchor: None,
             transcript_rect: Rect::default(),
             transcript_lines: 0,
             frame: 0,

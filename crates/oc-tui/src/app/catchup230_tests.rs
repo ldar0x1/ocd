@@ -244,6 +244,31 @@ fn copying_a_prompt_selection_expands_pastes_by_position() {
     assert_eq!(copy(&mut a, x - 1, second + 16), " first\nfirst\nfirst and second\nsecond\nsecond");
 }
 
+// ---- Mouse in the prompt places the cursor (and a drag selects in the prompt, not on screen) --------------------
+
+#[test]
+fn click_in_prompt_places_cursor_and_drag_selects() {
+    let mut a = app();
+    session(&mut a);
+    a.editor.text = "hello brave new world".into();
+    a.editor.cursor = a.editor.text.len();
+    let lines = render(&mut a, 80, 24);
+    // A plain click on the `a` in `brave` puts the cursor before that cell.
+    let (x, y) = at(&lines, "brave");
+    click(&mut a, x + 2, y);
+    assert_eq!(a.editor.cursor, "hello br".len());
+    assert_eq!(a.editor.selection(), None);
+    // A drag from `brave` to `world` selects the prompt text in the editor itself.
+    let (bb, by) = at(&lines, "brave");
+    let (wb, wy) = at(&lines, "world");
+    mouse(&mut a, MouseEventKind::Down(MouseButton::Left), bb, by, KeyModifiers::NONE);
+    mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), wb, wy, KeyModifiers::NONE);
+    mouse(&mut a, MouseEventKind::Up(MouseButton::Left), wb, wy, KeyModifiers::NONE);
+    assert_eq!(a.editor.selection(), Some((6, 16)));
+    assert_eq!(a.editor.selected_text().as_deref(), Some("brave new "));
+    assert!(a.selection.is_none());
+}
+
 // ---- #63224, #63247: session links ----------------------------------------------------------------------------
 
 fn sid(name: &str) -> String {

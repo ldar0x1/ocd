@@ -75,6 +75,7 @@ pub struct SidePane {
     placeholder: usize,
     compaction_hover: Option<String>,
     prompt_rect: Rect,
+    prompt_mouse_anchor: Option<usize>,
     transcript_rect: Rect,
     transcript_lines: usize,
     tcache: tcache::TranscriptCache,
@@ -100,6 +101,7 @@ impl SidePane {
         swap(&mut self.placeholder, &mut app.placeholder);
         swap(&mut self.compaction_hover, &mut app.compaction_hover);
         swap(&mut self.prompt_rect, &mut app.prompt_rect);
+        swap(&mut self.prompt_mouse_anchor, &mut app.prompt_mouse_anchor);
         swap(&mut self.transcript_rect, &mut app.transcript_rect);
         swap(&mut self.transcript_lines, &mut app.transcript_lines);
         swap(&mut self.tcache, &mut app.tcache);
